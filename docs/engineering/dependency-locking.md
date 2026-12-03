@@ -1,6 +1,6 @@
 # YM-01-04B — Reproducible dependency resolution
 
-Status: draft candidate generation, not a finished locking migration. Do not merge this PR with the temporary candidate workflow still present.
+Status: the verified resolver-generated lockfile is committed; Makefile and backend CI use locked installation. Draft pending full validation and release/production migration. Temporary candidate workflow removed.
 
 The local assistant runtime cannot reach GitHub or PyPI (DNS/network restrictions), so a genuine lock must be resolved on a network-enabled runner or maintainer workstation. The temporary, read-only dependency-candidates workflow produces a real universal uv.lock from backend/pyproject.toml, pins uv to 0.13.12 (the version observed in the successful Python audit), verifies the lock and both development and deployment profiles, and tests non-database backend code. The authoritative Python audit in PR #41 is a fresh Python 3.12 resolution, not evidence about the eventual lock. The candidate must be reviewed and committed, then fully tested against PostgreSQL.
 
@@ -18,3 +18,7 @@ The separate frontend candidate job addresses #41's 17 affected npm package entr
 8. Remove the temporary candidate workflow before marking this PR ready for review.
 
 No production install path, existing security workflow, repository rules or dependency versions are changed by the preparation commit.
+
+## Committed lock evidence
+
+The actual uv.lock artifact from run 47076197521 was downloaded and independently verified: 83 package entries, public PyPI registry sources and package file URLs only, SHA-256 bc48dfb7f0ab77254cbdf94393722d10598fc1d878b6dce34b9c2e0709527ca9, Git blob 533be5987e3ac7ad846a4e2158620ef745db5d32. A read-only recovery job (47077898702) transferred only that checksum-verified public metadata; the resulting repository blob matches the artifact. The resolver is uv 0.13.12. Makefile and CI now use uv sync --locked with Python 3.12; CI also runs uv lock --check. Required job names and strict DB testing remain intact. The temporary generator has been removed. Release test and production Docker installation, version bump integration, locked Python auditing (after #41), and packaging verification remain to be implemented before merge. Do not treat this draft as complete or merge prematurely.
