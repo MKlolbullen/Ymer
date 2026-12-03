@@ -14,7 +14,7 @@ docker-compose.yml   Postgres 16 + pgvector, Redis 7, MinIO
 
 ## Prerequisites
 
-Docker (with Compose v2), Python 3.12+, [uv](https://docs.astral.sh/uv/) (or plain `pip`), Node 22.18+
+Docker (with Compose v2), Python 3.12+, [uv](https://docs.astral.sh/uv/) 0.13.12, Node 22.18+
 (the collab service runs its TypeScript directly with Node's type stripping).
 
 ## First run
@@ -28,7 +28,7 @@ make collab      # collab service on ws://localhost:1234
 make frontend    # app on http://localhost:5173 (proxies /api to :5000, /collab to :1234)
 ```
 
-Without `make` or `uv`: `python -m venv backend/.venv && backend/.venv/bin/pip install -e 'backend[dev]'`.
+Without `make`, run `cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --require-build-hashes`. Do not replace locked setup with a fresh pip resolution.
 
 Check everything is wired up: `curl localhost:5000/api/health/ready` should report
 `database`, `redis` and `storage` as `ok`. The sidebar of the app shows a green
@@ -636,7 +636,7 @@ Docker. The backend is `ymer/factory/sandbox/modal.py` and implements the same
 - **Credentials**: `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the worker's environment
   (read by the Modal client), or `YMER_FACTORY_MODAL_TOKEN_ID` / `_SECRET`. Sandboxes
   are grouped under the Modal app `YMER_FACTORY_MODAL_APP`, created on first use.
-- **Install**: the Modal client is an optional extra, `pip install -e 'backend[modal]'`;
+- **Install**: the Modal client is an optional extra, `cd backend && uv sync --locked --extra dev --extra modal --require-build-hashes`;
   `install.sh` adds it when the setting is `modal`. Without it, a build fails with a
   message saying so.
 - **Differences from Docker**: Modal's isolation is gVisor rather than a read-only,
@@ -816,7 +816,7 @@ Assumptions for checks, open to change:
 ## Releasing
 
 The version lives in `VERSION` as SemVer (`0.1.0-beta.1`). `scripts/version.py` copies it into
-`backend/pyproject.toml` and `ymer.__version__` (in the Python form, `0.1.0b1`), the `collab`, `frontend` and
+`backend/pyproject.toml`, `backend/uv.lock` (local package only) and `ymer.__version__` (in the Python form, `0.1.0b1`), the `collab`, `frontend` and
 `desktop` package manifests and lockfiles, and the desktop client's `Cargo.toml`, `Cargo.lock` and
 `tauri.conf.json` (which also carries a numeric Windows Installer version, `0.1.201`). A backend test
 (`tests/test_version.py`) fails when they drift.

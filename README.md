@@ -431,7 +431,7 @@ setup below.
 
 ## Quick start (development)
 
-From the repository root, run the local development installer with Python 3.12+, Node.js 22.18+, npm, curl, and a running Docker engine with Compose v2.
+From the repository root, run the local development installer with Python 3.12+, uv 0.13.12, Node.js 22.18+, npm, curl, and a running Docker engine with Compose v2.
 
 ```sh
 ./install.sh

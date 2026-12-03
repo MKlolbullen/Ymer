@@ -37,6 +37,7 @@ import argparse
 import json
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +48,8 @@ SEMVER = re.compile(
 PEP440_LABELS = {"alpha": "a", "beta": "b", "rc": "rc"}
 NPM_PACKAGES = ("collab", "frontend", "desktop")
 PYPROJECT = ROOT / "backend" / "pyproject.toml"
+PY_LOCK = ROOT / "backend" / "uv.lock"
+PY_LOCK_RE = re.compile(r'^name = "ymer"\nversion = "([^"]+)"\nsource = \{ editable = "\." \}$', re.M)
 PY_INIT = ROOT / "backend" / "ymer" / "__init__.py"
 PYPROJECT_RE = re.compile(r'^version = "([^"]*)"$', re.M)
 PY_INIT_RE = re.compile(r'^__version__ = "([^"]*)"$', re.M)
@@ -119,11 +122,38 @@ def _single(pattern: re.Pattern[str], text: str, path: Path) -> re.Match[str]:
     return matches[0]
 
 
+def _locked_project(data: dict) -> dict:
+    entries = [
+        item for item in data["package"]
+        if item["name"] == "ymer" and item.get("source") == {"editable": "."}
+    ]
+    if len(entries) != 1:
+        raise SystemExit("version: expected exactly one editable Ymer package in uv.lock")
+    return entries[0]
+
+
+def updated_python_lock(new_version: str) -> str:
+    """Change only the local package version; preserve every dependency and hash."""
+    original = PY_LOCK.read_text(encoding="utf-8")
+    before = tomllib.loads(original)
+    root = _locked_project(before)
+    manifest_version = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+    entry = _single(PY_LOCK_RE, original, PY_LOCK)
+    if root["version"] != manifest_version or entry[1] != manifest_version:
+        raise SystemExit("version: Python manifest/lock version mismatch; resolve before bumping")
+    updated = original[:entry.start(1)] + new_version + original[entry.end(1):]
+    root["version"] = new_version
+    if tomllib.loads(updated) != before:
+        raise SystemExit("version: uv.lock changed beyond the local project version")
+    return updated
+
+
 def found_versions() -> dict[str, str]:
     """Return the version each manifest currently declares, keyed by file."""
     found: dict[str, str] = {}
     for path, pattern in ((PYPROJECT, PYPROJECT_RE), (PY_INIT, PY_INIT_RE)):
         found[str(path.relative_to(ROOT))] = _single(pattern, path.read_text(), path)[1]
+    found["backend/uv.lock"] = _locked_project(tomllib.loads(PY_LOCK.read_text(encoding="utf-8")))["version"]
     for package in NPM_PACKAGES:
         manifest = ROOT / package / "package.json"
         found[str(manifest.relative_to(ROOT))] = json.loads(manifest.read_text())[
@@ -202,9 +232,11 @@ def set_version(version: str) -> int:
     # Check every derived form before writing anything, so a bad version changes nothing.
     msi_version, version_code = msi(version), android_code(version)
     py = pep440(version)
+    new_lock = updated_python_lock(py)
     VERSION_FILE.write_text(version + "\n")
     _replace(PYPROJECT, PYPROJECT_RE, f'version = "{py}"')
     _replace(PY_INIT, PY_INIT_RE, f'__version__ = "{py}"')
+    PY_LOCK.write_text(new_lock, encoding="utf-8")
     for package in NPM_PACKAGES:
         manifest_path = ROOT / package / "package.json"
         manifest = json.loads(manifest_path.read_text())
