@@ -453,7 +453,7 @@ jobs:
           distribution: temurin
           java-version: "17"
       # Caches Gradle and its downloaded plugins between runs.
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
