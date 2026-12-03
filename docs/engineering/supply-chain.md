@@ -1,0 +1,41 @@
+# Supply-chain security — YM-01-04A
+
+## Scope and baseline
+
+Base commit: 1c00749f970e4f0d7befae532821e5c3bb71bad3. PRs #39 and #40 are merged. CI is green; governance configuration exists but enforcement is not confirmed. This PR adds an independent security workflow, not required checks or repository settings.
+
+The new workflow runs on PRs to main, pushes to main, weekly, and manual dispatch. Jobs fail on detected vulnerabilities, potential secrets or scanner/report failure. They are intentionally not made required branch checks while the initial baseline is being triaged.
+
+| Job | Input | Tool |
+|---|---|---|
+| Python | Fresh resolution of all backend extras on Python 3.12/Linux | uv + pip-audit 2.10.1 |
+| npm (3 jobs) | frontend, collab, desktop lockfiles | npm audit, no lifecycle scripts |
+| Rust | desktop/src-tauri/Cargo.lock | cargo-audit 0.23.0 / RustSec |
+| Secrets | PR-introduced commits and reachable Git history | Gitleaks 8.30.1 |
+| Workflow syntax | Existing and new workflow files | actionlint 1.7.12 |
+
+Python resolution is not an authoritative build lock and may differ from actual installed or historical environments. YM-01-04B will generate and enforce a reviewed lock. Scanner advisory databases are deliberately current rather than frozen. Container images, OS packages, Gradle and generated Factory customer projects are out of scope for this first PR.
+
+## Confidentiality and evidence
+
+Secret reports and raw dependency scanner output are confined to temporary runner files and deleted; no report artifact is published. Only aggregate secret counts and sanitized package/advisory metadata are logged. Gitleaks uses full redaction and an isolated synthetic negative control. A positive history finding does not prove a credential is active. History scanning covers fetched reachable refs, not every deleted ref or external copy. Binary archives and arbitrary encodings may require a separate private scan.
+
+Dependency findings must be triaged by advisory, affected version, runtime reachability and availability of a fix. RustSec informational warnings are reported separately, not automatically treated as exploitable vulnerabilities. Never post raw secret matches to PRs, public issues or chat. If a credible secret is found, privately inspect locally, revoke/rotate it first, investigate use and coordinate any history rewrite. Do not blanket-allowlist historical findings.
+
+For private local triage, run the matching scanner in a controlled environment and keep reports outside the repository. Do not paste credentials into commands or CI variables. If an intentional synthetic fixture produces a finding, document a narrowly scoped exception separately, with owner and review date.
+
+## Tool integrity
+
+New action references use upstream commit SHAs verified against their published refs; comments retain the source version. Downloaded release binaries are checked against SHA-256 digests recorded in the upstream release API. A mismatch fails before execution. pip-audit is version-pinned; its transitive tool dependencies are not yet locked. Dependabot is configured for weekly dependency updates; no automerge is enabled here.
+
+## Acceptance
+
+- PR triggers all security jobs; existing CI remains unchanged.
+- Verify parser tests and synthetic secret negative control pass.
+- Record actual counts and advisory IDs from completed jobs, separating scanner infrastructure failures from findings.
+- Remediate or document reviewed, expiring exceptions before requiring security checks.
+- YM-01-04B: lock Python resolution and use it in CI/development/production.
+- YM-01-04C: pin pre-existing CI/release action refs, with separate release verification.
+- Reconcile Dependabot Python ecosystem with chosen lockfile format in B.
+
+No baseline vulnerability counts have been measured at preparation time.

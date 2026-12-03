@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Emit only allowlisted dependency metadata or aggregate secret counts.
+
+Never dump raw scanner reports, exception messages, secret values or locations.
+A missing/malformed report or unexpected tool exit is an infrastructure failure.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+
+def safe(value: object) -> str:
+    text = str(value)
+    return text if re.fullmatch(r"[A-Za-z0-9@._/+:-]{1,160}", text) else "[omitted]"
+
+
+def summarize(kind: str, data: object, status: int, label: str = "") -> int:
+    if kind == "secrets":
+        if not isinstance(data, list) or status not in (0, 23):
+            raise ValueError("invalid secret report")
+        count = len(data)
+        if bool(count) != (status == 23):
+            raise ValueError("inconsistent secret report")
+        print(f"{safe(label)}: {count} potential secret finding(s); details suppressed")
+        return int(count > 0)
+
+    if status not in (0, 1) or not isinstance(data, dict):
+        raise ValueError("unexpected scanner status or format")
+
+    findings = 0
+    if kind == "python":
+        dependencies = data["dependencies"]
+        if not isinstance(dependencies, list) or not dependencies:
+            raise ValueError("empty dependency report")
+        for dep in dependencies:
+            if "skip_reason" in dep:
+                raise ValueError("dependency not audited")
+            for vuln in dep["vulns"]:
+                findings += 1
+                print(f"{safe(dep['name'])} {safe(dep['version'])}: {safe(vuln['id'])}")
+    elif kind == "npm":
+        vulnerabilities = data["vulnerabilities"]
+        counts = data["metadata"]["vulnerabilities"]
+        findings = counts["total"]
+        if not isinstance(findings, int) or findings < 0:
+            raise ValueError("invalid vulnerability count")
+        if findings != len(vulnerabilities):
+            raise ValueError("inconsistent npm report")
+        for name, vuln in sorted(vulnerabilities.items()):
+            print(f"{safe(name)}: {safe(vuln['severity'])}")
+            for advisory in vuln.get("via", []):
+                if isinstance(advisory, dict) and "source" in advisory:
+                    print(f"  npm advisory {safe(advisory['source'])}")
+    elif kind == "rust":
+        vulnerabilities = data["vulnerabilities"]
+        findings = vulnerabilities["count"]
+        entries = vulnerabilities["list"]
+        if findings != len(entries):
+            raise ValueError("inconsistent Rust report")
+        for entry in entries:
+            package = entry["package"]
+            print(f"{safe(package['name'])} {safe(package['version'])}: "
+                  f"{safe(entry['advisory']['id'])}")
+        for category, warnings in sorted(data.get("warnings", {}).items()):
+            print(f"RustSec {safe(category)} warnings: {len(warnings)}")
+    else:
+        raise ValueError("unknown audit type")
+
+    print(f"{kind}: {findings} vulnerability finding(s)")
+    if status != 0 and findings == 0:
+        raise ValueError("scanner failed without a vulnerability finding")
+    return int(status != 0 or findings > 0)
+
+
+def main() -> int:
+    try:
+        kind, filename, raw_status, *extra = sys.argv[1:]
+        status = int(raw_status)
+        path = Path(filename)
+        if kind == "secrets" and status == 0 and not path.exists():
+            # Gitleaks may omit an empty report when no findings exist.
+            data = []
+        else:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        return summarize(kind, data, status, extra[0] if extra else "")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        print("::error::Audit infrastructure or report validation failed; raw output suppressed")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
