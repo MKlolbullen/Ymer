@@ -1,0 +1,85 @@
+name: Frontend security candidates
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/frontend-security-candidates.yml'
+      - 'scripts/security/frontend-candidate.mjs'
+      - 'frontend/package.json'
+      - 'frontend/package-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidates:
+    name: Candidate (${{ matrix.candidate }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [lodash, nanoid3, nanoid4, katex, pwa, combined]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: Baseline and candidate resolution
+        working-directory: frontend
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+          npm_config_registry: https://registry.npmjs.org
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          audit() {
+            local label="$1"
+            shift
+            local status=0
+            npm audit --package-lock-only --ignore-scripts --audit-level=low --json "$@" >"$tmp/$label.json" 2>"$tmp/$label.log" || status=$?
+            node ../scripts/security/frontend-candidate.mjs report "$label" "$tmp/$label.json" "$status"
+          }
+          audit baseline-full
+          audit baseline-runtime --omit=dev
+          node ../scripts/security/frontend-candidate.mjs apply "$CANDIDATE"
+          npm install --package-lock-only --ignore-scripts --strict-peer-deps --no-audit --no-fund >"$tmp/resolve.log" 2>&1 || {
+            echo "::error::Candidate resolution failed; inspect privately"
+            exit 1
+          }
+          node ../scripts/security/frontend-candidate.mjs validate "$CANDIDATE"
+          audit candidate-full
+          audit candidate-runtime --omit=dev
+          sha256sum package.json package-lock.json
+      - name: Clean install, typecheck, unit tests and production build
+        working-directory: frontend
+        run: |
+          npm ci --strict-peer-deps
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Functional dependency smoke checks
+        working-directory: frontend
+        run: node ../scripts/security/frontend-candidate.mjs smoke
+      - name: Verify install did not rewrite candidate
+        working-directory: frontend
+        run: node ../scripts/security/frontend-candidate.mjs validate "${{ matrix.candidate }}"
+      - name: Upload tested candidate manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frontend-candidate-${{ matrix.candidate }}
+          path: |
+            frontend/package.json
+            frontend/package-lock.json
+          if-no-files-found: error
+          retention-days: 7
