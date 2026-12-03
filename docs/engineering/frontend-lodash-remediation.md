@@ -1,0 +1,7 @@
+# Lodash ES remediation follow-up
+
+Candidate run 47100270131, job 144231878460, artifact 15713169851 passed strict npm ci, typecheck, 62 tests, build and functional dependency smoke checks. Full audit 16 -> 9, runtime 12 -> 5. The downloaded resolver artifacts matched recorded SHA-256 values (manifest 537a209c5183d5f8c61ea74404dbab163a81c774e53ff29cda120bc619474f93; lock 3072038dffb346849aa8f05f22cc01badd6ef570bcf26dcdf50d4098619a09bc).
+
+Main advanced while reviewing the candidate. Do not copy the old artifact over newer Tiptap/React changes. This draft ports only the verified Lodash ES package version, registry URL and integrity value onto current main (693b69aab47240d9024f571c478d7b6fe48476aa), preserving the new graph and native Rolldown libc selectors. This is a targeted port of a tested resolver result, not a freshly resolved lock for the new base. Require fresh npm ci, full CI, full/runtime audit and browser diagram review. Regenerate with npm on the new base before marking ready if the lock is inconsistent. No automatic merge.
+
+PR #63's temporary candidate workflow was merged during investigation; this draft removes that workflow and helper, not its evidence document. Remaining KaTeX and NanoID candidates need review of combined effects and browser compatibility; Glob/Minimatch candidate failed npm ci. No audit exceptions. No credential disclosure. YM-01-05 remains gated on current main CI and independent review.
