@@ -3,7 +3,7 @@
 Tests run with ``YMER_ENV=test``, so the app connects to ``YMER_TEST_DATABASE_URL``
 (the ``ymer_test`` database created by Docker Compose). Tests marked ``db`` are
 skipped when that database is unreachable, so the rest of the suite still runs
-without Docker.
+without Docker. CI sets YMER_REQUIRE_TEST_DB=1 to fail instead of skipping.
 """
 
 import os
@@ -39,10 +39,19 @@ def database_available() -> bool:
         engine.dispose()
 
 
+def _require_or_skip_database(available: bool) -> None:
+    if available:
+        return
+    message = "Postgres not reachable at YMER_TEST_DATABASE_URL (run `docker compose up -d`)"
+    if os.environ.get("YMER_REQUIRE_TEST_DB") == "1":
+        pytest.fail(message, pytrace=False)
+    pytest.skip(message)
+
+
 @pytest.fixture(autouse=True)
 def _skip_without_database(request, database_available):
-    if request.node.get_closest_marker("db") and not database_available:
-        pytest.skip("Postgres not reachable at YMER_TEST_DATABASE_URL (run `docker compose up -d`)")
+    if request.node.get_closest_marker("db") or os.environ.get("YMER_REQUIRE_TEST_DB") == "1":
+        _require_or_skip_database(database_available)
 
 
 @pytest.fixture
@@ -84,8 +93,7 @@ def alembic_config() -> Config:
 @pytest.fixture(scope="session")
 def migrated_database(database_available):
     """Rebuild the test database schema from the migrations once per test run."""
-    if not database_available:
-        pytest.skip("Postgres not reachable at YMER_TEST_DATABASE_URL (run `docker compose up -d`)")
+    _require_or_skip_database(database_available)
     config = alembic_config()
     command.downgrade(config, "base")
     command.upgrade(config, "head")
