@@ -37,7 +37,6 @@ import argparse
 import json
 import re
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -134,6 +133,8 @@ def _locked_project(data: dict) -> dict:
 
 def updated_python_lock(new_version: str) -> str:
     """Change only the local package version; preserve every dependency and hash."""
+    import tomllib
+
     original = PY_LOCK.read_text(encoding="utf-8")
     before = tomllib.loads(original)
     root = _locked_project(before)
@@ -150,6 +151,8 @@ def updated_python_lock(new_version: str) -> str:
 
 def found_versions() -> dict[str, str]:
     """Return the version each manifest currently declares, keyed by file."""
+    import tomllib
+
     found: dict[str, str] = {}
     for path, pattern in ((PYPROJECT, PYPROJECT_RE), (PY_INIT, PY_INIT_RE)):
         found[str(path.relative_to(ROOT))] = _single(pattern, path.read_text(), path)[1]

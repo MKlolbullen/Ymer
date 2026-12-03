@@ -45,10 +45,8 @@ on:
       - "packaging/**"
       - "desktop/**"
       - "scripts/version.py"
-      - "backend/pyproject.toml"
-      - "backend/uv.lock"
-      - "backend/build-requirements.txt"
-      - "backend/MANIFEST.in"
+      - "backend/**"
+      - "infra/factory/**"
       - "VERSION"
   workflow_dispatch:
     inputs:
