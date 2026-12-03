@@ -1,11 +1,14 @@
 # Ymer API, AI worker and Factory worker (one image, different commands).
 # Build from the repository root: docker build -f packaging/docker/api.Dockerfile .
 FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /usr/local/bin/uv
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/app/backend/.venv/bin:$PATH"
 
 # git: Factory delivery pushes releases to GitHub/GitLab over HTTPS.
 RUN apt-get update \
@@ -17,9 +20,15 @@ RUN apt-get update \
 WORKDIR /app
 # The Modal sandbox builds its images from infra/factory, found relative to the source.
 COPY infra/factory infra/factory
-COPY backend/pyproject.toml backend/
+COPY backend/pyproject.toml backend/uv.lock backend/build-requirements.txt backend/MANIFEST.in backend/
 COPY backend/ymer backend/ymer
-RUN pip install -e "./backend[server,modal]"
+# Preserve the editable layout used by Modal's relative Dockerfile path.
+# Runtime graph is locked, with separate hash-checked PEP 517 build tooling.
+RUN cd backend \
+ && uv lock --check \
+ && uv sync --locked --no-dev --python 3.12 --extra server --extra modal --build-constraint build-requirements.txt --require-build-hashes \
+ && uv pip check \
+ && .venv/bin/python -c 'from ymer.factory.sandbox.modal import DEFAULT_DOCKERFILES; assert DEFAULT_DOCKERFILES.is_dir()'
 COPY backend/alembic.ini backend/wsgi.py backend/gunicorn.conf.py backend/
 COPY backend/migrations backend/migrations
 COPY VERSION ./

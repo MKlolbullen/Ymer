@@ -182,7 +182,7 @@ Use a fresh VM and the portable server bundle from a release containing `flask -
 
 Use a Linux shell, either on Linux itself or inside a WSL 2 distribution. For WSL, enable your distribution under **Docker Desktop → Settings → Resources → WSL Integration** and clone into your Linux home directory. Install the development prerequisites **inside that distribution**.
 
-You need Git, Bash, Python **3.12+** with `venv`, Node.js **22.18+**, npm, curl, and a running Docker engine with Compose. GNU Make is also needed if you select Docker for Factory builds. From your Linux shell:
+You need Git, Bash, Python **3.12+**, uv **0.13.12**, Node.js **22.18+**, npm, curl, and a running Docker engine with Compose. GNU Make is also needed if you select Docker for Factory builds. From your Linux shell:
 
 ```bash
 git clone https://github.com/MKlolbullen/Ymer.git

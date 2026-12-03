@@ -63,7 +63,7 @@ jobs:
         working-directory: backend
         run: |
           uv lock --check
-          uv sync --locked --python 3.12 --extra dev
+          uv sync --locked --python 3.12 --extra dev --build-constraint build-requirements.txt --require-build-hashes
       - name: Lint and format
         working-directory: backend
         run: |
@@ -71,6 +71,26 @@ jobs:
           .venv/bin/ruff format --check .
       - name: Version consistency
         run: backend/.venv/bin/python scripts/version.py check
+      - name: Verify release bump and stale-lock rejection
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git archive HEAD VERSION scripts/version.py backend/pyproject.toml backend/uv.lock backend/build-requirements.txt backend/ymer frontend/package.json frontend/package-lock.json collab/package.json collab/package-lock.json desktop/package.json desktop/package-lock.json desktop/src-tauri/Cargo.toml desktop/src-tauri/Cargo.lock desktop/src-tauri/tauri.conf.json desktop/src-tauri/tauri.android.conf.json desktop/src-tauri/tauri.ios.conf.json | tar -x -C "$tmp"
+          cd "$tmp"
+          python scripts/version.py set 0.2.0-rc.1
+          python scripts/version.py check --tag v0.2.0-rc.1
+          cd backend
+          uv lock --check
+          before=$(sha256sum uv.lock)
+          python -c 'from pathlib import Path; p = Path("pyproject.toml"); p.write_text(p.read_text().replace("version = \"0.2.0rc1\"", "version = \"0.2.0rc2\"", 1))'
+          if uv lock --check; then
+            echo "::error::Stale lockfile was accepted"
+            exit 1
+          fi
+          test "$before" = "$(sha256sum uv.lock)"
+          echo "Release bump and stale-lock negative control passed"
       - name: Verify missing database fails closed
         working-directory: backend
         env:

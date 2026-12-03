@@ -29,23 +29,20 @@ jobs:
         with:
           version: '0.13.12'
           enable-cache: false
-      - name: Resolve and audit Python dependencies
+      - name: Audit locked Python dependencies and build requirements
         working-directory: backend
         shell: bash
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          if ! uv pip compile pyproject.toml --all-extras --python-version 3.12 -o "$tmp/requirements.txt" >"$tmp/resolve.log" 2>&1; then
-            echo "::error::Python dependency resolution failed (raw log suppressed)"
+          # Export the actual committed graph. Never silently re-resolve during an audit.
+          if ! uv lock --check >"$tmp/lock.log" 2>&1 || ! uv export --locked --all-extras --no-hashes --no-emit-project --format requirements-txt -o "$tmp/requirements.txt" >"$tmp/export.log" 2>&1; then
+            echo "::error::Python lock verification/export failed (raw log suppressed)"
             exit 1
           fi
-          # Resolve declared PEP 517 build-system requirements independently.
-          python -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))' >"$tmp/build.in"
-          if ! uv pip compile "$tmp/build.in" --python-version 3.12 -o "$tmp/build.txt" >"$tmp/build.log" 2>&1; then
-            echo "::error::Build-system dependency resolution failed (raw log suppressed)"
-            exit 1
-          fi
+          # Audit the separately hash-pinned PEP 517 build backend.
+          python -c 'from pathlib import Path; print("\n".join(line.split(" --hash=")[0] for line in Path("build-requirements.txt").read_text().splitlines() if line.strip() and not line.startswith("#")))' >"$tmp/build.txt"
           # The audit tool itself is installed from an independently hash-locked wheel set.
           uv venv --python 3.12 "$tmp/audit-env"
           if ! uv --no-config pip sync --python "$tmp/audit-env/bin/python" --only-binary=:all: --require-hashes ../scripts/security/audit-tools.txt >"$tmp/tool-install.log" 2>&1; then

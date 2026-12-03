@@ -14,7 +14,7 @@ workers in this terminal. Ctrl+C stops the host processes. To stop the container
 and keep their volumes, run "docker compose stop" from the repository root.
 
 --install-only  Prepare .env and install project packages without starting services.
-Prerequisites: Bash, Python 3.12+ with venv, Node.js 22.18+ and npm.
+Prerequisites: Bash, Python 3.12+, uv 0.13.12, Node.js 22.18+ and npm.
 Starting services also requires curl and a running Docker engine with Compose v2.
 Factory Docker builds also use make. Set PYTHON to select a Python interpreter.
 HELP
@@ -32,6 +32,7 @@ esac
 python=${PYTHON:-python3}
 require "$python"
 "$python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' || fail "Select Python 3.12+ with PYTHON=/path/to/python."
+require uv
 require node
 require npm
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major < 22 || (major === 22 && minor < 18) ? 1 : 0)' || fail "Node.js 22.18+ is required."
@@ -69,19 +70,16 @@ PY
 fi
 
 venv="$root/backend/.venv"
-if [[ ! -x "$venv/bin/python" ]]; then "$python" -m venv "$venv"; fi
-"$venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' ||
-  fail "backend/.venv uses an older Python. Move it aside, then rerun with Python 3.12+."
+python_path=$("$python" -c 'import sys; print(sys.executable)')
+if [[ -x "$venv/bin/python" ]]; then
+  "$venv/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' ||
+    fail "backend/.venv uses an older Python. Move it aside, then rerun with Python 3.12+."
+fi
 echo "Installing backend, collaboration and frontend dependencies..."
 backend_install() {
-  if command -v uv >/dev/null; then
-    uv pip install --python "$venv/bin/python" -e "./backend[$1]"
-  else
-    "$venv/bin/python" -m pip --version >/dev/null 2>&1 || "$venv/bin/python" -m ensurepip
-    "$venv/bin/python" -m pip install -e "./backend[$1]"
-  fi
+  (cd backend && uv lock --check && uv sync --locked --python "$python_path" --extra dev --build-constraint build-requirements.txt --require-build-hashes "$@")
 }
-backend_install dev
+backend_install
 (cd collab && npm ci --include=dev)
 (cd frontend && npm ci --include=dev)
 if [[ ${1:-} == --install-only ]]; then echo "Ymer dependencies installed."; exit 0; fi
@@ -108,7 +106,7 @@ PY
 )
 if [[ $features == *modal-sandbox* ]]; then
   echo "Installing the Modal client for the hosted build sandbox..."
-  backend_install dev,modal
+  backend_install --extra modal
 fi
 if [[ $features == *factory-images* ]]; then
   require make

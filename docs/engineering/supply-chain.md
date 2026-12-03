@@ -59,3 +59,7 @@ Gitleaks receives a runner-created config extending the pinned binary defaults, 
 Rust warnings support both list and count/list report formats, rejecting mismatches. Secret redaction regression tests capture stderr as well as stdout. The frontend cross-spawn candidate is separated into PR #43.
 
 Audit-tool lock: scripts/security/audit-tools.txt was generated and installed successfully in job 144153846071 using uv 0.13.12 and pip-audit 2.10.1, with --require-hashes and wheel-only installation. SHA-256: 5711da19f4acca036d71ef8dd1fdda36348a0256220155acddd11d328bcf3a43. Renew this lock through a reviewed resolver run when the tool is upgraded. The audited dependency graphs and live advisory databases remain independent of the scanner lock.
+
+## YM-01-04B locked application audit
+
+The follow-up to merged PR #42 replaces fresh Python resolution with uv lock --check and uv export --locked --all-extras --no-hashes --no-emit-project. The separate build audit uses the exact pinned build requirement. Results cover the Python 3.12/Linux marker selection; no claim of all-platform vulnerability coverage. Dependabot uses uv for the backend. No frontend or history findings are suppressed.
