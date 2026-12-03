@@ -49,3 +49,11 @@ Frontend remediation requires a registry-resolved candidate lockfile, fresh audi
 Second execution (47075671980) localized the workflow-lint failure to three existing release shell blocks. The follow-up separates version command substitutions from output writes, avoids parsing ls and early pipe termination during Android collection, and writes checksums through a temporary file. No signing credentials, release triggers, package destinations or publishing permissions are changed. Re-run the release PR builds before merging.
 
 RustSec warnings: chrono 0.4.45 (RUSTSEC-2026-0543, unmaintained), proc-macro-error 1.0.4 (RUSTSEC-2024-0370, unmaintained), glib 0.18.5 (RUSTSEC-2024-0429, unsound), pin-project-lite 0.2.18 and sha2 0.11.2 (yanked). These are not zero-risk merely because the vulnerability count is zero. Trace reverse dependencies, check platform scope and resolve via a separate compatible Cargo.lock update, particularly the unsound and yanked packages.
+
+## Review hardening
+
+Python PEP 517 declared build-system dependencies are now resolved and audited separately. uv is pinned to 0.13.12. A hash-pinned pip-audit tool environment still needs a resolver-generated lock and is an explicit outstanding review item. No claims of complete toolchain reproducibility until that is committed.
+
+Gitleaks receives a runner-created config extending the pinned binary defaults, an empty runner-owned ignore file and --ignore-gitleaks-allow. The isolated control contains an attempted suppression and must still fail with the finding exit code. This prevents repository configuration from silently suppressing matches; workflow and script changes still require trusted human review (PR jobs themselves are not a security sandbox).
+
+Rust warnings support both list and count/list report formats, rejecting mismatches. Secret redaction regression tests capture stderr as well as stdout. The frontend cross-spawn candidate is separated into PR #43.

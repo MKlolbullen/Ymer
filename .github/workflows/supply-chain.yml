@@ -27,6 +27,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: '0.13.12'
           enable-cache: false
       - name: Resolve and audit Python dependencies
         working-directory: backend
@@ -39,9 +40,20 @@ jobs:
             echo "::error::Python dependency resolution failed (raw log suppressed)"
             exit 1
           fi
-          status=0
-          uvx --python 3.12 --from pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip -r "$tmp/requirements.txt" --format json >"$tmp/audit.json" 2>"$tmp/audit.log" || status=$?
-          python ../scripts/security_audit_summary.py python "$tmp/audit.json" "$status"
+          # Resolve declared PEP 517 build-system requirements independently.
+          python -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))' >"$tmp/build.in"
+          if ! uv pip compile "$tmp/build.in" --python-version 3.12 -o "$tmp/build.txt" >"$tmp/build.log" 2>&1; then
+            echo "::error::Build-system dependency resolution failed (raw log suppressed)"
+            exit 1
+          fi
+          failed=0
+          for scope in requirements build; do
+            status=0
+            uvx --python 3.12 --from pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip -r "$tmp/$scope.txt" --format json >"$tmp/$scope.json" 2>"$tmp/audit.log" || status=$?
+            echo "Python audit scope: $scope"
+            python ../scripts/security_audit_summary.py python "$tmp/$scope.json" "$status" || failed=1
+          done
+          exit "$failed"
 
   javascript:
     name: npm audit (${{ matrix.directory }})
@@ -119,10 +131,14 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $tmp/tool.tgz" | sha256sum --check
           tar -xzf "$tmp/tool.tgz" -C "$tmp" gitleaks
           tool="$tmp/gitleaks"
+          # Select the verified binary's built-in rules; ignore PR-provided suppression files and comments.
+          printf '[extend]\nuseDefault = true\n' >"$tmp/trusted.toml"
+          : >"$tmp/.gitleaksignore"
+          policy=(--config "$tmp/trusted.toml" --gitleaks-ignore-path "$tmp/.gitleaksignore" --ignore-gitleaks-allow)
           # No scanner output, raw reports, fingerprints or secret locations in CI logs.
           scan() {
             local label="$1" repo="$2" range="$3" report="$tmp/$1.json" status=0
-            "$tool" git --redact=100 --exit-code 23 --no-banner \
+            "$tool" git "${policy[@]}" --redact=100 --exit-code 23 --no-banner \
               --report-format json --report-path "$report" \
               --log-opts="$range" "$repo" >"$tmp/$label.log" 2>&1 || status=$?
             python "$GITHUB_WORKSPACE/scripts/security_audit_summary.py" secrets "$report" "$status" "$label"
@@ -130,11 +146,13 @@ jobs:
           # A synthetic high-entropy API-key-shaped value tests the detection path.
           mkdir "$tmp/control"
           git -C "$tmp/control" init -q
-          python -c 'import secrets; print("api_key = " + chr(34) + secrets.token_hex(24) + chr(34))' >"$tmp/control/control.txt"
-          git -C "$tmp/control" add control.txt
+          python -c 'import secrets; print("api_key = " + chr(34) + secrets.token_hex(24) + chr(34) + " # gitleaks:allow")' >"$tmp/control/control.txt"
+          # A repository-controlled allowlist must not hide the synthetic match.
+          printf '[allowlist]\npaths = [".*"]\n' >"$tmp/control/.gitleaks.toml"
+          git -C "$tmp/control" add control.txt .gitleaks.toml
           git -C "$tmp/control" -c user.name=Control -c user.email=control@example.invalid commit -qm control
           control=0
-          "$tool" git --redact=100 --exit-code 23 --no-banner "$tmp/control" >"$tmp/control.log" 2>&1 || control=$?
+          "$tool" git "${policy[@]}" --redact=100 --exit-code 23 --no-banner "$tmp/control" >"$tmp/control.log" 2>&1 || control=$?
           if [ "$control" -ne 23 ]; then
             echo "::error::Secret scanner negative control failed; raw output suppressed"
             exit 1

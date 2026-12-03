@@ -9,7 +9,8 @@ from scripts.security_audit_summary import summarize
 class AuditSummaryTests(unittest.TestCase):
     def test_secret_values_never_printed(self):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             self.assertEqual(
                 summarize("secrets", [{"Secret": "SYNTHETIC_TEST_VALUE", "File": "private.txt"}], 23, "history"),
                 1,
@@ -17,6 +18,8 @@ class AuditSummaryTests(unittest.TestCase):
         self.assertIn("1 potential secret", output.getvalue())
         self.assertNotIn("SYNTHETIC_TEST_VALUE", output.getvalue())
         self.assertNotIn("private.txt", output.getvalue())
+        self.assertNotIn("SYNTHETIC_TEST_VALUE", errors.getvalue())
+        self.assertNotIn("private.txt", errors.getvalue())
 
     def test_lint_omits_raw_messages_and_snippets(self):
         data = [{
@@ -56,6 +59,24 @@ class AuditSummaryTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             self.assertEqual(summarize("rust", data, 0), 0)
         self.assertIn("unmaintained warnings: 1", output.getvalue())
+
+    def test_rust_wrapped_warnings_count(self):
+        data = {
+            "vulnerabilities": {"count": 0, "list": []},
+            "warnings": {"unmaintained": {"count": 1, "list": [{}]}},
+        }
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(summarize("rust", data, 0), 0)
+        self.assertIn("unmaintained warnings: 1", output.getvalue())
+
+    def test_rust_wrapped_warning_mismatch_rejected(self):
+        data = {
+            "vulnerabilities": {"count": 0, "list": []},
+            "warnings": {"unsound": {"count": 2, "list": []}},
+        }
+        with self.assertRaises(ValueError):
+            summarize("rust", data, 0)
 
 
 if __name__ == "__main__":

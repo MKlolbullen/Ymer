@@ -80,8 +80,18 @@ def summarize(kind: str, data: object, status: int, label: str = "") -> int:
             print(f"{safe(package['name'])} {safe(package['version'])}: "
                   f"{safe(entry['advisory']['id'])}")
         for category, warnings in sorted(data.get("warnings", {}).items()):
-            print(f"RustSec {safe(category)} warnings: {len(warnings)}")
-            for warning in warnings:
+            # Accept both the list-shaped report and count/list wrapper.
+            if isinstance(warnings, dict):
+                entries = warnings["list"]
+                count = warnings["count"]
+                if type(count) is not int or count < 0 or count != len(entries):
+                    raise ValueError("inconsistent Rust warning count")
+            else:
+                entries = warnings
+            if not isinstance(entries, list):
+                raise ValueError("invalid Rust warning report")
+            print(f"RustSec {safe(category)} warnings: {len(entries)}")
+            for warning in entries:
                 package = warning.get("package", {})
                 advisory = warning.get("advisory") or {}
                 print(
