@@ -69,6 +69,10 @@ jobs:
         run: |
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
+      - name: Version command on system Python
+        run: |
+          python3 scripts/version.py
+          python3 scripts/version.py pep440
       - name: Version consistency
         run: backend/.venv/bin/python scripts/version.py check
       - name: Verify release bump and stale-lock rejection
