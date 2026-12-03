@@ -197,7 +197,7 @@ export COMPOSE_PROJECT_NAME=ymer-dev
 
 Keep `COMPOSE_PROJECT_NAME=ymer-dev` set for **every development Compose command**, including in new terminals, when a release installation shares the same Docker engine. Both manifests otherwise default to the project name `ymer` and use the same volume names.
 
-Open **http://localhost:5173** after the installer prints its ready message. The script prepares `.env`, installs the backend from `backend/pyproject.toml` and the two Node projects from their lockfiles, starts PostgreSQL, Redis and MinIO in Docker, and runs migrations. The API, collaboration server, frontend and configured workers run in the foreground on the host. Press **Ctrl+C** to stop them, then run `docker compose stop` in the same shell to stop the infrastructure.
+Open **http://localhost:5173** after the installer prints its ready message. The script prepares `.env`, installs the backend from `backend/uv.lock` with hash-checked build requirements and the two Node projects from their lockfiles, starts PostgreSQL, Redis and MinIO in Docker, and runs migrations. The API, collaboration server, frontend and configured workers run in the foreground on the host. Press **Ctrl+C** to stop them, then run `docker compose stop` in the same shell to stop the infrastructure.
 
 - To install only the dependencies and prepare `.env`, run `./install.sh --install-only`.
 - To select another Python interpreter, run, for example, `PYTHON=python3.12 ./install.sh`.
