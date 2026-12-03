@@ -170,8 +170,8 @@ jobs:
             -o "$tmp/tool.tgz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tmp/tool.tgz" | sha256sum --check
           tar -xzf "$tmp/tool.tgz" -C "$tmp" actionlint
-          if ! "$tmp/actionlint" -no-color >"$tmp/lint.log" 2>&1; then
-            echo "::error::Workflow validation failed; run actionlint locally for details"
+          if ! "$tmp/actionlint" -no-color -format '{{json .}}' >"$tmp/lint.json" 2>"$tmp/lint.log"; then
+            python scripts/security_audit_summary.py lint "$tmp/lint.json" 1
             exit 1
           fi
           echo "Workflow validation passed"

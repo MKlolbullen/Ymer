@@ -19,6 +19,18 @@ def safe(value: object) -> str:
 
 
 def summarize(kind: str, data: object, status: int, label: str = "") -> int:
+    if kind == "lint":
+        if not isinstance(data, list) or not data:
+            raise ValueError("missing lint diagnostics")
+        for finding in data:
+            # Never include the source snippet or arbitrary diagnostic message.
+            print(
+                f"Workflow lint: {safe(finding['filepath'])}:"
+                f"{int(finding['line'])}:{int(finding['column'])} "
+                f"[{safe(finding['kind'])}]"
+            )
+        return 1
+
     if kind == "secrets":
         if not isinstance(data, list) or status not in (0, 23):
             raise ValueError("invalid secret report")
@@ -67,6 +79,14 @@ def summarize(kind: str, data: object, status: int, label: str = "") -> int:
                   f"{safe(entry['advisory']['id'])}")
         for category, warnings in sorted(data.get("warnings", {}).items()):
             print(f"RustSec {safe(category)} warnings: {len(warnings)}")
+            for warning in warnings:
+                package = warning.get("package", {})
+                advisory = warning.get("advisory") or {}
+                print(
+                    f"  {safe(package.get('name', 'unknown'))} "
+                    f"{safe(package.get('version', 'unknown'))}: "
+                    f"{safe(advisory.get('id', 'no-advisory-id'))}"
+                )
     else:
         raise ValueError("unknown audit type")
 

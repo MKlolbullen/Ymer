@@ -18,6 +18,18 @@ class AuditSummaryTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_TEST_VALUE", output.getvalue())
         self.assertNotIn("private.txt", output.getvalue())
 
+    def test_lint_omits_raw_messages_and_snippets(self):
+        data = [{
+            "filepath": ".github/workflows/ci.yml",
+            "line": 8, "column": 2, "kind": "expression",
+            "message": "SYNTHETIC_PRIVATE_MESSAGE", "snippet": "SYNTHETIC_PRIVATE_SNIPPET",
+        }]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(summarize("lint", data, 1), 1)
+        self.assertIn("ci.yml:8:2 [expression]", output.getvalue())
+        self.assertNotIn("SYNTHETIC_PRIVATE", output.getvalue())
+
     def test_inconsistent_secret_exit_rejected(self):
         with self.assertRaises(ValueError):
             summarize("secrets", [{"Secret": "test"}], 0)

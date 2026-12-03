@@ -39,3 +39,9 @@ New action references use upstream commit SHAs verified against their published 
 - Reconcile Dependabot Python ecosystem with chosen lockfile format in B.
 
 No baseline vulnerability counts have been measured at preparation time.
+
+## Initial execution — run 47074911282
+
+Python resolved graph, collaboration and desktop npm lockfiles: zero vulnerability findings. Rust: zero vulnerability findings; two unmaintained, one unsound and two yanked warnings need package-level triage. Frontend: 17 affected package entries (including propagated advisories); do not equate this with 17 distinct CVEs. Secret scanner synthetic control passed, PR range zero findings, reachable history two potential findings. Historical values remain undisclosed; privately validate and rotate genuine secrets before any history rewrite. Workflow lint failed with raw diagnostics suppressed; follow-up exposes only file, line, column and rule kind, never snippets or messages. No blanket ignores or threshold changes.
+
+Frontend remediation requires a registry-resolved candidate lockfile, fresh audit, typecheck, unit tests and production build. Do not use npm audit fix --force or silently weaken the audit level. Review drawing, Mermaid and offline behavior separately before merge.
