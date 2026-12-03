@@ -1,0 +1,201 @@
+name: Supply-chain security
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: Python dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.12'
+          enable-cache: false
+      - name: Resolve and audit Python dependencies
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          if ! uv pip compile pyproject.toml --all-extras --python-version 3.12 -o "$tmp/requirements.txt" >"$tmp/resolve.log" 2>&1; then
+            echo "::error::Python dependency resolution failed (raw log suppressed)"
+            exit 1
+          fi
+          # Resolve declared PEP 517 build-system requirements independently.
+          python -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))' >"$tmp/build.in"
+          if ! uv pip compile "$tmp/build.in" --python-version 3.12 -o "$tmp/build.txt" >"$tmp/build.log" 2>&1; then
+            echo "::error::Build-system dependency resolution failed (raw log suppressed)"
+            exit 1
+          fi
+          # The audit tool itself is installed from an independently hash-locked wheel set.
+          uv venv --python 3.12 "$tmp/audit-env"
+          if ! uv --no-config pip sync --python "$tmp/audit-env/bin/python" --only-binary=:all: --require-hashes ../scripts/security/audit-tools.txt >"$tmp/tool-install.log" 2>&1; then
+            echo "::error::Hash-locked audit tool installation failed"
+            exit 1
+          fi
+          failed=0
+          for scope in requirements build; do
+            status=0
+            "$tmp/audit-env/bin/pip-audit" --strict --no-deps --disable-pip -r "$tmp/$scope.txt" --format json >"$tmp/$scope.json" 2>"$tmp/audit.log" || status=$?
+            echo "Python audit scope: $scope"
+            python ../scripts/security_audit_summary.py python "$tmp/$scope.json" "$status" || failed=1
+          done
+          exit "$failed"
+
+  javascript:
+    name: npm audit (${{ matrix.directory }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: [frontend, collab, desktop]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: Audit committed npm lockfile
+        working-directory: ${{ matrix.directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          status=0
+          npm audit --package-lock-only --ignore-scripts --audit-level=low --registry=https://registry.npmjs.org --json >"$tmp/audit.json" 2>"$tmp/audit.log" || status=$?
+          python ../scripts/security_audit_summary.py npm "$tmp/audit.json" "$status"
+
+  rust:
+    name: Rust dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install verified cargo-audit and audit workspace lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz \
+            -o "$tmp/tool.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $tmp/tool.tgz" | sha256sum --check
+          tar -xzf "$tmp/tool.tgz" -C "$tmp"
+          tool="$(find "$tmp" -type f -name cargo-audit -print -quit)"
+          test -n "$tool"
+          test -x "$tool"
+          status=0
+          (cd desktop/src-tauri && "$tool" audit --file Cargo.lock --json) >"$tmp/audit.json" 2>"$tmp/audit.log" || status=$?
+          python scripts/security_audit_summary.py rust "$tmp/audit.json" "$status"
+
+  secrets:
+    name: Redacted secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install verified Gitleaks and scan Git history
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            -o "$tmp/tool.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $tmp/tool.tgz" | sha256sum --check
+          tar -xzf "$tmp/tool.tgz" -C "$tmp" gitleaks
+          tool="$tmp/gitleaks"
+          # Select the verified binary's built-in rules; ignore PR-provided suppression files and comments.
+          printf '[extend]\nuseDefault = true\n' >"$tmp/trusted.toml"
+          : >"$tmp/.gitleaksignore"
+          policy=(--config "$tmp/trusted.toml" --gitleaks-ignore-path "$tmp/.gitleaksignore" --ignore-gitleaks-allow)
+          # No scanner output, raw reports, fingerprints or secret locations in CI logs.
+          scan() {
+            local label="$1" repo="$2" range="$3" report="$tmp/$1.json" status=0
+            "$tool" git "${policy[@]}" --redact=100 --exit-code 23 --no-banner \
+              --report-format json --report-path "$report" \
+              --log-opts="$range" "$repo" >"$tmp/$label.log" 2>&1 || status=$?
+            python "$GITHUB_WORKSPACE/scripts/security_audit_summary.py" secrets "$report" "$status" "$label"
+          }
+          # A synthetic high-entropy API-key-shaped value tests the detection path.
+          mkdir "$tmp/control"
+          git -C "$tmp/control" init -q
+          python -c 'import secrets; print("api_key = " + chr(34) + secrets.token_hex(24) + chr(34) + " # gitleaks:allow")' >"$tmp/control/control.txt"
+          # A repository-controlled allowlist must not hide the synthetic match.
+          printf '[allowlist]\npaths = [".*"]\n' >"$tmp/control/.gitleaks.toml"
+          git -C "$tmp/control" add control.txt .gitleaks.toml
+          git -C "$tmp/control" -c user.name=Control -c user.email=control@example.invalid commit -qm control
+          control=0
+          "$tool" git "${policy[@]}" --redact=100 --exit-code 23 --no-banner "$tmp/control" >"$tmp/control.log" 2>&1 || control=$?
+          if [ "$control" -ne 23 ]; then
+            echo "::error::Secret scanner negative control failed; raw output suppressed"
+            exit 1
+          fi
+          echo "Secret scanner negative control passed"
+          failed=0
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
+            base="$(git merge-base "$PR_BASE" "$PR_HEAD")"
+            scan pull-request "$GITHUB_WORKSPACE" "$base..$PR_HEAD" || failed=1
+          fi
+          scan reachable-history "$GITHUB_WORKSPACE" '--all' || failed=1
+          exit "$failed"
+
+  workflows:
+    name: Workflow syntax audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Test audit summary parser
+        run: python -m unittest discover -s scripts/tests -p 'test_security_audit_summary.py'
+      - name: Run verified actionlint
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            -o "$tmp/tool.tgz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tmp/tool.tgz" | sha256sum --check
+          tar -xzf "$tmp/tool.tgz" -C "$tmp" actionlint
+          if ! "$tmp/actionlint" -no-color -format '{{json .}}' >"$tmp/lint.json" 2>"$tmp/lint.log"; then
+            python scripts/security_audit_summary.py lint "$tmp/lint.json" 1
+            exit 1
+          fi
+          echo "Workflow validation passed"
