@@ -31,6 +31,24 @@ if (mode === "apply") {
   assert.deepEqual(lock.packages[""].devDependencies, pkg.devDependencies);
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (!path) continue;
+    if (entry.inBundle === true && !entry.resolved && !entry.integrity) {
+      // Only pre-existing bundled entries covered by their registry parent's integrity.
+      const bundled = {
+        "@emnapi/core": "1.11.3",
+        "@emnapi/runtime": "1.11.3",
+        "@emnapi/wasi-threads": "1.2.3",
+        "@napi-rs/wasm-runtime": "1.2.2",
+        "@tybys/wasm-util": "0.10.3",
+        tslib: "2.8.1",
+      };
+      const parent = "node_modules/@tailwindcss/oxide-wasm32-wasi";
+      const prefix = parent + "/node_modules/";
+      assert(path.startsWith(prefix), "unexpected bundled dependency path");
+      assert.equal(bundled[path.slice(prefix.length)], entry.version);
+      const carrier = lock.packages[parent];
+      assert(carrier?.resolved && carrier?.integrity, "missing bundled carrier integrity");
+      continue;
+    }
     assert.equal(typeof entry.resolved, "string", "non-registry dependency");
     const url = new URL(entry.resolved);
     assert.equal(url.origin, "https://registry.npmjs.org");
