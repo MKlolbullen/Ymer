@@ -1,0 +1,109 @@
+name: Dependency resolution candidates
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/dependency-candidates.yml'
+      - 'backend/pyproject.toml'
+      - 'backend/uv.lock'
+      - 'frontend/package.json'
+      - 'frontend/package-lock.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidates-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python-lock:
+    name: Python lock candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.12'
+          enable-cache: false
+      - name: Resolve universal Python lock and validate both profiles
+        working-directory: backend
+        shell: bash
+        env:
+          UV_DEFAULT_INDEX: https://pypi.org/simple
+        run: |
+          set -euo pipefail
+          uv --version
+          uv lock --python 3.12
+          uv lock --check
+          uv sync --locked --python 3.12 --extra dev
+          uv run --locked --extra dev ruff check .
+          uv run --locked --extra dev pytest -m 'not db and not live' --durations=5
+          uv sync --locked --python 3.12 --no-dev --extra server --extra modal
+          uv lock --check
+          sha256sum uv.lock
+      - name: Publish lock candidate (no credentials or logs)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: python-uv-lock-candidate
+          path: backend/uv.lock
+          if-no-files-found: error
+          retention-days: 7
+
+  frontend-lock:
+    name: Compatible frontend audit remediation candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - name: Resolve compatible fixes without forcing major changes
+        working-directory: frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          status=0
+          npm audit fix --package-lock-only --ignore-scripts --registry=https://registry.npmjs.org >"$tmp/fix.log" 2>&1 || status=$?
+          echo "npm audit fix exit: $status (remaining findings may cause nonzero exit)"
+          git diff --exit-code -- package.json >/dev/null
+          status=0
+          npm audit --package-lock-only --ignore-scripts --audit-level=low --registry=https://registry.npmjs.org --json >"$tmp/audit.json" 2>"$tmp/audit.log" || status=$?
+          python - "$tmp/audit.json" "$status" <<'PY'
+          import json, sys
+          from pathlib import Path
+          try:
+              report = json.loads(Path(sys.argv[1]).read_text())
+              count = report["metadata"]["vulnerabilities"]["total"]
+              assert type(count) is int and count >= 0
+              assert count == len(report["vulnerabilities"])
+              assert int(sys.argv[2]) == (1 if count else 0)
+          except (OSError, ValueError, TypeError, KeyError, AssertionError):
+              raise SystemExit("Audit failed or returned an inconsistent report") from None
+          print(f"Candidate remaining affected npm packages: {count}")
+          PY
+          sha256sum package-lock.json
+      - name: Verify resolved lockfile against application
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Publish candidate lockfile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frontend-remediation-lock-candidate
+          path: frontend/package-lock.json
+          if-no-files-found: error
+          retention-days: 7
