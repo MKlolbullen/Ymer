@@ -13,7 +13,7 @@ help:
 
 setup: ## Create .env, backend venv and install collab and frontend packages
 	test -f .env || cp .env.example .env
-	cd $(BACKEND) && uv venv .venv && uv pip install -p .venv -e '.[dev]'
+	cd $(BACKEND) && uv sync --locked --python 3.12 --extra dev
 	cd $(COLLAB) && npm install
 	cd $(FRONTEND) && npm install
 

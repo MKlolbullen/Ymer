@@ -49,7 +49,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.12"
+          enable-cache: false
       - name: Initialize disposable test database
         env:
           PGHOST: 127.0.0.1
@@ -59,8 +62,8 @@ jobs:
       - name: Install
         working-directory: backend
         run: |
-          uv venv --python 3.12 .venv
-          uv pip install -p .venv -e '.[dev]'
+          uv lock --check
+          uv sync --locked --python 3.12 --extra dev
       - name: Lint and format
         working-directory: backend
         run: |
