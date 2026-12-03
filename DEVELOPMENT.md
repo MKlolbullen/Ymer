@@ -28,7 +28,7 @@ make collab      # collab service on ws://localhost:1234
 make frontend    # app on http://localhost:5173 (proxies /api to :5000, /collab to :1234)
 ```
 
-Without `make`, run `cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --require-build-hashes`. Do not replace locked setup with a fresh pip resolution.
+Without `make`, run `cd backend && uv lock --check && uv sync --locked --extra dev --require-build-hashes`. uv selects an interpreter compatible with the project's Python 3.12+ requirement. To explicitly select an interpreter, set `UV_PYTHON` (for example `UV_PYTHON=python3.12 make setup`). CI and production continue to use Python 3.12. Do not replace locked setup with a fresh pip resolution.
 
 Check everything is wired up: `curl localhost:5000/api/health/ready` should report
 `database`, `redis` and `storage` as `ok`. The sidebar of the app shows a green
