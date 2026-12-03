@@ -26,7 +26,7 @@ For private local triage, run the matching scanner in a controlled environment a
 
 ## Tool integrity
 
-New action references use upstream commit SHAs verified against their published refs; comments retain the source version. Downloaded release binaries are checked against SHA-256 digests recorded in the upstream release API. A mismatch fails before execution. pip-audit is version-pinned; its transitive tool dependencies are not yet locked. Dependabot is configured for weekly dependency updates; no automerge is enabled here.
+New action references use upstream commit SHAs verified against their published refs; comments retain the source version. Downloaded release binaries are checked against SHA-256 digests recorded in the upstream release API. A mismatch fails before execution. pip-audit and its transitive tool dependencies are hash-locked for Python 3.12/Linux x64. Dependabot is configured for weekly dependency updates; no automerge is enabled here.
 
 ## Acceptance
 
@@ -52,8 +52,10 @@ RustSec warnings: chrono 0.4.45 (RUSTSEC-2026-0543, unmaintained), proc-macro-er
 
 ## Review hardening
 
-Python PEP 517 declared build-system dependencies are now resolved and audited separately. uv is pinned to 0.13.12. A hash-pinned pip-audit tool environment still needs a resolver-generated lock and is an explicit outstanding review item. No claims of complete toolchain reproducibility until that is committed.
+Python PEP 517 declared build-system dependencies are now resolved and audited separately. uv is pinned to 0.13.12. The audit tool environment now uses a resolver-generated, hash-checked wheel lock; this covers Python 3.12/Linux x64, not other platforms.
 
 Gitleaks receives a runner-created config extending the pinned binary defaults, an empty runner-owned ignore file and --ignore-gitleaks-allow. The isolated control contains an attempted suppression and must still fail with the finding exit code. This prevents repository configuration from silently suppressing matches; workflow and script changes still require trusted human review (PR jobs themselves are not a security sandbox).
 
 Rust warnings support both list and count/list report formats, rejecting mismatches. Secret redaction regression tests capture stderr as well as stdout. The frontend cross-spawn candidate is separated into PR #43.
+
+Audit-tool lock: scripts/security/audit-tools.txt was generated and installed successfully in job 144153846071 using uv 0.13.12 and pip-audit 2.10.1, with --require-hashes and wheel-only installation. SHA-256: 5711da19f4acca036d71ef8dd1fdda36348a0256220155acddd11d328bcf3a43. Renew this lock through a reviewed resolver run when the tool is upgraded. The audited dependency graphs and live advisory databases remain independent of the scanner lock.

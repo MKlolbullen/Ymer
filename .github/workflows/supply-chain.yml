@@ -46,10 +46,16 @@ jobs:
             echo "::error::Build-system dependency resolution failed (raw log suppressed)"
             exit 1
           fi
+          # The audit tool itself is installed from an independently hash-locked wheel set.
+          uv venv --python 3.12 "$tmp/audit-env"
+          if ! uv --no-config pip sync --python "$tmp/audit-env/bin/python" --only-binary=:all: --require-hashes ../scripts/security/audit-tools.txt >"$tmp/tool-install.log" 2>&1; then
+            echo "::error::Hash-locked audit tool installation failed"
+            exit 1
+          fi
           failed=0
           for scope in requirements build; do
             status=0
-            uvx --python 3.12 --from pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip -r "$tmp/$scope.txt" --format json >"$tmp/$scope.json" 2>"$tmp/audit.log" || status=$?
+            "$tmp/audit-env/bin/pip-audit" --strict --no-deps --disable-pip -r "$tmp/$scope.txt" --format json >"$tmp/$scope.json" 2>"$tmp/audit.log" || status=$?
             echo "Python audit scope: $scope"
             python ../scripts/security_audit_summary.py python "$tmp/$scope.json" "$status" || failed=1
           done
