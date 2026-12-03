@@ -1,12 +1,88 @@
 @import "tailwindcss";
 
-/* Design tokens. Extend here as the design system grows (Phase 0, step 5). */
+@custom-variant dark (&:where([data-mode="dark"], [data-mode="dark"] *));
 @theme {
+  --color-on-brand: #fff;
+  --color-board-card: #18181b;
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --color-brand-50: oklch(0.962 0.018 272.314);
   --color-brand-500: oklch(0.585 0.233 277.117);
   --color-brand-600: oklch(0.511 0.262 276.966);
   --color-brand-700: oklch(0.457 0.24 277.023);
+}
+
+/* The existing Tailwind utilities, including portalled dialogs, inherit these ramps. */
+:root { color-scheme: light; }
+:root[data-mode="dark"] { color-scheme: dark; }
+
+:root[data-palette="darcula"] {
+  --color-zinc-950: #2b2b2b;
+  --color-zinc-900: #313335;
+  --color-zinc-800: #424548;
+  --color-zinc-700: #515355;
+  --color-zinc-500: #a8a199;
+  --color-zinc-400: #b5aea3;
+  --color-zinc-300: #d1c9bf;
+  --color-zinc-200: #e1dacf;
+  --color-zinc-100: #f0e9de;
+  --color-board-card: #3c3f41;
+  --color-brand-50: #493e2e;
+  --color-brand-500: #ffd592;
+  --color-brand-600: #ffc66d;
+  --color-brand-700: #efb65c;
+  --color-on-brand: #282116;
+  --ymer-sidebar: #242424;
+}
+
+:root[data-palette="midnight"] {
+  --color-zinc-950: #0c1a2a;
+  --color-zinc-900: #112237;
+  --color-zinc-800: #20394c;
+  --color-zinc-700: #2d4759;
+  --color-zinc-500: #94acbc;
+  --color-zinc-400: #a4bccc;
+  --color-zinc-300: #c0d3df;
+  --color-zinc-200: #d6e6eb;
+  --color-zinc-100: #e6f2f3;
+  --color-board-card: #162c40;
+  --color-brand-50: #183d40;
+  --color-brand-500: #8ae9d8;
+  --color-brand-600: #64dec6;
+  --color-brand-700: #56cfb9;
+  --color-on-brand: #09231f;
+  --ymer-sidebar: #091522;
+}
+
+:root[data-palette="github"] {
+  --color-zinc-950: #0d1117;
+  --color-zinc-900: #161b22;
+  --color-zinc-800: #272e38;
+  --color-zinc-700: #353d47;
+  --color-zinc-500: #919dab;
+  --color-zinc-400: #a1adb9;
+  --color-zinc-300: #bfc9d3;
+  --color-zinc-200: #d6dee6;
+  --color-zinc-100: #e6edf3;
+  --color-board-card: #1c222b;
+  --color-brand-50: #152b45;
+  --color-brand-500: #a5d1ff;
+  --color-brand-600: #79b8ff;
+  --color-brand-700: #66aaff;
+  --color-on-brand: #101b27;
+  --ymer-sidebar: #010409;
+}
+
+:root[data-mode="dark"] .workspace-sidebar {
+  background-color: var(--ymer-sidebar, var(--color-zinc-900));
+}
+
+/* React Flow's built-in colour modes handle controls. Match its canvas to the workspace. */
+:root:is([data-palette="darcula"], [data-palette="midnight"], [data-palette="github"]) .react-flow {
+  --xy-background-color: var(--color-zinc-950);
+  --xy-background-pattern-color: var(--color-zinc-700);
+  --xy-minimap-background-color: var(--color-zinc-900);
+  --xy-controls-button-background-color: var(--color-board-card);
+  --xy-controls-button-background-color-hover: var(--color-zinc-800);
 }
 
 @layer base {
@@ -17,5 +93,109 @@
   }
   body {
     @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+  }
+  /* Keep clear of notches and the home indicator (index.html sets viewport-fit=cover). */
+  #root {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+}
+
+/* --- Document editor ------------------------------------------------------------- */
+
+@layer components {
+  .ymer-prose {
+    @apply text-base leading-7 text-zinc-800 dark:text-zinc-200;
+  }
+  .ymer-prose > * + * {
+    @apply mt-3;
+  }
+  .ymer-prose h1 {
+    @apply mt-8 text-2xl font-bold tracking-tight;
+  }
+  .ymer-prose h2 {
+    @apply mt-6 text-xl font-semibold tracking-tight;
+  }
+  .ymer-prose h3 {
+    @apply mt-5 text-lg font-semibold;
+  }
+  .ymer-prose ul {
+    @apply list-disc pl-6;
+  }
+  .ymer-prose ol {
+    @apply list-decimal pl-6;
+  }
+  .ymer-prose li > p {
+    @apply my-0.5;
+  }
+  .ymer-prose ul[data-type="taskList"] {
+    @apply list-none pl-1;
+  }
+  .ymer-prose ul[data-type="taskList"] li {
+    @apply flex items-start gap-2;
+  }
+  .ymer-prose ul[data-type="taskList"] li > label {
+    @apply mt-1 select-none;
+  }
+  .ymer-prose ul[data-type="taskList"] li > div {
+    @apply flex-1;
+  }
+  .ymer-prose ul[data-type="taskList"] li[data-checked="true"] > div {
+    @apply text-zinc-400 line-through;
+  }
+  .ymer-prose blockquote {
+    @apply border-l-4 border-zinc-300 pl-4 text-zinc-600 italic dark:border-zinc-700 dark:text-zinc-400;
+  }
+  .ymer-prose code {
+    @apply rounded bg-zinc-100 px-1 py-0.5 font-mono text-[0.9em] dark:bg-zinc-800;
+  }
+  .ymer-prose pre {
+    @apply overflow-x-auto rounded-lg bg-zinc-900 p-4 font-mono text-sm text-zinc-100;
+  }
+  .ymer-prose pre code {
+    @apply bg-transparent p-0 text-inherit;
+  }
+  .ymer-prose a {
+    @apply text-brand-600 underline underline-offset-2;
+  }
+  .ymer-prose hr {
+    @apply my-6 border-zinc-200 dark:border-zinc-800;
+  }
+  .ymer-prose p.is-editor-empty:first-child::before {
+    content: attr(data-placeholder);
+    @apply pointer-events-none float-left h-0 text-zinc-400;
+  }
+
+  /* Other people's cursors and selections (CollaborationCaret). */
+  .collaboration-carets__caret {
+    @apply pointer-events-none relative -mx-px border-x;
+    word-break: normal;
+  }
+  .collaboration-carets__label {
+    @apply absolute -top-[1.35em] -left-px rounded-sm rounded-bl-none px-1 py-px text-xs leading-tight font-semibold whitespace-nowrap text-white select-none;
+  }
+
+  /* Text that a comment thread points at. */
+  .comment-anchor {
+    @apply cursor-pointer rounded-sm bg-amber-200/60 dark:bg-amber-500/30;
+  }
+  .comment-anchor-active {
+    @apply bg-amber-300 dark:bg-amber-500/60;
+  }
+}
+
+/* --- Page mentions and search highlights ---------------------------------------------- */
+
+@layer components {
+  .page-mention-link {
+    @apply rounded px-0.5 font-medium text-zinc-800 underline decoration-zinc-300 underline-offset-2 hover:bg-zinc-100 dark:text-zinc-100 dark:decoration-zinc-600 dark:hover:bg-zinc-800;
+  }
+  .page-mention-missing {
+    @apply rounded px-0.5 text-zinc-400 line-through;
+  }
+  .ymer-prose .page-mention-link {
+    @apply text-zinc-800 underline decoration-zinc-300 dark:text-zinc-100 dark:decoration-zinc-600;
+  }
+  mark.search-hit {
+    @apply rounded-sm bg-amber-200/70 px-0.5 text-inherit dark:bg-amber-500/40;
   }
 }

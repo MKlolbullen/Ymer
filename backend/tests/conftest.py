@@ -3,7 +3,7 @@
 Tests run with ``YMER_ENV=test``, so the app connects to ``YMER_TEST_DATABASE_URL``
 (the ``ymer_test`` database created by Docker Compose). Tests marked ``db`` are
 skipped when that database is unreachable, so the rest of the suite still runs
-without Docker.
+without Docker. CI sets YMER_REQUIRE_TEST_DB=1 to fail instead of skipping.
 """
 
 import os
@@ -23,6 +23,7 @@ from ymer.db import SessionLocal, db_session, get_engine  # noqa: E402
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 TEST_SECRET_KEY = "test-secret-key-that-is-at-least-32-bytes-long"
+TEST_COLLAB_SECRET = "test-collab-secret"
 
 
 @pytest.fixture(scope="session")
@@ -38,15 +39,41 @@ def database_available() -> bool:
         engine.dispose()
 
 
+def _require_or_skip_database(available: bool) -> None:
+    if available:
+        return
+    message = "Postgres not reachable at YMER_TEST_DATABASE_URL (run `docker compose up -d`)"
+    if os.environ.get("YMER_REQUIRE_TEST_DB") == "1":
+        pytest.fail(message, pytrace=False)
+    pytest.skip(message)
+
+
 @pytest.fixture(autouse=True)
 def _skip_without_database(request, database_available):
-    if request.node.get_closest_marker("db") and not database_available:
-        pytest.skip("Postgres not reachable at YMER_TEST_DATABASE_URL (run `docker compose up -d`)")
+    if request.node.get_closest_marker("db") or os.environ.get("YMER_REQUIRE_TEST_DB") == "1":
+        _require_or_skip_database(database_available)
 
 
 @pytest.fixture
 def app():
-    app = create_app({"env": "test", "secret_key": TEST_SECRET_KEY})
+    app = create_app(
+        {
+            "env": "test",
+            "secret_key": TEST_SECRET_KEY,
+            "collab_secret": TEST_COLLAB_SECRET,
+            # Tests never reach a real model, whatever .env says.
+            "ai_provider": "fake",
+            "ai_embedding_provider": "fake",
+            "ai_embedding_model": "hash-256",
+            "ai_index_inline": False,
+            "ai_rate_limit": 0,
+            # Rate limits have their own tests (test_hardening.py), which switch them on.
+            "rate_limit_enabled": False,
+            # Builds never touch Docker in tests; tests run queued builds themselves.
+            "factory_sandbox": "fake",
+            "factory_run_inline": False,
+        }
+    )
     yield app
     app.extensions["sqlalchemy_engine"].dispose()
 
@@ -66,8 +93,7 @@ def alembic_config() -> Config:
 @pytest.fixture(scope="session")
 def migrated_database(database_available):
     """Rebuild the test database schema from the migrations once per test run."""
-    if not database_available:
-        pytest.skip("Postgres not reachable at YMER_TEST_DATABASE_URL (run `docker compose up -d`)")
+    _require_or_skip_database(database_available)
     config = alembic_config()
     command.downgrade(config, "base")
     command.upgrade(config, "head")
@@ -91,4 +117,4 @@ def db(app, migrated_database):
         db_session.remove()
         outer.rollback()
         connection.close()
-        SessionLocal.configure(bind=engine, join_transaction_mode="conservative_savepoint")
+        SessionLocal.configure(bind=engine, join_transaction_mode="conditional_savepoint")
