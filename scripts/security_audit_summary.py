@@ -24,10 +24,12 @@ def summarize(kind: str, data: object, status: int, label: str = "") -> int:
             raise ValueError("missing lint diagnostics")
         for finding in data:
             # Never include the source snippet or arbitrary diagnostic message.
+            codes = sorted(set(re.findall(r"\bSC[0-9]{4}\b", finding.get("message", ""))))
+            suffix = " " + ",".join(codes) if codes else ""
             print(
                 f"Workflow lint: {safe(finding['filepath'])}:"
                 f"{int(finding['line'])}:{int(finding['column'])} "
-                f"[{safe(finding['kind'])}]"
+                f"[{safe(finding['kind'])}]{suffix}"
             )
         return 1
 

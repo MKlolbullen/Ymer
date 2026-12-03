@@ -105,10 +105,14 @@ jobs:
           fi
       - id: v
         run: |
-          echo "version=$(python scripts/version.py)" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$(python scripts/version.py prerelease)" >> "$GITHUB_OUTPUT"
-          echo "image_prefix=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ymer" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          version=$(python scripts/version.py)
+          prerelease=$(python scripts/version.py prerelease)
+          {
+            printf 'version=%s\n' "$version"
+            printf 'prerelease=%s\n' "$prerelease"
+            printf 'image_prefix=ghcr.io/%s/ymer\n' "${GITHUB_REPOSITORY_OWNER,,}"
+            printf 'release_tag=%s\n' "$RELEASE_TAG"
+          } >> "$GITHUB_OUTPUT"
 
   test:
     name: Lint and test
@@ -491,11 +495,15 @@ jobs:
         run: |
           mkdir -p dist
           out=desktop/src-tauri/gen/android/app/build/outputs
-          apk=$(find "$out/apk" -name '*-release.apk' | head -n1)
-          aab=$(find "$out/bundle" -name '*-release.aab' | head -n1)
-          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          apk=$(find "$out/apk" -type f -name '*-release.apk' -print -quit)
+          aab=$(find "$out/bundle" -type f -name '*-release.aab' -print -quit)
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          test -n "$apk"
+          test -n "$aab"
+          test -n "$tools"
           "$tools/apksigner" verify --print-certs "$apk"
-          "$tools/aapt2" dump badging "$apk" | tee badging.txt | head -n3
+          "$tools/aapt2" dump badging "$apk" > badging.txt
+          head -n3 badging.txt
           grep -q "package: name='app.ymer.mobile'" badging.txt
           code=$(python3 scripts/version.py android-code)
           grep -q "versionCode='$code'" badging.txt
@@ -598,7 +606,12 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cd dist
+          rm -f SHA256SUMS
+          sha256sum -- * > "$RUNNER_TEMP/ymer-SHA256SUMS"
+          mv "$RUNNER_TEMP/ymer-SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
       - name: Release notes from CHANGELOG.md
         run: |
           awk -v v="$VERSION" '
