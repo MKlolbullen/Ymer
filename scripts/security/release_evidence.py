@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Build a digest-bound release inventory without signing or publishing."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+COMPONENTS = ("api", "collab", "web")
+ARCHES = ("amd64", "arm64")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+SHA = re.compile(r"[0-9a-f]{40}")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+ -]{0,254}")
+REQUIRED = {"dist-core", "dist-server", "dist-windows", "dist-android"}
+RESERVED = {"SHA256SUMS", "release-manifest.json", "image-digests.json", "source.spdx.json"}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def validate_sbom(path):
+    data = read_json(path)
+    require(data.get("spdxVersion", "").startswith("SPDX-2."), "invalid SPDX version")
+    require(isinstance(data.get("packages"), list) and data["packages"], "empty SBOM")
+    require(path.stat().st_size <= 16 * 1024 * 1024, "SBOM exceeds attestation size limit")
+    return len(data["packages"])
+
+
+def scan(syft, source, output):
+    subprocess.run([syft, "scan", source, "-o", f"spdx-json={output}"],
+                   check=True, timeout=900)
+    print(f"SBOM {output.name}: {validate_sbom(output)} packages")
+
+
+def platforms(index):
+    require(isinstance(index.get("manifests"), list), "expected an OCI index")
+    result = {}
+    for item in index["manifests"]:
+        platform = item.get("platform", {})
+        arch = platform.get("architecture")
+        if platform.get("os") != "linux" or arch not in ARCHES:
+            continue
+        require(arch not in result, "duplicate platform descriptor")
+        digest = item.get("digest", "")
+        require(DIGEST.fullmatch(digest), "invalid platform digest")
+        result[arch] = digest
+    require(set(result) == set(ARCHES), "missing required image architecture")
+    return result
+
+
+def metadata():
+    source = os.environ["SOURCE_SHA"]
+    require(SHA.fullmatch(source), "invalid source SHA")
+    require(source == os.environ["GITHUB_SHA"], "source differs from workflow commit")
+    return {
+        "source_sha": source, "version": os.environ["VERSION"],
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+    }
+
+
+def image(args):
+    record = metadata()
+    name = "ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/ymer-" + args.component
+    require(args.name == name and DIGEST.fullmatch(args.digest), "invalid image identity")
+    args.output.mkdir()
+    raw = subprocess.check_output(
+        ["docker", "buildx", "imagetools", "inspect", "--raw", f"{name}@{args.digest}"],
+        timeout=120,
+    )
+    record.update(name=name, digest=args.digest, platforms={})
+    for arch, digest in sorted(platforms(json.loads(raw)).items()):
+        path = args.output / f"image-{args.component}-{arch}.spdx.json"
+        scan(args.syft, f"registry:{name}@{digest}", path)
+        record["platforms"][arch] = {"digest": digest, "sbom": path.name, "sha256": sha256(path)}
+    write_json(args.output / "record.json", record)
+    print(f"Recorded {args.component} index {args.digest} and both platform SBOMs")
+
+
+def flat_files(directory):
+    require(directory.is_dir() and not directory.is_symlink(), "invalid artifact directory")
+    entries = sorted(directory.iterdir())
+    require(entries, "empty artifact group")
+    for path in entries:
+        require(path.is_file() and not path.is_symlink() and NAME.fullmatch(path.name),
+                "unexpected artifact path")
+    return entries
+
+
+def copy_unique(source, destination):
+    require(not destination.exists(), f"duplicate artifact name: {destination.name}")
+    shutil.copyfile(source, destination)
+
+
+def collect_files(incoming, dist):
+    groups = sorted(incoming.glob("dist-*"))
+    require(REQUIRED <= {g.name for g in groups}, "missing mandatory artifact groups")
+    for group in groups:
+        for path in flat_files(group):
+            require(path.name not in RESERVED and not path.name.startswith("image-"),
+                    "reserved release filename")
+            copy_unique(path, dist / path.name)
+    return [g.name for g in groups]
+
+
+def collect_images(incoming, dist, meta, release):
+    records = {}
+    groups = sorted(incoming.glob("image-evidence-*"))
+    if not release:
+        require(not groups, "unexpected published image evidence in PR")
+        return {"status": "not-published", "images": {}}
+    require({g.name for g in groups} == {"image-evidence-" + c for c in COMPONENTS},
+            "missing or unexpected published image groups")
+    prefix = "ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/ymer-"
+    for component in COMPONENTS:
+        group = incoming / f"image-evidence-{component}"
+        expected = {"record.json"} | {f"image-{component}-{arch}.spdx.json" for arch in ARCHES}
+        require({p.name for p in flat_files(group)} == expected, "image evidence file mismatch")
+        record = read_json(group / "record.json")
+        require(all(record.get(k) == v for k, v in meta.items()), "image evidence identity mismatch")
+        require(record.get("name") == prefix + component and DIGEST.fullmatch(record.get("digest", "")),
+                "invalid published image identity")
+        require(set(record["platforms"]) == set(ARCHES), "missing image platforms")
+        for arch in ARCHES:
+            info = record["platforms"][arch]
+            name = f"image-{component}-{arch}.spdx.json"
+            require(info["sbom"] == name and DIGEST.fullmatch(info["digest"]), "invalid SBOM subject")
+            path = group / name
+            validate_sbom(path)
+            require(sha256(path) == info["sha256"], "SBOM digest mismatch")
+            copy_unique(path, dist / name)
+        records[component] = record
+    return {"status": "published", "images": records}
+
+
+def checksum_lines(dist):
+    return "".join(f"{sha256(p)}  {p.name}\n" for p in flat_files(dist) if p.name != "SHA256SUMS")
+
+
+def collect(args):
+    meta = metadata()
+    release_tag = os.environ.get("RELEASE_TAG", "")
+    require((os.environ["IS_RELEASE"] == "true") == bool(release_tag), "release flag mismatch")
+    args.output.mkdir()
+    dist = args.output / "dist"
+    dist.mkdir()
+    groups = collect_files(args.input, dist)
+    source = dist / f"ymer-{meta['version']}-source.tar.gz"
+    require(source.is_file(), "missing source archive")
+    with tempfile.TemporaryDirectory() as temp:
+        with tarfile.open(source, "r:gz") as archive:
+            archive.extractall(temp, filter="data")
+        scan(args.syft, f"dir:{temp}", dist / "source.spdx.json")
+    images = collect_images(args.input, dist, meta, bool(release_tag))
+    write_json(dist / "image-digests.json", images)
+    records = [{"name": p.name, "sha256": sha256(p), "size": p.stat().st_size}
+               for p in flat_files(dist)]
+    write_json(dist / "release-manifest.json", {
+        "schema_version": 1, **meta, "release_tag": release_tag,
+        "artifact_groups": groups, "artifacts": records, "image_status": images["status"],
+        "source_sbom_scope": "source archive dependencies, not compiled binary inventory",
+    })
+    (dist / "SHA256SUMS").write_text(checksum_lines(dist), encoding="utf-8")
+    print(f"Assembled {len(records)} release assets; image evidence: {images['status']}")
+
+
+def verify(output):
+    dist = output / "dist"
+    files = {p.name for p in flat_files(dist)}
+    manifest = read_json(dist / "release-manifest.json")
+    require(manifest.get("schema_version") == 1, "unsupported manifest schema")
+    records = manifest["artifacts"]
+    names = {p["name"] for p in records}
+    require(len(names) == len(records), "duplicate manifest asset")
+    require(files == names | {"release-manifest.json", "SHA256SUMS"}, "asset set mismatch")
+    for record in records:
+        path = dist / record["name"]
+        require(path.stat().st_size == record["size"] and sha256(path) == record["sha256"],
+                "asset integrity failure")
+    require((dist / "SHA256SUMS").read_text(encoding="utf-8") == checksum_lines(dist),
+            "checksum inventory mismatch")
+    validate_sbom(dist / "source.spdx.json")
+    print("Release evidence verification passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    im = sub.add_parser("image")
+    im.add_argument("--name", required=True)
+    im.add_argument("--digest", required=True)
+    im.add_argument("--component", choices=COMPONENTS, required=True)
+    im.add_argument("--output", type=Path, required=True)
+    im.add_argument("--syft", required=True)
+    co = sub.add_parser("collect")
+    co.add_argument("--input", type=Path, required=True)
+    co.add_argument("--output", type=Path, required=True)
+    co.add_argument("--syft", required=True)
+    ve = sub.add_parser("verify")
+    ve.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "image":
+        image(args)
+    elif args.command == "collect":
+        collect(args)
+    else:
+        verify(args.output)
+
+
+if __name__ == "__main__":
+    main()

@@ -16,11 +16,11 @@
 #   - Ymer for Android: an .apk to install directly and an .aab for Google Play
 #   - Ymer for iOS (opt-in, needs a macOS runner): an .ipa, plus a Simulator build
 #   - the backend wheel and sdist, frontend static files, collab and source tarballs
-#   - SHA256SUMS for all of them
+#   - SHA256SUMS, SPDX SBOMs, image digests and signed release provenance
 #
 # Pull requests that touch packaging run every build (images are built but not
-# pushed) plus a smoke test of the bundle. To run manually, start from the current
-# branch and enter the existing version tag to build it and create the draft.
+# pushed) plus a smoke test and unsigned release evidence.
+# Signed manual releases must dispatch on the exact tagged commit; see the runbook.
 #
 # Phone apps (desktop/src-tauri with tauri.android.conf.json / tauri.ios.conf.json):
 #   - Android builds on Linux every time. With the ANDROID_KEYSTORE_BASE64,
@@ -45,6 +45,9 @@ on:
       - "packaging/**"
       - "desktop/**"
       - "scripts/version.py"
+      - "scripts/security/release_evidence.py"
+      - "scripts/security/install-syft.sh"
+      - "scripts/tests/test_release_evidence.py"
       - "backend/**"
       - "infra/factory/**"
       - "VERSION"
@@ -68,7 +71,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
   RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
   IS_RELEASE: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
 
@@ -81,6 +84,7 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
       image_prefix: ${{ steps.v.outputs.image_prefix }}
       release_tag: ${{ steps.v.outputs.release_tag }}
+      source_sha: ${{ steps.v.outputs.source_sha }}
     steps:
       - name: Manual run needs an existing tag
         if: ${{ inputs.tag != '' }}
@@ -95,6 +99,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
@@ -107,6 +112,11 @@ jobs:
           fi
       - id: v
         run: |
+          source_sha=$(git rev-parse HEAD)
+          if [ "$source_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Release source must match the workflow event commit. Dispatch on the exact tagged revision."
+            exit 1
+          fi
           version=$(python scripts/version.py)
           prerelease=$(python scripts/version.py prerelease)
           {
@@ -114,6 +124,7 @@ jobs:
             printf 'prerelease=%s\n' "$prerelease"
             printf 'image_prefix=ghcr.io/%s/ymer\n' "${GITHUB_REPOSITORY_OWNER,,}"
             printf 'release_tag=%s\n' "$RELEASE_TAG"
+            printf 'source_sha=%s\n' "$source_sha"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -140,7 +151,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: '0.13.12'
@@ -172,7 +184,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: '0.13.12'
@@ -225,7 +238,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - run: packaging/build.sh bundle && packaging/build.sh deb
       - name: One-file VM installer
         run: |
@@ -260,7 +274,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Log in to the GitHub container registry
@@ -277,6 +292,7 @@ jobs:
           if [ "${{ needs.version.outputs.prerelease }}" = false ]; then tags="$tags,$TAG:latest"; fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        id: build-image
         with:
           context: .
           file: packaging/docker/${{ matrix.image }}.Dockerfile
@@ -286,6 +302,27 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Install checksum-verified Syft
+        if: env.IS_RELEASE == 'true'
+        run: bash scripts/security/install-syft.sh
+      - name: Record published index and generate platform SBOMs
+        if: env.IS_RELEASE == 'true'
+        env:
+          IMAGE_DIGEST: ${{ steps.build-image.outputs.digest }}
+          IMAGE_COMPONENT: ${{ matrix.image }}
+          VERSION: ${{ needs.version.outputs.version }}
+          SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
+        run: |
+          python3 scripts/security/release_evidence.py image \
+            --name "$TAG" --digest "$IMAGE_DIGEST" --component "$IMAGE_COMPONENT" \
+            --output image-evidence --syft "$RUNNER_TEMP/syft-bin/syft"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: env.IS_RELEASE == 'true'
+        with:
+          name: image-evidence-${{ matrix.image }}
+          path: image-evidence/
+          if-no-files-found: error
+          retention-days: 7
 
   smoke:
     name: Smoke-test the bundle
@@ -297,7 +334,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - name: Build the images locally
         run: |
           for image in api collab web; do
@@ -366,7 +404,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-server
@@ -428,7 +467,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
@@ -475,7 +515,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
@@ -558,7 +599,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
@@ -606,12 +648,8 @@ jobs:
           path: dist/
           retention-days: 7
 
-  release:
-    name: Draft GitHub release
-    # The desktop builds may be cancelled without failing (macOS runners are not
-    # available on every account); the release then ships without those files.
-    # The iOS build is optional too: skipped unless asked for, and a cancelled run
-    # (no macOS runner) does not block the release. A failed one does.
+  evidence:
+    name: Assemble release evidence
     if: >-
       always() && needs.version.result == 'success' && needs.test.result == 'success'
       && needs.build.result == 'success' && needs.server-packages.result == 'success'
@@ -620,31 +658,186 @@ jobs:
       && (needs.desktop.result == 'success' || needs.desktop.result == 'cancelled')
       && needs.android.result == 'success'
       && needs.ios.result != 'failure'
-      && needs.version.outputs.release_tag != ''
     needs: [version, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios]
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
+      RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
+      - name: Evidence regression tests
+        run: python3 -m unittest discover -s scripts/tests -p test_release_evidence.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-*
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: env.IS_RELEASE == 'true'
+        with:
+          pattern: image-evidence-*
+          path: incoming
+      - name: Install checksum-verified Syft
+        run: bash scripts/security/install-syft.sh
+      - name: Generate and verify release manifest, SBOMs and checksums
+        run: |
+          python3 scripts/security/release_evidence.py collect \
+            --input incoming --output evidence --syft "$RUNNER_TEMP/syft-bin/syft"
+          python3 scripts/security/release_evidence.py verify --output evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: Sign release evidence
+    needs: [version, evidence]
+    if: needs.evidence.result == 'success' && needs.version.outputs.release_tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-evidence
+          path: evidence
+      - name: Verify subject bytes and signing identity
+        env:
+          SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
+          RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
+        run: |
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          cd evidence/dist
+          sha256sum --strict --check SHA256SUMS
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          manifest = json.loads(Path("release-manifest.json").read_text())
+          assert manifest["source_sha"] == os.environ["GITHUB_SHA"]
+          assert manifest["release_tag"] == os.environ["RELEASE_TAG"]
+          assert manifest["run_id"] == os.environ["GITHUB_RUN_ID"]
+          assert manifest["run_attempt"] == os.environ["GITHUB_RUN_ATTEMPT"]
+          files = {p.name for p in Path(".").iterdir() if p.is_file()}
+          expected = {p["name"] for p in manifest["artifacts"]}
+          assert files == expected | {"release-manifest.json", "SHA256SUMS"}
+          data = json.loads(Path("image-digests.json").read_text())
+          assert data["status"] == "published"
+          assert set(data["images"]) == {"api", "collab", "web"}
+          prefix = "ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/ymer-"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for component, image in sorted(data["images"].items()):
+                  assert image["name"] == prefix + component
+                  assert image["source_sha"] == os.environ["GITHUB_SHA"]
+                  assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["digest"])
+                  print(f"{component}_name={image['name']}", file=out)
+                  print(f"{component}_digest={image['digest']}", file=out)
+                  assert set(image["platforms"]) == {"amd64", "arm64"}
+                  for arch, platform in sorted(image["platforms"].items()):
+                      assert re.fullmatch(r"sha256:[0-9a-f]{64}", platform["digest"])
+                      assert platform["sbom"] == f"image-{component}-{arch}.spdx.json"
+                      print(f"{component}_{arch}_digest={platform['digest']}", file=out)
+          PY
+        id: subjects
+      - name: Attest every release asset
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: evidence/dist/*
+      - name: Attest source dependency SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: evidence/dist/ymer-*-source.tar.gz
+          sbom-path: evidence/dist/source.spdx.json
+      - name: Attest api OCI index provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.api_name }}
+          subject-digest: ${{ steps.subjects.outputs.api_digest }}
+      - name: Attest api amd64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.api_name }}
+          subject-digest: ${{ steps.subjects.outputs.api_amd64_digest }}
+          sbom-path: evidence/dist/image-api-amd64.spdx.json
+      - name: Attest api arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.api_name }}
+          subject-digest: ${{ steps.subjects.outputs.api_arm64_digest }}
+          sbom-path: evidence/dist/image-api-arm64.spdx.json
+      - name: Attest collab OCI index provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.collab_name }}
+          subject-digest: ${{ steps.subjects.outputs.collab_digest }}
+      - name: Attest collab amd64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.collab_name }}
+          subject-digest: ${{ steps.subjects.outputs.collab_amd64_digest }}
+          sbom-path: evidence/dist/image-collab-amd64.spdx.json
+      - name: Attest collab arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.collab_name }}
+          subject-digest: ${{ steps.subjects.outputs.collab_arm64_digest }}
+          sbom-path: evidence/dist/image-collab-arm64.spdx.json
+      - name: Attest web OCI index provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.web_name }}
+          subject-digest: ${{ steps.subjects.outputs.web_digest }}
+      - name: Attest web amd64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.web_name }}
+          subject-digest: ${{ steps.subjects.outputs.web_amd64_digest }}
+          sbom-path: evidence/dist/image-web-amd64.spdx.json
+      - name: Attest web arm64 SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.subjects.outputs.web_name }}
+          subject-digest: ${{ steps.subjects.outputs.web_arm64_digest }}
+          sbom-path: evidence/dist/image-web-arm64.spdx.json
+
+  release:
+    name: Draft GitHub release
+    needs: [version, evidence, attest]
+    if: needs.attest.result == 'success' && needs.version.outputs.release_tag != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
       RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
+      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
-      - name: Checksums
+          name: release-evidence
+          path: evidence
+      - name: Verify release assets and existing tag
         run: |
-          cd dist
-          rm -f SHA256SUMS
-          sha256sum -- * > "$RUNNER_TEMP/ymer-SHA256SUMS"
-          mv "$RUNNER_TEMP/ymer-SHA256SUMS" SHA256SUMS
-          cat SHA256SUMS
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          python3 scripts/security/release_evidence.py verify --output evidence
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
       - name: Release notes from CHANGELOG.md
         run: |
           awk -v v="$VERSION" '
@@ -653,10 +846,14 @@ jobs:
           ' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || echo "CHANGELOG.md has no notes for $VERSION; GitHub will generate them."
       - name: Create the draft release
+        env:
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
-          pre=""
-          [ "${{ needs.version.outputs.prerelease }}" = true ] && pre="--prerelease"
-          notes=(--generate-notes)
-          grep -q '[^[:space:]]' notes.md && notes=(--notes-file notes.md)
-          gh release create "$RELEASE_TAG" dist/* --draft $pre \
-            --title "Ymer $VERSION" "${notes[@]}"
+          args=(--draft --verify-tag --title "Ymer $VERSION")
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          if grep -q '[^[:space:]]' notes.md; then
+            args+=(--notes-file notes.md)
+          else
+            args+=(--generate-notes)
+          fi
+          gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
