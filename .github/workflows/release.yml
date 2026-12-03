@@ -648,6 +648,21 @@ jobs:
           path: dist/
           retention-days: 7
 
+  evidence-contract:
+    name: Release evidence contract
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
+      - name: Evidence regression tests
+        run: python3 -m unittest discover -s scripts/tests -p test_release_evidence.py
+
   evidence:
     name: Assemble release evidence
     if: >-
@@ -657,8 +672,8 @@ jobs:
       && needs.windows-setup.result == 'success'
       && (needs.desktop.result == 'success' || needs.desktop.result == 'cancelled')
       && needs.android.result == 'success'
-      && needs.ios.result != 'failure'
-    needs: [version, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios]
+      && needs.ios.result != 'failure' && needs.evidence-contract.result == 'success'
+    needs: [version, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios, evidence-contract]
 
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -690,7 +705,7 @@ jobs:
         run: |
           python3 scripts/security/release_evidence.py collect \
             --input incoming --output evidence --syft "$RUNNER_TEMP/syft-bin/syft"
-          python3 scripts/security/release_evidence.py verify --output evidence
+          python3 scripts/security/release_evidence.py verify --output evidence --current-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-evidence
@@ -835,7 +850,7 @@ jobs:
       - name: Verify release assets and existing tag
         run: |
           test "$SOURCE_SHA" = "$GITHUB_SHA"
-          python3 scripts/security/release_evidence.py verify --output evidence
+          python3 scripts/security/release_evidence.py verify --output evidence --current-run
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
       - name: Release notes from CHANGELOG.md

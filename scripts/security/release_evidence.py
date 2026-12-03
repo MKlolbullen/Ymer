@@ -186,12 +186,27 @@ def collect(args):
     print(f"Assembled {len(records)} release assets; image evidence: {images['status']}")
 
 
-def verify(output):
+def verify(output, expected=None, expected_tag=None):
+    """Check all asset bytes; optionally bind to the caller's trusted workflow identity."""
     dist = output / "dist"
     files = {p.name for p in flat_files(dist)}
     manifest = read_json(dist / "release-manifest.json")
     require(manifest.get("schema_version") == 1, "unsupported manifest schema")
+    if expected is not None:
+        require(all(manifest.get(k) == v for k, v in expected.items()),
+                "release evidence identity mismatch")
+        require(manifest.get("release_tag") == expected_tag, "release tag mismatch")
     records = manifest["artifacts"]
+    require(isinstance(records, list) and records, "empty asset inventory")
+    for record in records:
+        require(isinstance(record, dict)
+                and isinstance(record.get("name"), str)
+                and NAME.fullmatch(record["name"])
+                and record["name"] not in {"release-manifest.json", "SHA256SUMS"}
+                and type(record.get("size")) is int and record["size"] >= 0
+                and isinstance(record.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]),
+                "invalid manifest asset record")
     names = {p["name"] for p in records}
     require(len(names) == len(records), "duplicate manifest asset")
     require(files == names | {"release-manifest.json", "SHA256SUMS"}, "asset set mismatch")
@@ -202,6 +217,37 @@ def verify(output):
     require((dist / "SHA256SUMS").read_text(encoding="utf-8") == checksum_lines(dist),
             "checksum inventory mismatch")
     validate_sbom(dist / "source.spdx.json")
+    if expected is not None:
+        source = f"ymer-{expected['version']}-source.tar.gz"
+        require({source, "source.spdx.json", "image-digests.json"} <= names,
+                "missing required evidence assets")
+        groups = manifest.get("artifact_groups", [])
+        require(isinstance(groups, list) and REQUIRED <= set(groups),
+                "missing mandatory artifact groups")
+        images = read_json(dist / "image-digests.json")
+        status = "published" if expected_tag else "not-published"
+        require(images.get("status") == manifest.get("image_status") == status,
+                "image status mismatch")
+        if expected_tag:
+            require(set(images["images"]) == set(COMPONENTS), "image subject set mismatch")
+            prefix = "ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/ymer-"
+            for component, image_record in images["images"].items():
+                require(all(image_record.get(k) == v for k, v in expected.items()),
+                        "image evidence identity mismatch")
+                require(image_record.get("name") == prefix + component
+                        and DIGEST.fullmatch(image_record.get("digest", "")),
+                        "invalid published image identity")
+                require(set(image_record["platforms"]) == set(ARCHES), "missing image platforms")
+                for arch, info in image_record["platforms"].items():
+                    name = f"image-{component}-{arch}.spdx.json"
+                    require(info.get("sbom") == name and name in names
+                            and DIGEST.fullmatch(info.get("digest", "")), "invalid SBOM subject")
+                    validate_sbom(dist / name)
+                    require(sha256(dist / name) == info.get("sha256"), "SBOM digest mismatch")
+        else:
+            require(images.get("images") == {}, "unexpected published image evidence in PR")
+            require(not any(name.startswith("image-") and name.endswith(".spdx.json") for name in names),
+                    "unexpected image SBOM in PR")
     print("Release evidence verification passed")
 
 
@@ -220,13 +266,20 @@ def main():
     co.add_argument("--syft", required=True)
     ve = sub.add_parser("verify")
     ve.add_argument("--output", type=Path, required=True)
+    ve.add_argument("--current-run", action="store_true",
+                    help="also require the current CI source, version, run and release tag")
     args = parser.parse_args()
     if args.command == "image":
         image(args)
     elif args.command == "collect":
         collect(args)
     else:
-        verify(args.output)
+        if args.current_run:
+            tag = os.environ.get("RELEASE_TAG", "")
+            require((os.environ["IS_RELEASE"] == "true") == bool(tag), "release flag mismatch")
+            verify(args.output, metadata(), tag)
+        else:
+            verify(args.output)
 
 
 if __name__ == "__main__":

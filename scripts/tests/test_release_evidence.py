@@ -44,6 +44,34 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing mandatory"):
                 collect_files(root, root / "dist")
 
+    def test_identity_verification_rejects_recomputed_checksums(self):
+        # A self-consistent manifest is not evidence that it belongs to this run.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dist = root / "dist"
+            dist.mkdir()
+            asset = dist / "source.spdx.json"
+            write_json(asset, {"spdxVersion": "SPDX-2.3", "packages": [{"name": "fixture"}]})
+            write_json(dist / "release-manifest.json", {
+                "schema_version": 1, "source_sha": "1" * 40,
+                "artifacts": [{"name": asset.name, "size": asset.stat().st_size, "sha256": sha256(asset)}],
+            })
+            (dist / "SHA256SUMS").write_text(checksum_lines(dist))
+            verify(root)
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                verify(root, {"source_sha": "2" * 40}, "")
+
+    def test_release_tag_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dist = root / "dist"
+            dist.mkdir()
+            write_json(dist / "release-manifest.json", {
+                "schema_version": 1, "source_sha": "1" * 40, "release_tag": "v0.1.0",
+            })
+            with self.assertRaisesRegex(ValueError, "release tag mismatch"):
+                verify(root, {"source_sha": "1" * 40}, "v0.2.0")
+
     def test_checksum_verification_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
