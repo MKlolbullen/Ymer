@@ -30,7 +30,7 @@ jobs:
       YMER_FACTORY_SANDBOX: fake
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: ymer
           POSTGRES_DB: ymer
@@ -40,7 +40,7 @@ jobs:
           --health-cmd "pg_isready -U ymer -d ymer"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"

@@ -126,7 +126,7 @@ jobs:
       YMER_REQUIRE_TEST_DB: '1'
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         # A throwaway database for the tests: no password needed.
         env:
           POSTGRES_USER: ymer
@@ -137,7 +137,7 @@ jobs:
           --health-cmd "pg_isready -U ymer -d ymer"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports: ["6379:6379"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -331,9 +331,9 @@ jobs:
       - name: Check the monitoring rules and config
         run: |
           m="$PWD/packaging/bundle/monitoring"
-          docker run --rm -v "$m:/m:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /m/alerts.yml
+          docker run --rm -v "$m:/m:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check rules /m/alerts.yml
           sed 's#/etc/prometheus/alerts.yml#/m/alerts.yml#' "$m/prometheus.yml" > prometheus-ci.yml
-          docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0 check config --syntax-only /p.yml
+          docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check config --syntax-only /p.yml
           python3 -c "import json; json.load(open('$m/grafana/dashboards/ymer.json'))"
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
       - name: Start fresh private bundle and verify both owners

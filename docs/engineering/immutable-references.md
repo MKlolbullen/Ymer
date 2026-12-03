@@ -19,12 +19,27 @@ All mutable third-party GitHub Actions references in CI and release were resolve
 | actions/setup-java@v6 | d1374f8ac74474200d16ef8ecee22c7ae7a51880 |
 | gradle/actions/setup-gradle@v6 | 8da46b539cd8fe6ab27ca75128919a18d757604c |
 
-## Container candidates
-The temporary evidence workflow uses the GitHub-hosted Docker CLI to obtain registry-reported top-level image index digests, then fetches each index by immutable digest and checks the Linux amd64 and arm64 descriptors. No registry credentials, image execution, pushes or production deployment. Only public image references and digests are printed. Do not substitute a single-platform manifest digest. Do not merge this PR with the temporary workflow still present; apply the verified digests first and remove the temporary workflow.
+## Container pins
 
-Inventory: `python:3.12-slim`, `node:22-slim`, `nginxinc/nginx-unprivileged:1.27-alpine`, `ghcr.io/astral-sh/uv:0.13.12`, `pgvector/pgvector:pg16`, `redis:7-alpine`, `pgsty/minio:RELEASE.2026-08-04T00-00-00Z`, `caddy:2.10.2-alpine`, `prom/prometheus:v3.5.0`, `prom/alertmanager:v0.28.1`, `grafana/grafana:12.1.1`, `prom/node-exporter:v1.9.1`, `prometheuscommunity/postgres-exporter:v0.17.1`.
+Registry index evidence: [run 47087894991](https://github.com/MKlolbullen/Ymer/actions/runs/47087894991), job 144188761416. Each tag was resolved to its top-level manifest index and fetched by digest; all 13 indexes contain linux/amd64 and linux/arm64. The temporary evidence workflow has been removed. The checked-in resolver can be run locally for a reviewed refresh.
 
-Pin defaults in CI service containers, Dockerfiles (including Factory stacks), local Compose, release bundle Compose and Prometheus smoke commands. Keep explicit operator override semantics and Ymer's own release-image references intact; Ymer-produced image digests belong to release provenance (YM-01-05). Pinning third-party images does not pin apt repositories, downloaded tools, runner images or all transitive toolchain downloads. Verify Docker Compose expansion, multi-platform release builds, Factory stack builds and smoke tests. Review digest refreshes with Dependabot or explicit update PRs.
+| Original tag | Verified index digest |
+|---|---|
+| `python:3.12-slim` | `sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016` |
+| `node:22-slim` | `sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb` |
+| `nginxinc/nginx-unprivileged:1.27-alpine` | `sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0` |
+| `ghcr.io/astral-sh/uv:0.13.12` | `sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb` |
+| `pgvector/pgvector:pg16` | `sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f` |
+| `redis:7-alpine` | `sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` |
+| `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` | `sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372` |
+| `caddy:2.10.2-alpine` | `sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d` |
+| `prom/prometheus:v3.5.0` | `sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996` |
+| `prom/alertmanager:v0.28.1` | `sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba` |
+| `grafana/grafana:12.1.1` | `sha256:a1701c2180249361737a99a01bc770db39381640e4d631825d38ff4535efa47d` |
+| `prom/node-exporter:v1.9.1` | `sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a` |
+| `prometheuscommunity/postgres-exporter:v0.17.1` | `sha256:38606faa38c54787525fb0ff2fd6b41b4cfb75d455c1df294927c5f611699b17` |
+
+Pinned defaults cover CI service containers, Dockerfiles (including Factory stacks), local Compose, release bundle Compose, the example environment and Prometheus smoke commands. Explicit operator overrides and Ymer's own release-image references retain their existing semantics; Ymer-produced image digests belong to release provenance (YM-01-05). These pins do not pin apt repositories, downloaded tools, runner images or all transitive toolchain downloads. Verify Docker Compose expansion, multi-platform release builds, Factory stack builds and smoke tests before merge. Review digest refreshes with Dependabot or explicit update PRs.
 
 ## Merge dependency
 PR #56 independently fixes release coverage and Python 3.10 version-only invocation. Reconcile workflow edits before merging if that PR lands first. Frontend and historical secret findings are intentionally not suppressed.

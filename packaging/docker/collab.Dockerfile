@@ -1,6 +1,6 @@
 # Ymer realtime collaboration server (Hocuspocus). Node runs the TypeScript directly.
 # Build from the repository root: docker build -f packaging/docker/collab.Dockerfile .
-FROM node:22-slim
+FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
 
 ENV NODE_ENV=production
 WORKDIR /app/collab
