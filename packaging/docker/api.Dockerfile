@@ -26,7 +26,7 @@ COPY backend/ymer backend/ymer
 # Runtime graph is locked, with separate hash-checked PEP 517 build tooling.
 RUN cd backend \
  && uv lock --check \
- && uv sync --locked --no-dev --python 3.12 --extra server --extra modal --build-constraint build-requirements.txt --require-build-hashes \
+ && uv sync --locked --no-dev --python 3.12 --extra server --extra modal --require-build-hashes \
  && uv pip check \
  && .venv/bin/python -c 'from ymer.factory.sandbox.modal import DEFAULT_DOCKERFILES; assert DEFAULT_DOCKERFILES.is_dir()'
 COPY backend/alembic.ini backend/wsgi.py backend/gunicorn.conf.py backend/

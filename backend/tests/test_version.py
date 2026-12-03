@@ -147,7 +147,7 @@ def test_stale_python_lock_rejects_bump_before_writes(tmp_path, monkeypatch):
     original = version.PY_LOCK.read_text()
     entry = version.PY_LOCK_RE.search(original)
     assert entry is not None
-    version.PY_LOCK.write_text(original[:entry.start(1)] + "0.0.0" + original[entry.end(1):])
+    version.PY_LOCK.write_text(original[: entry.start(1)] + "0.0.0" + original[entry.end(1) :])
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     with pytest.raises(SystemExit, match="manifest/lock version mismatch"):
         version.set_version("0.2.0-rc.1")

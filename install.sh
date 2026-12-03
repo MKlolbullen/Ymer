@@ -77,7 +77,7 @@ if [[ -x "$venv/bin/python" ]]; then
 fi
 echo "Installing backend, collaboration and frontend dependencies..."
 backend_install() {
-  (cd backend && uv lock --check && uv sync --locked --python "$python_path" --extra dev --build-constraint build-requirements.txt --require-build-hashes "$@")
+  (cd backend && uv lock --check && uv sync --locked --python "$python_path" --extra dev --require-build-hashes "$@")
 }
 backend_install
 (cd collab && npm ci --include=dev)

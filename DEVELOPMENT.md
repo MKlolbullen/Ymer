@@ -28,7 +28,7 @@ make collab      # collab service on ws://localhost:1234
 make frontend    # app on http://localhost:5173 (proxies /api to :5000, /collab to :1234)
 ```
 
-Without `make`, run `cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --build-constraint build-requirements.txt --require-build-hashes`. Do not replace locked setup with a fresh pip resolution.
+Without `make`, run `cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --require-build-hashes`. Do not replace locked setup with a fresh pip resolution.
 
 Check everything is wired up: `curl localhost:5000/api/health/ready` should report
 `database`, `redis` and `storage` as `ok`. The sidebar of the app shows a green
@@ -636,7 +636,7 @@ Docker. The backend is `ymer/factory/sandbox/modal.py` and implements the same
 - **Credentials**: `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` in the worker's environment
   (read by the Modal client), or `YMER_FACTORY_MODAL_TOKEN_ID` / `_SECRET`. Sandboxes
   are grouped under the Modal app `YMER_FACTORY_MODAL_APP`, created on first use.
-- **Install**: the Modal client is an optional extra, `cd backend && uv sync --locked --extra dev --extra modal --build-constraint build-requirements.txt --require-build-hashes`;
+- **Install**: the Modal client is an optional extra, `cd backend && uv sync --locked --extra dev --extra modal --require-build-hashes`;
   `install.sh` adds it when the setting is `modal`. Without it, a build fails with a
   message saying so.
 - **Differences from Docker**: Modal's isolation is gVisor rather than a read-only,

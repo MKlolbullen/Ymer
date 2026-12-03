@@ -159,7 +159,7 @@ jobs:
       - name: Install
         run: |
           cp .env.example .env
-          cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --build-constraint build-requirements.txt --require-build-hashes
+          cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --require-build-hashes
           cd ../collab && npm ci
           cd ../frontend && npm ci
       - run: make lint
@@ -186,7 +186,7 @@ jobs:
         working-directory: backend
         run: |
           uv lock --check
-          uv build --python 3.12 --build-constraint build-requirements.txt --require-build-hashes --out-dir ../dist
+          uv build --python 3.12 --build-constraints build-requirements.txt --require-build-hashes --out-dir ../dist
       - name: Check packaged Python artifacts
         run: |
           python - <<'PY'

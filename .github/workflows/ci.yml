@@ -63,7 +63,7 @@ jobs:
         working-directory: backend
         run: |
           uv lock --check
-          uv sync --locked --python 3.12 --extra dev --build-constraint build-requirements.txt --require-build-hashes
+          uv sync --locked --python 3.12 --extra dev --require-build-hashes
       - name: Lint and format
         working-directory: backend
         run: |
