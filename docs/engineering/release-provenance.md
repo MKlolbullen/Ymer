@@ -8,17 +8,25 @@ PRs #56 and #57 are merged. CI and all 13 applicable release jobs passed on each
 
 1. The version job resolves the source SHA and checks it against the event SHA. Downstream checkouts use that immutable SHA with credential persistence disabled. Manual releases now require dispatch on the tagged commit, e.g. `gh workflow run release.yml --ref v0.2.0 -f tag=v0.2.0` once an approved tag exists and contains this workflow.
 2. On PRs, ordinary builds and bundle smoke run without publication. A read-only evidence job downloads each artifact group separately, rejects duplicate filenames and missing mandatory groups, scans the actual full source archive using Syft, and emits release-manifest.json, source.spdx.json, image-digests.json (not-published), and SHA256SUMS. The source SBOM describes dependencies in source, not a complete native binary inventory.
-3. On releases, each image builder records the exact Buildx output digest, inspects the index by digest, requires both platform descriptors and generates an SPDX SBOM for each immutable child manifest using Syft. The SHA-256-verified Syft 1.57.2 binary is from the upstream public release API. The evidence job validates source/run identity and SBOM hashes before assembling the final files.
+3. On releases, each image builder pushes a run-and-attempt-specific staging tag, records the exact Buildx output digest, inspects the index by digest, requires both platform descriptors and generates an SPDX SBOM for each immutable child manifest using Syft. Staging tags and digests can be visible and pulled before signing. The SHA-256-verified Syft 1.57.2 binary is from the upstream public release API. The evidence job validates source/run identity and SBOM hashes before assembling the final files.
 4. Only the release signing job has id-token:write and attestations:write. Pinned GitHub actions/attest v4.2.2 creates build provenance for every release asset and each OCI index, an SBOM predicate for the source archive, and a separate SBOM predicate for each image architecture. Attestations are stored in GitHub's attestation service (not pushed into OCI registry referrers in this phase). No private signing keys are required. The signed release manifest links image digests, SBOMs and checksums.
-5. The publishing job has contents:write but not signing permissions. It verifies the evidence bytes and existing tag commit, and creates a draft only after signing succeeds. No signed release is created on PRs. Existing image builders still push release tags before the evidence gate; moving mutable latest promotion after signing is a follow-up. Protect release tags from unauthorized creation or movement.
+5. After every attestation succeeds, a separate job verifies the evidence and promotes each recorded index by digest to its version tag and, for stable releases, `latest`; it verifies each resulting tag against that digest. The publishing job has contents:write but not signing permissions. It verifies the evidence bytes and existing tag commit, and creates a draft only after promotion succeeds. PRs neither push nor sign nor publish.
+
+Before any release, an administrator must enable and verify a tag ruleset matching `v*` that prohibits updates and deletion. The API credential used for this change could not create the ruleset. A second tag check only narrows the race; it does not prevent a permitted bypass actor from moving a tag between verification and release creation. Limit bypass permissions and protect tag creation as appropriate for the repository.
+
+Promotion of the three images is not atomic. A failure can leave some version or `latest` tags promoted and others unchanged, even though no draft is created. Inspect each tag against the signed `image-digests.json` before use; correct partial promotion only through an authorized release rerun. Staging tags are not automatically deleted. Same-tag push and manual runs share a workflow concurrency group; promotion jobs also share a concurrency group, but operators must sequence different stable releases to avoid an older release moving `latest` after a newer one. GitHub may replace a pending run in a concurrency group.
+
+Evidence is bound to the workflow run attempt. Re-running only failed signing, promotion or publication jobs after evidence succeeded will reject the earlier attempt's evidence. Use a full workflow rerun or a new dispatch on the exact tagged commit, not **Re-run failed jobs**.
 
 ## Consumer verification
 
 Download release assets and use `sha256sum --check SHA256SUMS`. Checksums alone are not authentication. Verify signed checksums and assets:
 
     gh attestation verify SHA256SUMS --repo MKlolbullen/Ymer
-    gh attestation verify ymer-<version>-source.tar.gz --repo MKlolbullen/Ymer
-    gh attestation verify oci://ghcr.io/mklolbullen/ymer-api@sha256:<index-digest> --repo MKlolbullen/Ymer
+    VERSION=0.1.0-beta.2 # replace with the downloaded release version
+    API_DIGEST="$(python3 -c 'import json; print(json.load(open("image-digests.json"))["images"]["api"]["digest"])')"
+    gh attestation verify "ymer-$VERSION-source.tar.gz" --repo MKlolbullen/Ymer
+    gh attestation verify "oci://ghcr.io/mklolbullen/ymer-api@$API_DIGEST" --repo MKlolbullen/Ymer
 
 Use the exact source SHA and expected release workflow/ref policy for production verification; repository alone is insufficient for strict trust policy. Inspect SBOM predicates using the corresponding predicate type in gh attestation verify. Image digest records provide index and platform-level immutable references for future digest-based deployment. Existing bundle default image tags are unchanged.
 
@@ -27,7 +35,7 @@ Use the exact source SHA and expected release workflow/ref policy for production
 - PR: existing CI/release checks, evidence tests, actual source SBOM and checksum manifest artifact, no attestation/publishing job.
 - Authorized test release: confirm all three published OCI indexes have two platform SBOMs, GitHub attestation verification succeeds for each subject, and draft release includes the same verified files. No real release tag is created by this PR.
 - Negative cases: duplicate assets, missing groups/platforms, tampered evidence, mismatched source identity must fail.
-- Follow-up: verify complete release-mode execution, native mobile/desktop binary SBOM coverage, registry referrer publication if needed, post-attestation image promotion and consumer digest-pinned bundle deployment. Provenance is not a vulnerability scan or proof of bit-for-bit reproducibility. Existing security findings remain separate blockers to unrestricted production use.
+- Follow-up: verify complete release-mode execution, native mobile/desktop binary SBOM coverage, registry referrer publication if needed, and consumer digest-pinned bundle deployment. Provenance is not a vulnerability scan or proof of bit-for-bit reproducibility. Existing security findings remain separate blockers to unrestricted production use.
 
 ## Follow-up verification hardening
 

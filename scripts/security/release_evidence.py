@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a digest-bound release inventory without signing or publishing."""
+"""Build, verify and promote digest-bound release evidence."""
 from __future__ import annotations
 
 import argparse
@@ -43,6 +43,7 @@ def read_json(path):
 def validate_sbom(path):
     data = read_json(path)
     require(data.get("spdxVersion", "").startswith("SPDX-2."), "invalid SPDX version")
+    require(data.get("SPDXID") == "SPDXRef-DOCUMENT", "invalid SPDX document identifier")
     require(isinstance(data.get("packages"), list) and data["packages"], "empty SBOM")
     require(path.stat().st_size <= 16 * 1024 * 1024, "SBOM exceeds attestation size limit")
     return len(data["packages"])
@@ -251,6 +252,35 @@ def verify(output, expected=None, expected_tag=None):
     print("Release evidence verification passed")
 
 
+def promote(output):
+    tag = os.environ["RELEASE_TAG"]
+    require(os.environ["IS_RELEASE"] == "true" and tag, "promotion requires a release")
+    prerelease = os.environ["PRERELEASE"]
+    require(prerelease in {"true", "false"}, "invalid prerelease flag")
+    meta = metadata()
+    verify(output, meta, tag)
+    images = read_json(output / "dist" / "image-digests.json")["images"]
+    tags = [meta["version"]]
+    if prerelease == "false":
+        tags.append("latest")
+    for component in COMPONENTS:
+        image_record = images[component]
+        name, digest = image_record["name"], image_record["digest"]
+        refs = [f"{name}:{tag}" for tag in tags]
+        command = ["docker", "buildx", "imagetools", "create", "--prefer-index=false"]
+        for ref in refs:
+            command.extend(["--tag", ref])
+        subprocess.run([*command, f"{name}@{digest}"], check=True, timeout=300)
+        for ref in refs:
+            raw = subprocess.check_output(
+                ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+                timeout=120,
+            )
+            require("sha256:" + hashlib.sha256(raw).hexdigest() == digest,
+                    f"promoted image digest mismatch: {ref}")
+        print(f"Promoted {component} index {digest}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -268,11 +298,15 @@ def main():
     ve.add_argument("--output", type=Path, required=True)
     ve.add_argument("--current-run", action="store_true",
                     help="also require the current CI source, version, run and release tag")
+    pr = sub.add_parser("promote")
+    pr.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "image":
         image(args)
     elif args.command == "collect":
         collect(args)
+    elif args.command == "promote":
+        promote(args.output)
     else:
         if args.current_run:
             tag = os.environ.get("RELEASE_TAG", "")
