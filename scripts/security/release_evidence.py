@@ -50,8 +50,15 @@ def validate_sbom(path):
 
 
 def scan(syft, source, output):
-    subprocess.run([syft, "scan", source, "-o", f"spdx-json={output}"],
-                   check=True, timeout=900)
+    # Only the checksum-verified runner-local binary installed by install-syft.sh.
+    binary = Path(os.environ["RUNNER_TEMP"]) / "syft-bin" / "syft"
+    require(Path(syft) == binary and binary.is_file() and not binary.is_symlink(),
+            "unexpected Syft executable")
+    require(output.name.endswith(".spdx.json"), "invalid SBOM output")
+    require(source.startswith(("dir:", "registry:")), "unexpected Syft source type")
+    # An argv list with shell=False keeps source/output values out of shell syntax.
+    subprocess.run([str(binary), "scan", source, "-o", f"spdx-json={output}"],
+                   check=True, timeout=900, shell=False)
     print(f"SBOM {output.name}: {validate_sbom(output)} packages")
 
 
@@ -187,13 +194,23 @@ def collect(args):
     print(f"Assembled {len(records)} release assets; image evidence: {images['status']}")
 
 
-def verify(output, expected=None, expected_tag=None):
+def evidence_attempt(actual, current):
+    """Allow immutable evidence from an earlier attempt of this same run."""
+    require(isinstance(actual, str) and actual.isascii() and actual.isdecimal()
+            and isinstance(current, str) and current.isascii() and current.isdecimal()
+            and 1 <= int(actual) <= int(current), "invalid evidence run attempt")
+
+
+def verify(output, expected=None, expected_tag=None, *, allow_earlier_attempt=False):
     """Check all asset bytes; optionally bind to the caller's trusted workflow identity."""
     dist = output / "dist"
     files = {p.name for p in flat_files(dist)}
     manifest = read_json(dist / "release-manifest.json")
     require(manifest.get("schema_version") == 1, "unsupported manifest schema")
     if expected is not None:
+        if allow_earlier_attempt:
+            evidence_attempt(manifest.get("run_attempt"), expected["run_attempt"])
+            expected = {**expected, "run_attempt": manifest["run_attempt"]}
         require(all(manifest.get(k) == v for k, v in expected.items()),
                 "release evidence identity mismatch")
         require(manifest.get("release_tag") == expected_tag, "release tag mismatch")
@@ -258,7 +275,7 @@ def promote(output):
     prerelease = os.environ["PRERELEASE"]
     require(prerelease in {"true", "false"}, "invalid prerelease flag")
     meta = metadata()
-    verify(output, meta, tag)
+    verify(output, meta, tag, allow_earlier_attempt=True)
     images = read_json(output / "dist" / "image-digests.json")["images"]
     tags = [meta["version"]]
     if prerelease == "false":
@@ -298,6 +315,8 @@ def main():
     ve.add_argument("--output", type=Path, required=True)
     ve.add_argument("--current-run", action="store_true",
                     help="also require the current CI source, version, run and release tag")
+    ve.add_argument("--allow-earlier-attempt", action="store_true",
+                    help="downstream only: reuse complete evidence from this same run")
     pr = sub.add_parser("promote")
     pr.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -311,8 +330,9 @@ def main():
         if args.current_run:
             tag = os.environ.get("RELEASE_TAG", "")
             require((os.environ["IS_RELEASE"] == "true") == bool(tag), "release flag mismatch")
-            verify(args.output, metadata(), tag)
+            verify(args.output, metadata(), tag, allow_earlier_attempt=args.allow_earlier_attempt)
         else:
+            require(not args.allow_earlier_attempt, "--allow-earlier-attempt requires --current-run")
             verify(args.output)
 
 

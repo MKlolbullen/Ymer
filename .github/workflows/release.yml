@@ -106,6 +106,7 @@ jobs:
       - name: Manifests match VERSION and the release tag
         run: |
           if [ -n "$RELEASE_TAG" ]; then
+            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
             python scripts/version.py check --tag "$RELEASE_TAG"
           else
             python scripts/version.py check
@@ -668,9 +669,9 @@ jobs:
       && needs.build.result == 'success' && needs.server-packages.result == 'success'
       && needs.images.result == 'success' && needs.smoke.result == 'success'
       && needs.windows-setup.result == 'success'
-      && (needs.desktop.result == 'success' || needs.desktop.result == 'cancelled')
+      && needs.desktop.result == 'success'
       && needs.android.result == 'success'
-      && needs.ios.result != 'failure' && needs.evidence-contract.result == 'success'
+      && (needs.ios.result == 'success' || needs.ios.result == 'skipped') && needs.evidence-contract.result == 'success'
     needs: [version, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios, evidence-contract]
 
     runs-on: ubuntu-24.04
@@ -741,7 +742,9 @@ jobs:
           assert manifest["source_sha"] == os.environ["GITHUB_SHA"]
           assert manifest["release_tag"] == os.environ["RELEASE_TAG"]
           assert manifest["run_id"] == os.environ["GITHUB_RUN_ID"]
-          assert manifest["run_attempt"] == os.environ["GITHUB_RUN_ATTEMPT"]
+          attempt = manifest["run_attempt"]
+          assert isinstance(attempt, str) and attempt.isascii() and attempt.isdecimal()
+          assert 1 <= int(attempt) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
           files = {p.name for p in Path(".").iterdir() if p.is_file()}
           expected = {p["name"] for p in manifest["artifacts"]}
           assert files == expected | {"release-manifest.json", "SHA256SUMS"}
@@ -753,6 +756,9 @@ jobs:
               for component, image in sorted(data["images"].items()):
                   assert image["name"] == prefix + component
                   assert image["source_sha"] == os.environ["GITHUB_SHA"]
+                  assert image["run_id"] == manifest["run_id"]
+                  assert image["run_attempt"] == manifest["run_attempt"]
+                  assert image["version"] == manifest["version"]
                   assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["digest"])
                   print(f"{component}_name={image['name']}", file=out)
                   print(f"{component}_digest={image['digest']}", file=out)
@@ -883,7 +889,7 @@ jobs:
       - name: Verify release assets and existing tag
         run: |
           test "$SOURCE_SHA" = "$GITHUB_SHA"
-          python3 scripts/security/release_evidence.py verify --output evidence --current-run
+          python3 scripts/security/release_evidence.py verify --output evidence --current-run --allow-earlier-attempt
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
       - name: Release notes from CHANGELOG.md

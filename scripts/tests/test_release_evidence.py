@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from scripts.security.release_evidence import (
     ARCHES, COMPONENTS, REQUIRED, checksum_lines, collect_files, platforms,
-    promote, sha256, validate_sbom, verify, write_json,
+    evidence_attempt, promote, scan, sha256, validate_sbom, verify, write_json,
 )
 
 SBOM = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "packages": [{"name": "fixture"}]}
@@ -175,19 +175,40 @@ class EvidenceTests(unittest.TestCase):
                         self.assertEqual(f"ghcr.io/owner/ymer-{component}:latest" in command,
                                          prerelease == "false")
 
+    def test_retry_accepts_only_same_run_and_not_future_evidence(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"GITHUB_REPOSITORY_OWNER": "owner"}):
+            root = Path(temp)
+            meta = release_fixture(root)
+            verify(root, {**meta, "run_attempt": "2"}, "v0.1.0", allow_earlier_attempt=True)
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                verify(root, {**meta, "run_id": "43", "run_attempt": "2"}, "v0.1.0",
+                       allow_earlier_attempt=True)
+            with self.assertRaisesRegex(ValueError, "invalid evidence run attempt"):
+                verify(root, {**meta, "run_attempt": "0"}, "v0.1.0", allow_earlier_attempt=True)
+        for invalid in ("0", "3", "-1", "", None):
+            with self.assertRaisesRegex(ValueError, "invalid evidence run attempt"):
+                evidence_attempt(invalid, "2")
+
+    def test_syft_rejects_untrusted_executable(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"RUNNER_TEMP": temp}), \
+                patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "unexpected Syft executable"):
+                scan("/usr/bin/syft", "dir:/tmp", Path(temp) / "source.spdx.json")
+            run.assert_not_called()
+
     def test_promotion_rejects_non_release_and_wrong_attempt(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             release_fixture(root)
             env = {"GITHUB_REPOSITORY_OWNER": "owner", "SOURCE_SHA": "1" * 40,
                    "GITHUB_SHA": "1" * 40, "VERSION": "0.1.0", "GITHUB_RUN_ID": "42",
-                   "GITHUB_RUN_ATTEMPT": "2", "RELEASE_TAG": "v0.1.0", "IS_RELEASE": "false",
+                   "GITHUB_RUN_ATTEMPT": "0", "RELEASE_TAG": "v0.1.0", "IS_RELEASE": "false",
                    "PRERELEASE": "true"}
             with patch.dict(os.environ, env), patch("subprocess.run") as run:
                 with self.assertRaisesRegex(ValueError, "promotion requires a release"):
                     promote(root)
                 os.environ["IS_RELEASE"] = "true"
-                with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                with self.assertRaisesRegex(ValueError, "invalid evidence run attempt"):
                     promote(root)
                 run.assert_not_called()
 
