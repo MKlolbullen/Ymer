@@ -1,10 +1,13 @@
 """Cookie sessions with CSRF protection, rate limits and the audit log."""
 
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import select
 
 from tests.conftest import TEST_COLLAB_SECRET
 from tests.factories import PASSWORD, make_user, make_workspace
+from ymer import ratelimit
 from ymer.extensions import get_redis
 from ymer.models import AuditEvent, Role
 from ymer.ratelimit import PREFIX
@@ -17,7 +20,10 @@ def set_settings(app, **changes):
 
 
 @pytest.fixture(autouse=True)
-def _clean_counters(app):
+def _clean_counters(app, monkeypatch):
+    # Keep these fixed-window assertions away from wall-clock bucket boundaries.
+    # Replace only the limiter's clock, not the global time module or Redis TTLs.
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_001.0))
     with app.app_context():
         redis = get_redis()
         for key in redis.scan_iter(f"{PREFIX}:*"):
