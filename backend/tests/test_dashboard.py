@@ -68,6 +68,7 @@ def test_dashboard_guest_visibility_and_page_deletion(app, client, db):
     assert len(data["favourites"]) == 1
 
     owner_base = f"/api/workspaces/{workspace.id}"
-    assert client.delete(f"{owner_base}/pages/{visible.id}", headers=owner.headers).status_code == 204
+    response = client.delete(f"{owner_base}/pages/{visible.id}", headers=owner.headers)
+    assert response.status_code == 204
     assert client.get(base, headers=guest.headers).status_code == 404
     assert client.get(base, headers=owner.headers).get_json()["page_count"] == 1

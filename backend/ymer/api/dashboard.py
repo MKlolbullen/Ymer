@@ -97,7 +97,9 @@ def get_dashboard(workspace_id: uuid.UUID):
     for page_id, timestamp in modified:
         if page_id in visible:
             page, role = visible[page_id]
-            recent_changes.append({"page": page_json(page, role), "modified_at": timestamp.isoformat()})
+            recent_changes.append(
+                {"page": page_json(page, role), "modified_at": timestamp.isoformat()}
+            )
             if len(recent_changes) >= DISPLAY_RECENTS:
                 break
     return jsonify(
@@ -124,9 +126,9 @@ def set_favourite(workspace_id: uuid.UUID, page_id: uuid.UUID):
         favourites = _favourites(scope)
         if len(favourites) >= MAX_FAVOURITES:
             raise Conflict("You can keep up to 100 favourites in one workspace.")
-        entry.favourite_position = max(
-            (item.favourite_position for item in favourites), default=-1
-        ) + 1
+        entry.favourite_position = (
+            max((item.favourite_position for item in favourites), default=-1) + 1
+        )
     elif not body.favourite:
         entry.favourite_position = None
     if entry.favourite_position is None and entry.opened_at is None:
