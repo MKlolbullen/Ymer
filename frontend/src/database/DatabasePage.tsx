@@ -6,7 +6,7 @@ import { useSearchParams } from "react-router";
 
 import { Icon, type LucideIcon } from "@/components/icons";
 import { inputClass, MenuItem, Popover } from "@/components/Popover";
-import { useDatabase, useDatabaseMutations, useRows } from "@/lib/queries";
+import { useDatabase, useDatabaseMutations, useRow, useRows } from "@/lib/queries";
 import { atLeast, type DatabaseView, type Page, type Property, type Row, type SelectOption, type ViewType } from "@/lib/types";
 
 const VIEW_ICON: Record<ViewType, LucideIcon> = { table: Table2, board: SquareKanban, chart: ChartColumn };
@@ -136,7 +136,8 @@ export function DatabasePage({ page }: { page: Page }) {
   const view = views.find((v) => v.id === params.get("view")) ?? views[0];
   const rows = useRows(workspaceId, page.id, view?.id ?? null, search.trim());
   const openRowId = params.get("row");
-  const openRow = rows.data?.find((r) => r.id === openRowId);
+  const rowDetail = useRow(workspaceId, page.id, openRowId);
+  const openRow = rowDetail.isError ? undefined : rows.data?.find((r) => r.id === openRowId) ?? rowDetail.data;
 
   const setParam = useCallback(
     (key: string, value: string | null) =>
@@ -215,6 +216,10 @@ export function DatabasePage({ page }: { page: Page }) {
         <TableView view={view} rows={rows.data ?? []} />
       )}
       {openRow && <RowPanel key={openRow.id} row={openRow} onClose={() => setParam("row", null)} />}
+      {openRowId && !openRow && <aside aria-label="Row" className="fixed inset-y-0 right-0 z-40 w-full max-w-md border-l bg-white p-4 dark:bg-zinc-950">
+        <button type="button" className="mb-4 text-sm underline" onClick={() => setParam("row", null)}>Close</button>
+        <p role="status" className="text-sm text-zinc-500">{rowDetail.isError ? "This row is unavailable." : "Loading row…"}</p>
+      </aside>}
     </DatabaseContext.Provider>
   );
 }

@@ -287,7 +287,7 @@ database, editors change its rows, properties and views.
 
 Assumptions made for this phase, open to change:
 
-- Database rows hold properties only; a page body per row (as in Notion) is not built yet.
+- Rows optionally own a collaborative notes document, created on demand by editors from the row panel. Migration 0018 adds a unique nullable `body_page_id` FK. The document is a normal child page, inherits database access, and cannot be moved outside its database. Deleting a row deletes its linked notes subtree; directly deleting the notes detaches it. Duplicating the database remaps its document links. The initial notes title comes from the row title; later renames are independent. Imported legacy row subpages are not automatically linked.
 - Databases are not live over Yjs. The app refetches rows every 15 seconds and after each
   change, so two people editing the same table see each other's edits with a short delay.
 - Search uses no stemming (`simple`), so it works the same for any language but "plans"

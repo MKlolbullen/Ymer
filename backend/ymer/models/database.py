@@ -131,6 +131,10 @@ class DatabaseRow(TimestampMixin, Base):
     values: Mapped[dict] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+    # Optional collaborative notes document, created on demand under this database.
+    body_page_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("pages.id", ondelete="SET NULL"), unique=True
+    )
     # Fractional so a row can be dropped between two others without renumbering.
     position: Mapped[float] = mapped_column(
         Double, nullable=False, default=0, server_default=text("0")

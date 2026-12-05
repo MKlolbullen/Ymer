@@ -6,6 +6,9 @@ viewer role on the database page, changing anything needs editor.
 - ``GET    ``                        properties and views
 - ``GET    /rows[?view_id=&q=]``     rows with values; a view's filters and sorts applied
 - ``POST   /rows``                   {values?, position?}
+- ``GET    /rows/<row_id>``          one row, regardless of view filters
+- ``GET    /rows/<row_id>/body``     optional collaborative document
+- ``POST   /rows/<row_id>/body``     create or return the collaborative document
 - ``PATCH  /rows/<row_id>``          {values?, position?}; ``values`` is merged, null clears
 - ``DELETE /rows/<row_id>``
 - ``POST   /properties``             {name, type, config?, two_way?, reverse_name?}
@@ -33,6 +36,7 @@ from sqlalchemy import func, select
 from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from ymer.ai.indexing import mark_dirty
+from ymer.api.pages import page_json
 from ymer.api.validation import InvalidBody, parse_body
 from ymer.api.workspaces import scope_for
 from ymer.auth import current_user, login_required
@@ -58,6 +62,7 @@ from ymer.databases import (
     workspace_members,
 )
 from ymer.db import db_session
+from ymer.files import delete_stored_objects
 from ymer.formulas import FormulaError, compile_formula, references, rename_property
 from ymer.models import (
     DatabaseProperty,
@@ -226,10 +231,11 @@ def _page_files(page: Page) -> dict[str, str]:
     }
 
 
-def _get_row(page: Page, row_id: uuid.UUID) -> DatabaseRow:
-    row = db_session.scalar(
-        select(DatabaseRow).where(DatabaseRow.id == row_id, DatabaseRow.database_id == page.id)
-    )
+def _get_row(page: Page, row_id: uuid.UUID, *, lock: bool = False) -> DatabaseRow:
+    stmt = select(DatabaseRow).where(DatabaseRow.id == row_id, DatabaseRow.database_id == page.id)
+    if lock:
+        stmt = stmt.with_for_update()
+    row = db_session.scalar(stmt)
     if row is None:
         raise NotFound("Row not found.")
     return row
@@ -237,6 +243,61 @@ def _get_row(page: Page, row_id: uuid.UUID) -> DatabaseRow:
 
 def _one_row(scope: WorkspaceScope, page: Page, props, row: DatabaseRow) -> dict:
     return row_json(RowReader(scope, page, props).load([row])[0])
+
+
+@databases_bp.get("/rows/<uuid:row_id>")
+@login_required
+def get_row(workspace_id: uuid.UUID, database_id: uuid.UUID, row_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    page = _database(scope, database_id, Role.VIEWER)
+    row = _get_row(page, row_id)
+    return jsonify(row=_one_row(scope, page, properties_of(db_session, page.id), row))
+
+
+def _body_document(scope: WorkspaceScope, row: DatabaseRow) -> Page | None:
+    if row.body_page_id is None:
+        return None
+    body = scope.get_page(row.body_page_id)
+    if body.parent_id != row.database_id or body.type is not PageType.DOCUMENT:
+        raise NotFound("Row document not found.")
+    return body
+
+
+@databases_bp.get("/rows/<uuid:row_id>/body")
+@login_required
+def get_row_body(workspace_id: uuid.UUID, database_id: uuid.UUID, row_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    page = _database(scope, database_id, Role.VIEWER)
+    body = _body_document(scope, _get_row(page, row_id))
+    return jsonify(page=page_json(body, scope.page_role(body)) if body else None)
+
+
+@databases_bp.post("/rows/<uuid:row_id>/body")
+@login_required
+def create_row_body(workspace_id: uuid.UUID, database_id: uuid.UUID, row_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    page = _database(scope, database_id, Role.EDITOR)
+    # Serialize creation and deletion of the row body so repeated requests cannot fork it.
+    row = _get_row(page, row_id, lock=True)
+    existing = _body_document(scope, row)
+    if existing is not None:
+        return jsonify(page=page_json(existing, scope.page_role(existing)))
+    props = properties_of(db_session, page.id)
+    title = next((p for p in props if p.type is T.TITLE), None)
+    label = str(row.values.get(str(title.id)) or "Untitled") if title else "Untitled"
+    body = Page(
+        workspace_id=workspace_id,
+        parent_id=page.id,
+        type=PageType.DOCUMENT,
+        title=f"Notes: {label}"[:500],
+        created_by_id=current_user().id,
+    )
+    db_session.add(body)
+    db_session.flush()
+    row.body_page_id = body.id
+    mark_dirty(db_session, [body.id])
+    db_session.commit()
+    return jsonify(page=page_json(body, scope.page_role(body))), 201
 
 
 @databases_bp.post("/rows")
@@ -285,9 +346,22 @@ def update_row(workspace_id: uuid.UUID, database_id: uuid.UUID, row_id: uuid.UUI
 def delete_row(workspace_id: uuid.UUID, database_id: uuid.UUID, row_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page = _database(scope, database_id, Role.EDITOR)
-    db_session.delete(_get_row(page, row_id))  # links go with it (FK cascade)
+    row = _get_row(page, row_id, lock=True)
+    keys: list[str] = []
+    if row.body_page_id:
+        body = db_session.get(Page, row.body_page_id)
+        if body is not None and body.parent_id == page.id and body.type is PageType.DOCUMENT:
+            subtree = scope.subtree_ids(body.id)
+            keys = list(
+                db_session.scalars(select(File.storage_key).where(File.page_id.in_(subtree)))
+            )
+            row.body_page_id = None
+            db_session.flush()
+            db_session.delete(body)
+    db_session.delete(row)  # links go with it (FK cascade)
     mark_dirty(db_session, [page.id])
     db_session.commit()
+    delete_stored_objects(keys)
     return "", 204
 
 
