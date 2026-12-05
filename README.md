@@ -61,6 +61,7 @@ what is planned.
 | **Relations and rollups** | One- or two-way relations between databases. Rollups count, sum, average, take the median, min or max, a weighted average, the highest option (worst severity) or the percent checked. They can filter the rows they reach (open findings: status is none of Closed, False Positive), follow a second relation (Students → Enrollments → Courses credits), compare with the row itself (this enrollment's student), and build on formulas and other rollups. |
 | **Formulas** | `prop("Score") / prop("Max Points") * 100`, `ifs(prop("Grade") >= 90, "A", …)`: arithmetic, comparisons, `if`/`ifs`, text, rounding and date functions over a row's properties. Renaming a property keeps formulas working. |
 | **Relational import** | A zip of CSV or JSON tables that point at each other by id (`engagement_id`) becomes linked databases: id columns become two-way relations, columns that repeat the related row's name are dropped, copied values (an assignment's max points on each grade) become lookups, `start_date`/`end_date` pairs become date ranges, and `s3://` paths become files. |
+| **Workspace home** | Personal favourites with ordering, recent pages, recently modified documents and databases, quick creation for every page type, and workspace search. Navigation history follows the account across devices. |
 | **Live databases** | Server-originated workspace events refresh rows, boards, charts, relations and rollups without waiting for the polling interval. PostgreSQL remains authoritative, with reconnect refresh and polling fallback. |
 | **Row notes** | Open a database row and create its own collaborative notes document. Use the same rich-text editor, comments, files, history and offline editing as ordinary documents. The row panel links to the notes; database duplication preserves the relationship. |
 | **Search** | Ctrl/Cmd+K searches page titles, document text, mind map ideas, drawing text and database rows, with typo tolerance. Results only show what you may see. |
@@ -520,7 +521,7 @@ re-embedded), `ai_conversations` and `ai_messages`, and for the Factory `factory
 `factory_pushes`, `factory_changes` and `factory_ci_runs`, and `audit_events` for the audit log. Mind maps and drawings need no
 tables of their own: they are Yjs documents like the rest ([DEVELOPMENT.md](DEVELOPMENT.md) describes their format).
 
-Phase 5 adds public document snapshots, workspace presence and exports. Stage 2 introduces optional collaborative row documents through `database_rows.body_page_id` (migration 0018).
+Phase 5 adds public document snapshots, workspace presence and exports. Stage 2 introduces optional collaborative row documents (migration 0018), live database invalidations, and private per-account navigation state (migration 0019).
 
 ## Design principles
 

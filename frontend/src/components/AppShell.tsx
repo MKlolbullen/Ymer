@@ -1,9 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Import, LayoutTemplate, Menu, Search, Server, Settings, ShieldCheck, Sparkles, Users } from "lucide-react";
+import { House, Import, LayoutTemplate, Menu, Search, Server, Settings, ShieldCheck, Sparkles, Star, Users } from "lucide-react";
 import { NavLink, useNavigate } from "react-router";
 
 import { useAiStatus } from "@/ai/api";
 import { useWorkspaceDatabaseEvents } from "@/database/live";
+import { useDashboard } from "@/dashboard/api";
 import { CHANGE_SERVER_URL, IN_APP } from "@/lib/app";
 import { logout, useSession } from "@/lib/auth";
 import { usePages } from "@/lib/queries";
@@ -16,7 +17,7 @@ import { TemplatesDialog, type TemplatesTab } from "@/templates/TemplatesDialog"
 
 import { AppearancePicker } from "./AppearancePicker";
 import { ApiStatus } from "./ApiStatus";
-import { Icon } from "./icons";
+import { Icon, PageIcon } from "./icons";
 import { NewPageButton, PageTree } from "./PageTree";
 import { SearchDialog } from "./SearchDialog";
 
@@ -24,16 +25,18 @@ type Props = {
   workspace: Workspace;
   workspaces: Workspace[];
   header?: ReactNode;
+  searchOpen: boolean;
+  setSearchOpen: (open: boolean) => void;
   children: ReactNode;
 };
 
 /** Layout: sidebar (workspace switcher, page tree, account) plus header and content. */
-export function AppShell({ workspace, workspaces, header, children }: Props) {
+export function AppShell({ workspace, workspaces, header, searchOpen, setSearchOpen, children }: Props) {
   const navigate = useNavigate();
   const session = useSession();
   const pages = usePages(workspace.id);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
+  const dashboard = useDashboard(workspace.id);
   const [library, setLibrary] = useState<TemplatesTab | null>(null);
   const ai = useAiStatus();
   const online = useOnline();
@@ -61,7 +64,7 @@ export function AppShell({ workspace, workspaces, header, children }: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [setSearchOpen]);
 
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex w-full items-center gap-2 rounded-md px-2 py-1 text-sm hover:bg-zinc-200/60 dark:hover:bg-zinc-800 ${
@@ -90,6 +93,9 @@ export function AppShell({ workspace, workspaces, header, children }: Props) {
         </select>
       </div>
       <div className="space-y-0.5 px-1">
+        <NavLink end to={`/w/${workspace.id}`} className={navClass} onClick={() => setMenuOpen(false)}>
+          <Icon icon={House} /> Home
+        </NavLink>
         <button
           onClick={() => {
             setMenuOpen(false);
@@ -138,6 +144,16 @@ export function AppShell({ workspace, workspaces, header, children }: Props) {
           </NavLink>
         )}
       </div>
+      {!dashboard.isError && !!dashboard.data?.favourites.length && (
+        <nav aria-label="Favourites" className="max-h-40 shrink-0 overflow-y-auto px-1 pt-3">
+          <div className="flex items-center gap-1 px-2 pb-1 text-xs font-medium uppercase text-zinc-500"><Icon icon={Star} size={12} /> Favourites</div>
+          {dashboard.data.favourites.map(({ page }) => (
+            <NavLink key={page.id} to={`/w/${workspace.id}/p/${page.id}`} className={navClass} onClick={() => setMenuOpen(false)}>
+              <PageIcon type={page.type} /><span className="truncate">{page.title || "Untitled"}</span>
+            </NavLink>
+          ))}
+        </nav>
+      )}
       <div className="flex items-center justify-between px-3 pt-3 pb-1">
         <span className="text-xs font-medium tracking-wide text-zinc-500 uppercase">Pages</span>
         {atLeast(workspace.role, "editor") && (

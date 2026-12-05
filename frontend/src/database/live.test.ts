@@ -18,5 +18,6 @@ test("invalidation covers derived data and never crosses workspace scope", () =>
     ["database", "workspace-a"],
     ["row-body", "workspace-a"],
     ["pages", "workspace-a"],
+    ["dashboard", "workspace-a"],
   ]);
 });

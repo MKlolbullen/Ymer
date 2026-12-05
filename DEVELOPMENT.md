@@ -970,3 +970,17 @@ with it. Create one with
 `APPLE_DEVELOPMENT_TEAM`, and the workflow exports a signed `.ipa` for TestFlight. Without them the `.ipa` is
 unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual run or set the repository variable
 `YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
+
+
+### Workspace dashboard (YM-05-07)
+
+Migration 0019 adds `personal_pages` with a composite page/workspace FK and cascading
+user/page deletion. Favourites (up to 100) and the latest 50 opens are private to the
+current account. The dashboard lists 12 recent opens and 12 recently modified pages.
+Every read applies current page visibility, including guest page grants; no content
+editor role is required to manage personal navigation state. A user-row lock serializes
+cross-device changes. Clearing history retains favourites. The dashboard is excluded
+from PWA/native disk caches; offline devices cannot change personal state, and
+cross-device changes refresh on focus or every 30 seconds. Modified activity reflects
+page metadata, saved CRDT state and existing database row timestamps, not all comments,
+schema edits or deletions. No telemetry or shared viewing history is introduced.

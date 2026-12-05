@@ -8,6 +8,7 @@ from ymer import ratelimit
 from ymer.api.ai import ai_bp, ai_status_bp
 from ymer.api.ai_settings import bp as ai_settings_bp
 from ymer.api.auth import auth_bp
+from ymer.api.dashboard import dashboard_bp
 from ymer.api.databases import databases_bp
 from ymer.api.documents import documents_bp
 from ymer.api.factory import factory_bp
@@ -69,6 +70,7 @@ api_bp.register_blueprint(polish_bp)
 api_bp.register_blueprint(documents_bp)
 api_bp.register_blueprint(files_bp)
 api_bp.register_blueprint(databases_bp)
+api_bp.register_blueprint(dashboard_bp)
 api_bp.register_blueprint(search_bp)
 api_bp.register_blueprint(ai_status_bp)
 api_bp.register_blueprint(ai_settings_bp)

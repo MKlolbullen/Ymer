@@ -9,6 +9,9 @@ import { ancestorsOf } from "@/components/PageTree";
 import { Popover } from "@/components/Popover";
 import { ShareDialog } from "@/components/ShareDialog";
 import { DatabasePage } from "@/database/DatabasePage";
+import { useDashboardActions } from "@/dashboard/api";
+import { FavouriteButton } from "@/dashboard/FavouriteButton";
+import { useOnline } from "@/offline/connectivity";
 import { DrawingPage } from "@/drawing/DrawingPage";
 import { FactoryPage } from "@/factory/FactoryPage";
 import { DocumentEditor, type Panel } from "@/editor/DocumentEditor";
@@ -190,6 +193,12 @@ export function PageView() {
   // page list still knows it.
   const list = usePages(workspace.id);
   const data = page.data ?? list.data?.find((p) => p.id === pageId);
+  const online = useOnline();
+  const { mutate: recordOpened } = useDashboardActions(workspace.id).opened;
+  const openedId = data?.id;
+  useEffect(() => {
+    if (openedId && online && !page.isError) recordOpened(openedId);
+  }, [openedId, online, page.isError, recordOpened]);
   useEffect(() => {
     if (!data) return setHeader(null);
     const toggle = (p: Exclude<Panel, null>) => setPanel((cur) => (cur === p ? null : p));
@@ -205,6 +214,7 @@ export function PageView() {
           {LIVE_PAGE_TYPES.includes(data.type) && (
             <HeaderButton active={panel === "history"} onClick={() => toggle("history")} icon={History} label="History" />
           )}
+          <FavouriteButton key={data.id} page={data} />
           <GenerateMenu page={data} />
           {atLeast(data.my_role, "editor") && <ShareButton page={data} />}
           <PageMenu page={data} />
