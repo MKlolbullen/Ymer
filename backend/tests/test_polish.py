@@ -32,12 +32,14 @@ def test_public_snapshot_rotation_and_revocation(app, db, client):
     )
     store(client, page, yjs_document(["Private changes"]))
     assert client.get(public_path).get_json() == {
-        "title": "Published title", "content": "Published content"
+        "title": "Published title",
+        "content": "Published content",
     }
     second = client.post(path, headers=owner.headers).get_json()["share"]
     assert second["token"] != first["token"]
     assert client.get("/api/public/" + second["token"]).get_json() == {
-        "title": "Private edit", "content": "Private changes"
+        "title": "Private edit",
+        "content": "Private changes",
     }
     assert client.get(public_path).status_code == 404
     assert client.delete(path, headers=owner.headers).status_code == 200
