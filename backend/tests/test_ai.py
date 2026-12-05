@@ -698,9 +698,7 @@ def test_scoped_ask_and_conversation_management(client, team, library):
         f"{team.base}/ai/conversations?q=Travel%20research", headers=team.guest.headers
     )
     assert [c["id"] for c in listed.get_json()["conversations"]] == [conversation]
-    listed = client.get(
-        f"{team.base}/ai/conversations?q=not-present", headers=team.guest.headers
-    )
+    listed = client.get(f"{team.base}/ai/conversations?q=not-present", headers=team.guest.headers)
     assert listed.get_json()["conversations"] == []
     hidden = make_page(team.ws, "Private context")
     response = client.post(

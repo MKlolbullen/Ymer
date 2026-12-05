@@ -996,3 +996,7 @@ to the browser. Conversations remain private, searchable by title/message and
 renameable. Factory build history shows stored logs, not snapshots of old working
 files; released ZIPs remain the immutable artifact. Live build recovery reuses the
 existing runner and does not change task, approval, budget or release policies.
+
+### Release acceptance (YM-05-09)
+
+The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.

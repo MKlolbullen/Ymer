@@ -509,7 +509,7 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 | **M. Mobile and offline** | Phone layout, installable app (manifest, service worker), offline editing with local Yjs copies and background resync, offline start-up | ✅ Done |
 | **R. Beta release** | One version for every package, Docker images on GHCR, a Compose bundle with `ymerctl`, a `.deb` with a systemd service, a Windows installer, a desktop client for Windows, macOS and Linux, all built and drafted as a GitHub release from a version tag | ✅ Done |
 | **N. Native phone apps** | iOS and Android apps (Tauri) that bundle the web app and reach the server through a local relay, so they start and edit offline; Android built and signed in CI, iOS opt-in on macOS | ✅ Done |
-| **5. Polish** | Workspace member presence, public document snapshots, export (Markdown, browser PDF, PNG, CSV) | Implemented — pending integration verification |
+| **5. Polish** | Exports, presence, public snapshots, row notes, live databases, personal dashboard, AI and Factory workbench | Release acceptance in progress — see [1.0 release candidate checklist](docs/engineering/release-candidate.md) |
 
 ### Data model
 

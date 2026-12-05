@@ -362,6 +362,7 @@ jobs:
           ./ymerctl restore backups/ymer-backup-*.tar.gz.enc --yes
           cd "$GITHUB_WORKSPACE"
           python3 packaging/smoke.py http://localhost:8080 --expect-restored smoke-state.json
+          rm -f smoke-state.json
           ls -l "run/ymer-server-$VERSION/backups"
       - name: Check the monitoring rules and config
         run: |
@@ -371,6 +372,12 @@ jobs:
           docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check config --syntax-only /p.yml
           python3 -c "import json; json.load(open('$m/grafana/dashboards/ymer.json'))"
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+      - name: Install locked collaboration smoke-test client
+        working-directory: collab
+        run: npm ci
       - name: Start fresh private bundle and verify both owners
         env:
           COMPOSE_PROJECT_NAME: ymer-private-smoke
@@ -382,7 +389,7 @@ jobs:
           "$bundle/ymerctl" init
           echo 'YMER_REGISTRATION_ENABLED=false' >> "$bundle/ymer.env"
           "$bundle/ymerctl" start
-          python3 packaging/smoke.py http://localhost:8081 --private-bundle "$bundle"
+          python3 packaging/smoke.py http://localhost:8081 --private-bundle "$bundle" --collab
       - name: Logs
         if: failure()
         run: |
