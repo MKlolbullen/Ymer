@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import urlsplit
 
 from flask import current_app
@@ -45,7 +45,7 @@ def publish_change(workspace_id: uuid.UUID) -> None:
         response = connection.getresponse()
         if response.status != 204:
             log.warning("Database notification not accepted: HTTP %s", response.status)
-    except (OSError, ValueError):
+    except (HTTPException, OSError, ValueError):
         log.warning("Database notification unavailable; clients will refresh by polling.")
     finally:
         if connection is not None:
