@@ -1,0 +1,5 @@
+# Frontend dependency compatibility and rate-limit test recovery
+
+PR #67 was merged into the provenance branch, not main. Its broad minimatch override can break Jake/Filelist's callable CommonJS API. PR #66 already contains a resolver-generated scoped alternative: Filelist retains minimatch 5.1.9; Workbox uses Glob 14.0.7 with Minimatch 11.0.10. Scoped NanoID and KaTeX pins and Lodash ES 4.18.1 are retained. Run 47345671095 reported zero frontend npm advisory entries for this exact dependency graph. This does not establish absence of vulnerabilities outside the advisory feed.
+
+The frontend CI now exercises the actual Jake/Filelist and Workbox dependency resolution paths and real include/exclude behavior. No npm lock changes in this follow-up. The test clock in backend/tests/test_hardening.py is pinned only within the rate limiter's module to remove real-time fixed-window boundary nondeterminism (run 47345671002: 399 passed, one failed login-address test). Redis counters, expiry and production implementation are unchanged. The cause is inferred from fixed-window code and the observed 401/401/401 sequence; final CI must confirm.

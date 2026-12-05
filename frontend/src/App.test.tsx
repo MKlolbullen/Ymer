@@ -1,24 +1,31 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
 import App from "./App";
 import { api } from "./lib/api";
 import { setCsrfToken } from "./lib/session";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  cleanup();
+  setCsrfToken(null);
+  vi.unstubAllGlobals();
+});
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 test("signed-out visitors land on the sign-in page", async () => {
   const fetch = vi.fn(async (url: string) =>
-    url.includes("/auth/") ? json({ message: "Sign in first." }, 401) : json({}),
+    url.endsWith("/auth/registration")
+      ? json({ enabled: false })
+      : url.includes("/auth/") ? json({ message: "Sign in first." }, 401) : json({}),
   );
   vi.stubGlobal("fetch", fetch);
   render(<App />);
   expect(await screen.findByRole("heading", { name: "Sign in to your account" })).toBeTruthy();
   // The session is read from the cookie by the server, never from browser storage.
-  const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.endsWith("/auth/registration"))).toBe(true));
+  const [url, init] = fetch.mock.calls.find(([url]) => url === "/api/auth/me")! as unknown as [string, RequestInit];
   expect(url).toBe("/api/auth/me");
   expect(init.credentials).toBe("include");
 });
