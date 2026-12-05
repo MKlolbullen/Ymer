@@ -14,6 +14,8 @@ import { relayable, createServer } from "../src/server.ts";
 
 const SECRET = "test-secret";
 const DOC = "6f1c8a40-0000-4000-8000-000000000001";
+const WORKSPACE = "6f1c8a40-0000-4000-8000-000000000002";
+const ROOM = "workspace-events:" + WORKSPACE;
 const USERS: Record<string, { id: string; display_name: string; read_only: boolean; role: string }> = {
   "alice-token": { id: "a1", display_name: "Alice", read_only: false, role: "editor" },
   "bob-token": { id: "b2", display_name: "Bob", read_only: false, role: "owner" },
@@ -39,13 +41,13 @@ before(async () => {
     if (url === "/internal/collab/authorize") {
       const { token, document } = JSON.parse((await body(req)).toString());
       const user = USERS[token];
-      if (!user || document !== DOC) return res.writeHead(404).end();
+      if (!user || (document !== DOC && document !== ROOM)) return res.writeHead(404).end();
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(
         JSON.stringify({
           user: { id: user.id, display_name: user.display_name },
           role: user.role,
-          read_only: user.read_only,
+          read_only: document === ROOM || user.read_only,
         }),
       );
     }
@@ -185,4 +187,31 @@ test("/metrics reports connections, saves and refusals in the Prometheus format"
   assert.match(text, /^ymer_collab_auth_denied_total [1-9]\d*$/m);
   assert.match(text, /^ymer_collab_stores_total [1-9]\d*$/m);
   alice.provider.destroy();
+});
+
+test("workspace events are server-originated and isolated from documents", async () => {
+  const member = await connect("alice-token", ROOM);
+  const viewer = await connect("vic-token", ROOM);
+  const regular = await connect("bob-token");
+  const notices: string[] = [];
+  const unrelated: string[] = [];
+  viewer.provider.on("stateless", ({ payload }: { payload: string }) => notices.push(payload));
+  regular.provider.on("stateless", ({ payload }: { payload: string }) => unrelated.push(payload));
+  const path = `http://127.0.0.1:${collab.address.port}/internal/database-changed/${WORKSPACE}`;
+  try {
+    member.provider.sendStateless(JSON.stringify({ type: "comments-changed" }));
+    member.provider.sendStateless(JSON.stringify({ type: "database-changed" }));
+    assert.equal((await fetch(path, { method: "POST" })).status, 401);
+    const response = await fetch(path, { method: "POST", headers: { "X-Ymer-Collab-Secret": SECRET } });
+    assert.equal(response.status, 204);
+    await until(() => notices.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(notices, ['{"type":"database-changed"}']);
+    assert.deepEqual(unrelated, []);
+    assert.equal(storeCalls.some((call) => call.doc === ROOM), false);
+  } finally {
+    member.provider.destroy();
+    viewer.provider.destroy();
+    regular.provider.destroy();
+  }
 });

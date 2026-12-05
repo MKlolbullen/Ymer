@@ -29,10 +29,10 @@ from sqlalchemy import func, select
 from werkzeug.exceptions import BadGateway, NotFound, UnprocessableEntity
 
 from ymer import ratelimit
-from ymer.ai import AiError, AiRefused, ChatRequest, get_ai, prompts
+from ymer.ai import AiError, AiRefused, AiServices, ChatRequest, get_ai, prompts
 from ymer.ai.generate import create_database, mindmap_state
 from ymer.ai.indexing import mark_dirty, page_chunks
-from ymer.ai.personal import user_ai
+from ymer.ai.personal import Provider, profile_chat, user_ai
 from ymer.ai.retrieval import semantic_search
 from ymer.api.pages import _require_can_create_under, page_json
 from ymer.api.validation import parse_body
@@ -51,6 +51,7 @@ from ymer.models import (
     PageType,
     Role,
 )
+from ymer.models.user import UserAiProfile
 from ymer.permissions import WorkspaceScope
 
 log = logging.getLogger(__name__)
@@ -225,6 +226,31 @@ def search(workspace_id: uuid.UUID):
 class AskBody(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     conversation_id: uuid.UUID | None = None
+    context_page_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
+    provider: Literal["server"] | Provider | None = None
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+def _ask_services(body: AskBody) -> AiServices:
+    if body.provider is None:
+        if body.model is not None:
+            raise UnprocessableEntity("Select a saved provider to override its model.")
+        return user_ai()
+    default = get_ai()
+    default.require_chat()  # An installation that disables AI cannot be bypassed.
+    if body.provider == "server":
+        if body.model is not None:
+            raise UnprocessableEntity("The server model is configured by the administrator.")
+        return default
+    profile = db_session.get(UserAiProfile, (current_user().id, body.provider))
+    if profile is None:
+        raise UnprocessableEntity("Save a key for this provider in AI settings first.")
+    model = body.model.strip() if body.model is not None else None
+    if model is not None and (not model or not model.isprintable()):
+        raise UnprocessableEntity("Enter a valid model ID.")
+    return AiServices(
+        chat=profile_chat(settings_for(current_app), profile, model), embedder=default.embedder
+    )
 
 
 def _conversation(scope: WorkspaceScope, conversation_id: uuid.UUID) -> AiConversation:
@@ -268,10 +294,19 @@ def message_json(m: AiMessage, visible: set[str] | None = None) -> dict:
 def ask(workspace_id: uuid.UUID):
     scope = scope_for(workspace_id)
     body = parse_body(AskBody)
-    ai = user_ai()
+    question = body.question.strip()
+    if not question:
+        raise UnprocessableEntity("Enter a question.")
+    context = None
+    if body.context_page_ids is not None:
+        context = set(body.context_page_ids)
+        if not context:
+            raise UnprocessableEntity("Select at least one context page.")
+        for page_id in context:
+            scope.get_page(page_id, Role.VIEWER)
+    ai = _ask_services(body)
     chat = ai.require_chat()
     embedder = ai.require_embedder()
-    question = body.question.strip()
 
     if body.conversation_id:
         conversation = _conversation(scope, body.conversation_id)
@@ -290,7 +325,21 @@ def ask(workspace_id: uuid.UUID):
         db_session.add(conversation)
         previous = []
 
-    hits = semantic_search(scope, embedder, question, limit=5)
+    # Scoped requests never replay prior answers that may include other pages.
+    # This applies to model history, not to the existing transcript on screen.
+    if context is not None:
+        previous = []
+    else:
+        visible = {str(page.id) for page, _ in scope.visible_pages()}
+        # Drop prior turns with revoked source access before sending history to a model.
+        history_start = 0
+        for index, message in enumerate(previous):
+            if message.role == "assistant" and any(
+                source.get("page_id") not in visible for source in (message.sources or [])
+            ):
+                history_start = index + 1
+        previous = previous[history_start:]
+    hits = semantic_search(scope, embedder, question, limit=5, page_ids=context)
     # A follow-up ("and who owns it?") may only make sense with the previous question,
     # so also search with both and add what that finds.
     last_question = next((m.content for m in reversed(previous) if m.role == "user"), "")
@@ -341,6 +390,8 @@ def ask(workspace_id: uuid.UUID):
         question=message_json(asked),
         answer=message_json(reply),
         demo=ai.demo,
+        provider=chat.name,
+        model=chat.model,
     )
 
 
@@ -348,15 +399,20 @@ def ask(workspace_id: uuid.UUID):
 @login_required
 def list_conversations(workspace_id: uuid.UUID):
     scope = scope_for(workspace_id)
-    rows = db_session.scalars(
-        select(AiConversation)
-        .where(
-            AiConversation.workspace_id == workspace_id,
-            AiConversation.user_id == scope.user.id,
-        )
-        .order_by(AiConversation.updated_at.desc())
-        .limit(100)
+    stmt = select(AiConversation).where(
+        AiConversation.workspace_id == workspace_id,
+        AiConversation.user_id == scope.user.id,
     )
+    query = request.args.get("q", "").strip()[:200]
+    if query:
+        matching_message = select(AiMessage.id).where(
+            AiMessage.conversation_id == AiConversation.id,
+            AiMessage.content.icontains(query, autoescape=True),
+        )
+        stmt = stmt.where(
+            AiConversation.title.icontains(query, autoescape=True) | matching_message.exists()
+        )
+    rows = db_session.scalars(stmt.order_by(AiConversation.updated_at.desc()).limit(100))
     return jsonify(conversations=[conversation_json(c) for c in rows])
 
 
@@ -375,6 +431,24 @@ def get_conversation(workspace_id: uuid.UUID, conversation_id: uuid.UUID):
         conversation=conversation_json(conversation),
         messages=[message_json(m, visible) for m in messages],
     )
+
+
+class RenameConversation(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+@ai_bp.patch("/ai/conversations/<uuid:conversation_id>")
+@login_required
+def rename_conversation(workspace_id: uuid.UUID, conversation_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    conversation = _conversation(scope, conversation_id)
+    body = parse_body(RenameConversation)
+    title = body.title.strip()
+    if not title:
+        raise UnprocessableEntity("Enter a conversation title.")
+    conversation.title = title
+    db_session.commit()
+    return jsonify(conversation=conversation_json(conversation))
 
 
 @ai_bp.delete("/ai/conversations/<uuid:conversation_id>")

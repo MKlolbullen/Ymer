@@ -89,6 +89,8 @@ class Settings(BaseSettings):
 
     # Shared secret the collab service (collab/) sends on /internal/collab/* requests.
     collab_secret: str = "change-me-collab"
+    # Internal HTTP destination for database change notifications (not the browser URL).
+    collab_notify_url: str = "http://localhost:1234"
     # An automatic version snapshot is taken on save when the newest one is older than this.
     version_interval: int = 10 * 60
 
