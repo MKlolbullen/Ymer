@@ -92,6 +92,12 @@ def _database(scope: WorkspaceScope, database_id: uuid.UUID, minimum: Role) -> P
     page = scope.get_page(database_id, minimum)
     if page.type is not PageType.DATABASE:
         raise NotFound("This page is not a database.")
+    if minimum is Role.EDITOR:
+        # Serialize database writes (including cross-database relation/schema edits)
+        # within a workspace. Lock before loading row values or property config.
+        # PostgreSQL releases this transaction-level lock on commit or rollback.
+        key = int.from_bytes(page.workspace_id.bytes[:8], "big", signed=True)
+        db_session.execute(select(func.pg_advisory_xact_lock(key)))
     return page
 
 
@@ -329,7 +335,7 @@ def create_row(workspace_id: uuid.UUID, database_id: uuid.UUID):
 def update_row(workspace_id: uuid.UUID, database_id: uuid.UUID, row_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page = _database(scope, database_id, Role.EDITOR)
-    row = _get_row(page, row_id)
+    row = _get_row(page, row_id, lock=True)
     body = parse_body(RowBody)
     props = properties_of(db_session, page.id)
     _write_values(scope, page, props, row, body.values)
