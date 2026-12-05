@@ -832,16 +832,23 @@ To cut a release, add a `## [<version>]` section to `CHANGELOG.md`, commit, then
 git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
 ```
 
-To rerun a release manually, start **Release** from the current `main` branch in
-Actions and enter the existing version tag. The workflow checks out and builds
-that tag, then creates the draft release.
+Before a release, an administrator must protect `v*` tags from updates and deletion;
+see [release provenance](docs/engineering/release-provenance.md). To rerun a release
+manually, dispatch **Release** on the exact existing tagged commit and enter that tag:
+
+```sh
+gh workflow run release.yml --ref v0.1.0-beta.2 -f tag=v0.1.0-beta.2
+```
+
+Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
+failed signing or publication jobs cannot reuse evidence from an earlier attempt.
 
 `.github/workflows/release.yml` then checks that the tag matches `VERSION`, runs `make lint` and `make test`, and
 builds everything in parallel:
 
 | Job | Builds |
 |---|---|
-| Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64, pushed to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) |
+| Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64; staging images are promoted to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) after signing |
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
 | Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download) |
 | Windows Setup.exe | `packaging/windows/ymer.iss` with Inno Setup, then a silent install to check the files and shortcuts |
