@@ -8,7 +8,7 @@ import { collabToken } from "@/lib/api";
 
 export function invalidateWorkspaceDatabases(qc: QueryClient, workspaceId: string): void {
   // Relations, rollups and embedded charts may depend on any database in this workspace.
-  for (const prefix of ["rows", "row", "database", "row-body", "pages"]) {
+  for (const prefix of ["rows", "row", "database", "row-body", "pages", "dashboard"]) {
     void qc.invalidateQueries({ queryKey: [prefix, workspaceId] });
   }
 }
