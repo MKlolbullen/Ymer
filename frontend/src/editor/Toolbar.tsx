@@ -3,6 +3,7 @@ import {
   Bold,
   ChartColumn,
   Code,
+  Download,
   Heading1,
   Heading2,
   Heading3,
@@ -32,6 +33,8 @@ type Props = {
   canEdit: boolean;
   canComment: boolean;
   onComment: () => void;
+  canExport: boolean;
+  onExportMarkdown: () => void;
   onFiles: (files: File[]) => void;
 };
 
@@ -66,7 +69,7 @@ function Button({
 
 const Divider = () => <span className="mx-1 h-5 w-px bg-zinc-200 dark:bg-zinc-700" aria-hidden />;
 
-export function Toolbar({ editor, workspaceId, pageId, canEdit, canComment, onComment, onFiles }: Props) {
+export function Toolbar({ editor, workspaceId, pageId, canEdit, canComment, onComment, onFiles, canExport, onExportMarkdown }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const state = useEditorState({
     editor,
@@ -148,6 +151,10 @@ export function Toolbar({ editor, workspaceId, pageId, canEdit, canComment, onCo
           </Button>
         </>
       )}
+      <Divider />
+      <Button label="Export Markdown" disabled={!canExport} onClick={onExportMarkdown}>
+        <Icon icon={Download} /><span className="ml-1.5 hidden sm:inline">Markdown</span>
+      </Button>
       {!canEdit && (
         <span className="ml-auto px-2 text-xs text-zinc-500">
           {canComment ? "You can comment on this page" : "View only"}
