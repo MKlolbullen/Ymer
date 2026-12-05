@@ -19,10 +19,16 @@ use sha2::{Digest, Sha256};
 pub fn cacheable(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/") else { return false };
     let first = rest.split('/').next().unwrap_or("");
-    if matches!(first, "auth" | "health" | "ai") {
+    if matches!(first, "auth" | "health" | "ai" | "public") {
         return false;
     }
-    !(path.ends_with("/download") || path.ends_with("/content"))
+    if first == "settings" && rest.split('/').nth(1) == Some("ai") {
+        return false;
+    }
+    if first == "workspaces" && matches!(rest.split('/').nth(2), Some("dashboard" | "ai")) {
+        return false;
+    }
+    !(path.ends_with("/download") || path.ends_with("/content") || path.ends_with("/public-share"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +164,11 @@ mod tests {
         assert!(!cacheable("/api/auth/me"));
         assert!(!cacheable("/api/health"));
         assert!(!cacheable("/api/ai/ask"));
+        assert!(!cacheable("/api/public/token"));
+        assert!(!cacheable("/api/workspaces/1/pages/2/public-share"));
+        assert!(!cacheable("/api/workspaces/1/dashboard"));
+        assert!(!cacheable("/api/workspaces/1/ai/conversations"));
+        assert!(!cacheable("/api/settings/ai"));
         assert!(!cacheable("/api/files/1/download"));
         assert!(!cacheable("/api/files/1/content"));
         assert!(!cacheable("/collab"));

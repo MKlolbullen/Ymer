@@ -28,13 +28,20 @@ class Hit:
 
 
 def semantic_search(
-    scope: WorkspaceScope, embedder: Embedder, query: str, *, limit: int = 8
+    scope: WorkspaceScope,
+    embedder: Embedder,
+    query: str,
+    *,
+    limit: int = 8,
+    page_ids: set[uuid.UUID] | None = None,
 ) -> list[Hit]:
     """The chunks closest to ``query`` among the pages the user can see.
 
     At most one hit per page (or per database row), best first.
     """
     visible = {page.id: (page, role) for page, role in scope.visible_pages()}
+    if page_ids is not None:
+        visible = {page_id: value for page_id, value in visible.items() if page_id in page_ids}
     if not visible or not query.strip():
         return []
     [vector] = embedder.embed([query])

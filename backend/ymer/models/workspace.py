@@ -54,6 +54,7 @@ class WorkspaceMember(Base):
         index=True,
     )
     role: Mapped[Role] = mapped_column(role_enum, nullable=False)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

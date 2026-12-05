@@ -8,6 +8,7 @@ from ymer import ratelimit
 from ymer.api.ai import ai_bp, ai_status_bp
 from ymer.api.ai_settings import bp as ai_settings_bp
 from ymer.api.auth import auth_bp
+from ymer.api.dashboard import dashboard_bp
 from ymer.api.databases import databases_bp
 from ymer.api.documents import documents_bp
 from ymer.api.factory import factory_bp
@@ -17,12 +18,14 @@ from ymer.api.factory_deliver import deliver_bp, preview_bp
 from ymer.api.files import files_bp
 from ymer.api.health import health_bp
 from ymer.api.pages import pages_bp
+from ymer.api.polish import polish_bp
 from ymer.api.search import search_bp
 from ymer.api.templates import templates_bp
 from ymer.api.workspaces import workspaces_bp
 from ymer.app import settings_for
 from ymer.auth.cookies import ACCESS_COOKIE
 from ymer.auth.tokens import TokenError, decode_token
+from ymer.database_events import publish_change, workspace_change
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 
@@ -49,13 +52,25 @@ def _api_rate_limit() -> None:
     )
 
 
+@api_bp.after_request
+def _notify_database_change(response):
+    # All selected handlers commit before returning a successful mutation response.
+    if 200 <= response.status_code < 300:
+        workspace_id = workspace_change(request.endpoint, request.method, request.view_args)
+        if workspace_id is not None:
+            publish_change(workspace_id)
+    return response
+
+
 api_bp.register_blueprint(health_bp)
 api_bp.register_blueprint(auth_bp)
 api_bp.register_blueprint(workspaces_bp)
 api_bp.register_blueprint(pages_bp)
+api_bp.register_blueprint(polish_bp)
 api_bp.register_blueprint(documents_bp)
 api_bp.register_blueprint(files_bp)
 api_bp.register_blueprint(databases_bp)
+api_bp.register_blueprint(dashboard_bp)
 api_bp.register_blueprint(search_bp)
 api_bp.register_blueprint(ai_status_bp)
 api_bp.register_blueprint(ai_settings_bp)

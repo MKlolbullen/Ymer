@@ -673,3 +673,91 @@ def test_openai_compatible_provider_against_a_stub_server():
         assert seen[1][0] == "/v1/embeddings" and seen[1][1] is None
     finally:
         server.shutdown()
+
+
+@pytest.mark.db
+def test_scoped_ask_and_conversation_management(client, team, library):
+    url = f"{team.base}/ai/ask"
+    response = client.post(
+        url,
+        json={"question": "travel desk", "context_page_ids": [str(library.public.id)]},
+        headers=team.guest.headers,
+    )
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["answer"]["sources"]
+    assert {s["page_id"] for s in data["answer"]["sources"]} == {str(library.public.id)}
+    conversation = data["conversation"]["id"]
+    path = f"{team.base}/ai/conversations/{conversation}"
+    response = client.patch(path, json={"title": "Travel research"}, headers=team.guest.headers)
+    assert response.status_code == 200
+    assert response.get_json()["conversation"]["title"] == "Travel research"
+    denied = client.patch(path, json={"title": "Other"}, headers=team.owner.headers)
+    assert denied.status_code == 404
+    listed = client.get(
+        f"{team.base}/ai/conversations?q=Travel%20research", headers=team.guest.headers
+    )
+    assert [c["id"] for c in listed.get_json()["conversations"]] == [conversation]
+    listed = client.get(f"{team.base}/ai/conversations?q=not-present", headers=team.guest.headers)
+    assert listed.get_json()["conversations"] == []
+    hidden = make_page(team.ws, "Private context")
+    response = client.post(
+        url,
+        json={"question": "secret", "context_page_ids": [str(hidden.id)]},
+        headers=team.guest.headers,
+    )
+    assert response.status_code == 404
+    response = client.post(
+        url,
+        json={"question": "travel", "context_page_ids": []},
+        headers=team.guest.headers,
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.db
+def test_ask_provider_override_requires_own_saved_profile(client, team):
+    url = f"{team.base}/ai/ask"
+    response = client.post(
+        url,
+        json={"question": "test", "provider": "openai", "model": "example-model"},
+        headers=team.owner.headers,
+    )
+    assert response.status_code == 422
+    response = client.post(
+        url, json={"question": "test", "provider": "server"}, headers=team.owner.headers
+    )
+    assert response.status_code == 200
+    assert response.get_json()["demo"] is True
+
+
+@pytest.mark.db
+def test_scoped_question_excludes_other_visible_pages_and_prior_turns(app, client, team, library):
+    requests = []
+
+    class Spy(FakeChat):
+        def complete(self, request):
+            requests.append(request)
+            return super().complete(request)
+
+    app.extensions["ymer_ai"] = AiServices(chat=Spy(), embedder=get_ai_embedder(app))
+    url = f"{team.base}/ai/ask"
+    first = client.post(
+        url, json={"question": "Salary bands and travel desk"}, headers=team.owner.headers
+    )
+    assert first.status_code == 200
+    second = client.post(
+        url,
+        json={
+            "question": "travel desk",
+            "conversation_id": first.get_json()["conversation"]["id"],
+            "context_page_ids": [str(library.public.id)],
+        },
+        headers=team.owner.headers,
+    )
+    assert second.status_code == 200
+    assert len(requests[-1].messages) == 1
+    assert "Salary bands" not in json.dumps(requests[-1].messages)
+    assert {s["page_id"] for s in second.get_json()["answer"]["sources"]} == {
+        str(library.public.id)
+    }

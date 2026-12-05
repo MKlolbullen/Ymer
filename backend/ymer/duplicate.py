@@ -266,6 +266,11 @@ class _Copier:
                     id=uuid.UUID(self.ids[str(row.id)]),
                     workspace_id=row.workspace_id,
                     database_id=new_db,
+                    body_page_id=(
+                        uuid.UUID(self.ids[str(row.body_page_id)])
+                        if str(row.body_page_id) in self.ids
+                        else None
+                    ),
                     values=values,
                     position=row.position,
                     search_text=search_text_for(new_props.get(new_db, []), values),

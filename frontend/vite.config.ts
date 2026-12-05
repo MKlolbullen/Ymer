@@ -127,6 +127,10 @@ const pwa = VitePWA({
           request.method === "GET" &&
           url.pathname.startsWith("/api/") &&
           !/^\/api\/(auth|health|ai)(\/|$)/.test(url.pathname) &&
+          !/\/public-share$/.test(url.pathname) &&
+          !url.pathname.startsWith("/api/public/") &&
+          !/^\/api\/workspaces\/[^/]+\/(dashboard|ai)(?:\/|$)/.test(url.pathname) &&
+          !/^\/api\/settings\/ai(?:\/|$)/.test(url.pathname) &&
           !/\/(download|content)$/.test(url.pathname),
         handler: "NetworkFirst",
         options: {

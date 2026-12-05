@@ -287,9 +287,15 @@ database, editors change its rows, properties and views.
 
 Assumptions made for this phase, open to change:
 
-- Database rows hold properties only; a page body per row (as in Notion) is not built yet.
-- Databases are not live over Yjs. The app refetches rows every 15 seconds and after each
-  change, so two people editing the same table see each other's edits with a short delay.
+- Rows optionally own a collaborative notes document, created on demand by editors from the row panel. Migration 0018 adds a unique nullable `body_page_id` FK. The document is a normal child page, inherits database access, and cannot be moved outside its database. Deleting a row deletes its linked notes subtree; directly deleting the notes detaches it. Duplicating the database remaps its document links. The initial notes title comes from the row title; later renames are independent. Imported legacy row subpages are not automatically linked.
+- Databases remain PostgreSQL-authoritative. Successful HTTP mutations send a best-effort,
+  server-originated invalidation to the read-only workspace WebSocket. Members refetch
+  visible rows, charts, schemas and related documents; no row values travel over the
+  event room. Guests and disconnected clients use 15-second polling. A reconnect
+  refetches current state. Configure YMER_COLLAB_NOTIFY_URL for custom deployments.
+  Database API writes take a transaction-level workspace advisory lock to merge
+  concurrent patches to different fields; conflicting writes to the same field are
+  last-committed-writer wins. Multi-instance collab fan-out is not implemented.
 - Search uses no stemming (`simple`), so it works the same for any language but "plans"
   does not find "plan" unless typed as a prefix.
 - Sharing by email needs the person to have an account already; there are no invitations.
@@ -964,3 +970,33 @@ with it. Create one with
 `APPLE_DEVELOPMENT_TEAM`, and the workflow exports a signed `.ipa` for TestFlight. Without them the `.ipa` is
 unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual run or set the repository variable
 `YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
+
+
+### Workspace dashboard (YM-05-07)
+
+Migration 0019 adds `personal_pages` with a composite page/workspace FK and cascading
+user/page deletion. Favourites (up to 100) and the latest 50 opens are private to the
+current account. The dashboard lists 12 recent opens and 12 recently modified pages.
+Every read applies current page visibility, including guest page grants; no content
+editor role is required to manage personal navigation state. A user-row lock serializes
+cross-device changes. Clearing history retains favourites. The dashboard is excluded
+from PWA/native disk caches; offline devices cannot change personal state, and
+cross-device changes refresh on focus or every 30 seconds. Modified activity reflects
+page metadata, saved CRDT state and existing database row timestamps, not all comments,
+schema edits or deletions. No telemetry or shared viewing history is introduced.
+
+
+### AI and Factory experience (YM-05-08)
+
+Ask supports optional per-request saved provider/model overrides, and explicit context
+page IDs (up to 20). Context selection filters indexed retrieval and omits previous
+turns from the model input; it does not erase the existing conversation. Settings
+remain account defaults for other AI and Factory requests. No credentials are sent
+to the browser. Conversations remain private, searchable by title/message and
+renameable. Factory build history shows stored logs, not snapshots of old working
+files; released ZIPs remain the immutable artifact. Live build recovery reuses the
+existing runner and does not change task, approval, budget or release policies.
+
+### Release acceptance (YM-05-09)
+
+The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.

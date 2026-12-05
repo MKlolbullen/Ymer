@@ -32,7 +32,7 @@ from ymer.models.factory import (
     RunStatus,
 )
 from ymer.models.file import File
-from ymer.models.page import LIVE_PAGE_TYPES, Page, PageLink, PagePermission, PageType
+from ymer.models.page import LIVE_PAGE_TYPES, Page, PageLink, PagePermission, PageType, PersonalPage
 from ymer.models.role import Role
 from ymer.models.user import User
 from ymer.models.workspace import Workspace, WorkspaceMember
@@ -71,6 +71,7 @@ __all__ = [
     "PageLink",
     "PagePermission",
     "PageType",
+    "PersonalPage",
     "LIVE_PAGE_TYPES",
     "PropertyType",
     "QuestionStatus",

@@ -94,6 +94,9 @@ class Page(TimestampMixin, Base):
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
+    public_token: Mapped[str | None] = mapped_column(String(64), unique=True)
+    public_title: Mapped[str | None] = mapped_column(String(500))
+    public_content: Mapped[str | None] = deferred(mapped_column(Text))
     # Saved as a template: listed under "Templates" for the workspace (ymer.duplicate).
     is_template: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -163,3 +166,26 @@ class PagePermission(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class PersonalPage(Base):
+    """Private, per-account navigation state, independent of content editing rights."""
+
+    __tablename__ = "personal_pages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["page_id", "workspace_id"],
+            ["pages.id", "pages.workspace_id"],
+            name="fk_personal_pages_page_same_workspace",
+            ondelete="CASCADE",
+        ),
+        Index("ix_personal_pages_user_workspace", "user_id", "workspace_id"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    page_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    favourite_position: Mapped[int | None] = mapped_column(Integer)
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
