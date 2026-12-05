@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "react-router";
 import { apiGet } from "@/lib/api";
+import { IN_APP } from "@/lib/app";
 
 type Snapshot = { title: string; content: string };
 export function PublicPage() {
@@ -8,7 +9,7 @@ export function PublicPage() {
   const [result, setResult] = useState<{ token: string; value: Snapshot | null } | null>(null);
   useEffect(() => {
     let active = true;
-    apiGet<Snapshot>("/public/" + encodeURIComponent(token), { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" })
+    apiGet<Snapshot>("/public/" + encodeURIComponent(token), { cache: "no-store", credentials: IN_APP ? "same-origin" : "omit", referrerPolicy: "no-referrer" })
       .then((value) => { if (active) setResult({ token, value }); })
       .catch(() => { if (active) setResult({ token, value: null }); });
     return () => { active = false; };

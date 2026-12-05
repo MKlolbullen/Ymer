@@ -38,9 +38,9 @@ export function PublicShare({ page }: { page: Page }) {
     {url && <>
       <input aria-label="Public link" className="w-full rounded border border-zinc-300 bg-transparent p-1 text-xs" readOnly value={url} onFocus={(e) => e.currentTarget.select()} />
       <div className="flex items-center gap-3">
-        <button type="button" className="text-xs underline" onClick={() => {
-          void navigator.clipboard?.writeText(url).then(() => setCopied(true)).catch(() => setCopied(false));
-        }}>{copied ? "Copied" : "Copy link"}</button>
+        {navigator.clipboard && <button type="button" className="text-xs underline" onClick={() => {
+          void navigator.clipboard.writeText(url).then(() => setCopied(true)).catch(() => setCopied(false));
+        }}>{copied ? "Copied" : "Copy link"}</button>}
         <a href={url} target="_blank" rel="noreferrer" className="text-xs underline">Preview public snapshot</a>
       </div>
     </>}
