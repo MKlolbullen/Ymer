@@ -13,6 +13,20 @@ test("exports title, headings, and adjacent rich-text marks from the live docume
   ] })).toBe("# Project\n\n## Plan\n\n**Strong _and italic_** end.\n\n[docs](<https://example.com/a(b)>)\n");
 });
 
+test("groups overlapping marks without crossing link or inline-node boundaries", () => {
+  const bold = { type: "bold" };
+  const italic = { type: "italic" };
+  const link = (href: string) => ({ type: "link", attrs: { href } });
+  expect(documentMarkdown("Marks", { type: "doc", content: [
+    paragraph(
+      text("one", [bold, italic]), text(" two", [bold]), text(" three ", [bold, italic]),
+      text("linked", [bold, link("https://example.com")]), text(" text", [bold, italic, link("https://example.com")]),
+      text(" "), text("other", [bold, link("https://other.example")]), text(" end", [bold]),
+    ),
+    { type: "paragraph", content: [text("before", [bold]), { type: "hardBreak" }, text("after", [bold])] },
+  ] })).toBe("# Marks\n\n**_one_ two _three_** [**linked _text_**](<https://example.com>) [**other**](<https://other.example>) **end**\n\n**before**  \n**after**\n");
+});
+
 test("preserves numbered and nested task lists, blockquotes, hard breaks and code fences", () => {
   expect(documentMarkdown("Notes", { type: "doc", content: [
     { type: "orderedList", attrs: { start: 3 }, content: [
