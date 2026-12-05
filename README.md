@@ -50,7 +50,7 @@ what is planned.
   <br><sub>Version history: named versions and automatic snapshots.</sub>
 </p>
 
-**Markdown export:** use **Markdown** in a document's toolbar to download its current content, including local edits on a previously synced offline page. The export includes the page title, headings, lists, task checkboxes, formatting, code and ordinary links. Page mentions retain their labels; uploaded images, attachments and live charts are represented by descriptive placeholders (no binary files or chart data are embedded). External HTTP(S) images retain their URLs. PDF and canvas image export are not included yet.
+**Markdown export:** use **Markdown** in a document's toolbar to download its current content, including local edits on a previously synced offline page. The export includes the page title, headings, lists, task checkboxes, formatting, code and ordinary links. Page mentions retain their labels; uploaded images, attachments and live charts are represented by descriptive placeholders (no binary files or chart data are embedded). External HTTP(S) images retain their URLs. Use **PDF** to open the browser print dialog and save a paginated PDF. Mind maps, drawings and charts offer PNG export; database views export the current rows and visible columns as CSV. Workspace members see an active-member count refreshed every 15 seconds (45-second expiry). Workspace owners can explicitly publish or revoke a read-only text snapshot of a saved document; the link does not expose future edits, child pages, comments or attachments. Native-client print/download support requires device verification.
 
 ### Notebooks and databases
 
@@ -505,7 +505,7 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 | **M. Mobile and offline** | Phone layout, installable app (manifest, service worker), offline editing with local Yjs copies and background resync, offline start-up | ✅ Done |
 | **R. Beta release** | One version for every package, Docker images on GHCR, a Compose bundle with `ymerctl`, a `.deb` with a systemd service, a Windows installer, a desktop client for Windows, macOS and Linux, all built and drafted as a GitHub release from a version tag | ✅ Done |
 | **N. Native phone apps** | iOS and Android apps (Tauri) that bundle the web app and reach the server through a local relay, so they start and edit offline; Android built and signed in CI, iOS opt-in on macOS | ✅ Done |
-| **5. Polish** | Presence everywhere, public sharing links, export (Markdown, PDF, PNG) | In progress — document Markdown export |
+| **5. Polish** | Workspace member presence, public document snapshots, export (Markdown, browser PDF, PNG, CSV) | Implemented — pending integration verification |
 
 ### Data model
 

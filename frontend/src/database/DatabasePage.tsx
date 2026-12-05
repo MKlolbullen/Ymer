@@ -13,6 +13,7 @@ const VIEW_ICON: Record<ViewType, LucideIcon> = { table: Table2, board: SquareKa
 const VIEW_LABEL: Record<ViewType, string> = { table: "Table", board: "Board", chart: "Chart" };
 
 import { BoardView } from "./BoardView";
+import { exportRows } from "@/exports/csv";
 import { ChartView } from "./ChartView";
 import { DatabaseContext, useDatabaseContext, type DatabaseContextValue } from "./context";
 import { normalizeConfig, OPTION_COLORS } from "./logic";
@@ -199,7 +200,8 @@ export function DatabasePage({ page }: { page: Page }) {
           ))}
           {canEdit && <AddView properties={properties} onCreated={(id) => setParam("view", id)} />}
         </div>
-        <div className="pb-1">
+        <div className="flex items-center gap-2 pb-1">
+          <button type="button" disabled={!rows.data || rows.isFetching || rows.isError} onClick={() => exportRows(page.title, properties.filter((p) => !(view.config.hidden ?? []).includes(p.id)), rows.data ?? [])} className="text-xs text-zinc-500 disabled:opacity-40">Export CSV</button>
           <ViewToolbar view={view} search={search} onSearch={setSearch} />
         </div>
       </div>

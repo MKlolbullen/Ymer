@@ -6,6 +6,7 @@ import { useAiStatus } from "@/ai/api";
 import { CHANGE_SERVER_URL, IN_APP } from "@/lib/app";
 import { logout, useSession } from "@/lib/auth";
 import { usePages } from "@/lib/queries";
+import { WorkspacePresence } from "./WorkspacePresence";
 import { useOnline } from "@/offline/connectivity";
 import { usePendingPages } from "@/offline/store";
 import { useBackgroundSync } from "@/offline/sync";
@@ -210,6 +211,7 @@ export function AppShell({ workspace, workspaces, header, children }: Props) {
             <Icon icon={Menu} size={20} />
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-3">{header}</div>
+          {workspace.role !== null && <WorkspacePresence workspaceId={workspace.id} online={online} />}
           {!online && (
             <span
               role="status"

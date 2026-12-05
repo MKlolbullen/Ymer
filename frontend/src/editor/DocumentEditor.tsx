@@ -16,6 +16,7 @@ import { colorFor, notify, useCollabSession, type CollabSession, type Notice } f
 import { CommentsPanel, type Draft } from "./CommentsPanel";
 import { baseExtensions } from "./extensions";
 import { downloadMarkdown } from "./markdownExport";
+import { printDocument } from "@/exports/files";
 import { Presence } from "./Presence";
 import { Toolbar } from "./Toolbar";
 import { versionContent, VersionsPanel } from "./VersionsPanel";
@@ -204,6 +205,7 @@ function CollabEditor({
           onComment={startComment}
           canExport={canExport}
           onExportMarkdown={() => downloadMarkdown(page.title, editor.getJSON())}
+          onExportPdf={() => printDocument(page.title, editor.view.dom)}
           onFiles={(list) => void insertFiles(list)}
         />
         {uploadError && (
