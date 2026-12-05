@@ -497,7 +497,7 @@ def test_database_page_type_in_tree(client, team):
     assert any(p["type"] == PageType.DATABASE.value for p in pages)
 
 
-def test_row_body_is_lazy_idempotent_and_inherits_access(client, team, db):
+def test_row_body_is_lazy_idempotent_and_inherits_access(client, team):
     tid = title_id(client, team, team.tasks)
     row = add_row(client, team, team.tasks, {tid: "Write specification"})
     path = db_url(team, team.tasks, f"/rows/{row['id']}")
@@ -515,9 +515,8 @@ def test_row_body_is_lazy_idempotent_and_inherits_access(client, team, db):
     repeated = client.post(path + "/body", headers=team.editor.headers)
     assert repeated.status_code == 200
     assert repeated.get_json()["page"]["id"] == body["id"]
-    assert client.get(path + "/body", headers=team.viewer.headers).get_json()["page"][
-        "my_role"
-    ] == "viewer"
+    viewed = client.get(path + "/body", headers=team.viewer.headers).get_json()["page"]
+    assert viewed["my_role"] == "viewer"
     page_path = f"{team.base}/pages/{body['id']}"
     assert client.get(page_path, headers=team.viewer.headers).status_code == 200
     assert client.get(page_path, headers=team.outsider.headers).status_code == 404
@@ -533,9 +532,8 @@ def test_delete_notes_detaches_body_without_deleting_row(client, team):
     row = add_row(client, team, team.tasks)
     path = db_url(team, team.tasks, f"/rows/{row['id']}")
     body = client.post(path + "/body", headers=team.owner.headers).get_json()["page"]
-    assert client.delete(
-        f"{team.base}/pages/{body['id']}", headers=team.owner.headers
-    ).status_code == 204
+    response = client.delete(f"{team.base}/pages/{body['id']}", headers=team.owner.headers)
+    assert response.status_code == 204
     assert client.get(path, headers=team.viewer.headers).status_code == 200
     assert client.get(path + "/body", headers=team.viewer.headers).get_json()["page"] is None
     new = client.post(path + "/body", headers=team.owner.headers).get_json()["page"]
@@ -548,3 +546,39 @@ def test_row_body_cannot_be_accessed_via_another_database(client, team):
     wrong = db_url(team, other, f"/rows/{row['id']}/body")
     assert client.get(wrong, headers=team.owner.headers).status_code == 404
     assert client.post(wrong, headers=team.owner.headers).status_code == 404
+
+
+def test_row_notes_duplicate_with_database(client, team):
+    tid = title_id(client, team, team.tasks)
+    row = add_row(client, team, team.tasks, {tid: "Original task"})
+    path = db_url(team, team.tasks, f"/rows/{row['id']}/body")
+    original = client.post(path, headers=team.owner.headers).get_json()["page"]
+
+    response = client.post(
+        f"{team.base}/pages/{team.tasks}/duplicate", json={}, headers=team.owner.headers
+    )
+    assert response.status_code == 201
+    copied_db = response.get_json()["page"]["id"]
+    copied_row = rows(client, team, copied_db)[0]
+    assert copied_row["id"] != row["id"]
+    copied_path = db_url(team, copied_db, f"/rows/{copied_row['id']}/body")
+    copied_body = client.get(copied_path, headers=team.owner.headers).get_json()["page"]
+    assert copied_body["id"] != original["id"]
+    assert copied_body["title"] == original["title"]
+    assert copied_body["parent_id"] == copied_db
+
+    response = client.delete(
+        db_url(team, copied_db, f"/rows/{copied_row['id']}"), headers=team.owner.headers
+    )
+    assert response.status_code == 204
+    assert client.get(path, headers=team.owner.headers).get_json()["page"]["id"] == original["id"]
+
+
+def test_direct_row_lookup_ignores_view_search(client, team):
+    tid = title_id(client, team, team.tasks)
+    row = add_row(client, team, team.tasks, {tid: "Original task"})
+    assert rows(client, team, team.tasks, q="no matching rows") == []
+    path = db_url(team, team.tasks, f"/rows/{row['id']}")
+    response = client.get(path, headers=team.viewer.headers)
+    assert response.status_code == 200
+    assert response.get_json()["row"]["values"][tid] == "Original task"
