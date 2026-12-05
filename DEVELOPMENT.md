@@ -984,3 +984,15 @@ from PWA/native disk caches; offline devices cannot change personal state, and
 cross-device changes refresh on focus or every 30 seconds. Modified activity reflects
 page metadata, saved CRDT state and existing database row timestamps, not all comments,
 schema edits or deletions. No telemetry or shared viewing history is introduced.
+
+
+### AI and Factory experience (YM-05-08)
+
+Ask supports optional per-request saved provider/model overrides, and explicit context
+page IDs (up to 20). Context selection filters indexed retrieval and omits previous
+turns from the model input; it does not erase the existing conversation. Settings
+remain account defaults for other AI and Factory requests. No credentials are sent
+to the browser. Conversations remain private, searchable by title/message and
+renameable. Factory build history shows stored logs, not snapshots of old working
+files; released ZIPs remain the immutable artifact. Live build recovery reuses the
+existing runner and does not change task, approval, budget or release policies.
