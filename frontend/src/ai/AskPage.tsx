@@ -147,7 +147,7 @@ export function AskPage() {
 
   const send = (text: string) => {
     const q = text.trim();
-    if (!q || ask.isPending || !online || (conversationId && !thread.data)) return;
+    if (!q || ask.isPending || !online || (conversationId && (!thread.data || thread.isError))) return;
     const options: AskOptions = {
       ...(provider ? { provider } : {}),
       ...(provider && provider !== "server" && model.trim() ? { model: model.trim() } : {}),
@@ -159,7 +159,7 @@ export function AskPage() {
       { question: q, conversation_id: conversationId, ...options },
       {
         onSuccess: (result) => {
-          setUsedModel(`${result.provider} / ${result.model}`);
+          setUsedModel(`${result.provider} / ${result.model}${result.demo ? " (demo)" : ""}`);
           if (result.conversation.id !== conversationId) navigate(`/w/${workspace.id}/ask/${result.conversation.id}`);
         },
         onError: () => setQuestion((current) => current || q),
@@ -171,7 +171,7 @@ export function AskPage() {
   // "Ask AI" from the search dialog arrives as ?q=.
   useEffect(() => {
     const q = params.get("q");
-    if (q && !asked.current && status.data?.enabled) {
+    if (q && !asked.current && status.data?.enabled && online && !ask.isPending && (!conversationId || thread.data)) {
       asked.current = true;
       setParams({}, { replace: true });
       send(q);
@@ -283,7 +283,7 @@ export function AskPage() {
           <div ref={bottom} />
         </div>
         <form onSubmit={submit} className="sticky bottom-0 bg-white pt-2 pb-1 dark:bg-zinc-950">
-          {status.data?.demo && !provider && <DemoNote className="mb-1.5" />}
+          {((status.data?.demo && !provider) || (provider === "server" && settings.data?.server_model === "ymer-demo")) && <DemoNote className="mb-1.5" />}
           {!online && <p className="mb-2 text-xs text-zinc-500">Reconnect to ask AI.</p>}
           <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
             <label className="flex items-center gap-1">Model
@@ -321,7 +321,7 @@ export function AskPage() {
             />
             <button
               type="submit"
-              disabled={!question.trim() || ask.isPending || !online || (!!conversationId && !thread.data)}
+              disabled={!question.trim() || ask.isPending || !online || (!!conversationId && (!thread.data || thread.isError))}
               className="self-end rounded-lg bg-brand-600 px-3 py-1.5 text-sm font-medium text-on-brand hover:bg-brand-700 disabled:opacity-50"
             >
               Ask

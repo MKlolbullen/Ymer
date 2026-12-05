@@ -692,7 +692,8 @@ def test_scoped_ask_and_conversation_management(client, team, library):
     response = client.patch(path, json={"title": "Travel research"}, headers=team.guest.headers)
     assert response.status_code == 200
     assert response.get_json()["conversation"]["title"] == "Travel research"
-    assert client.patch(path, json={"title": "Other"}, headers=team.owner.headers).status_code == 404
+    denied = client.patch(path, json={"title": "Other"}, headers=team.owner.headers)
+    assert denied.status_code == 404
     listed = client.get(
         f"{team.base}/ai/conversations?q=Travel%20research", headers=team.guest.headers
     )
@@ -730,3 +731,35 @@ def test_ask_provider_override_requires_own_saved_profile(client, team):
     )
     assert response.status_code == 200
     assert response.get_json()["demo"] is True
+
+
+@pytest.mark.db
+def test_scoped_question_excludes_other_visible_pages_and_prior_turns(app, client, team, library):
+    requests = []
+
+    class Spy(FakeChat):
+        def complete(self, request):
+            requests.append(request)
+            return super().complete(request)
+
+    app.extensions["ymer_ai"] = AiServices(chat=Spy(), embedder=get_ai_embedder(app))
+    url = f"{team.base}/ai/ask"
+    first = client.post(
+        url, json={"question": "Salary bands and travel desk"}, headers=team.owner.headers
+    )
+    assert first.status_code == 200
+    second = client.post(
+        url,
+        json={
+            "question": "travel desk",
+            "conversation_id": first.get_json()["conversation"]["id"],
+            "context_page_ids": [str(library.public.id)],
+        },
+        headers=team.owner.headers,
+    )
+    assert second.status_code == 200
+    assert len(requests[-1].messages) == 1
+    assert "Salary bands" not in json.dumps(requests[-1].messages)
+    assert {s["page_id"] for s in second.get_json()["answer"]["sources"]} == {
+        str(library.public.id)
+    }

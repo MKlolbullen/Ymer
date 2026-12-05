@@ -180,7 +180,7 @@ function Files({ page, version }: { page: Page; version: string }) {
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <input aria-label="Search generated files" placeholder="Filter files…" value={query} onChange={(e) => { setQuery(e.target.value); setCopyStatus(""); }} className="min-w-0 flex-1 rounded border bg-transparent px-2 py-1 text-xs" />
         <button type="button" className={secondary} disabled={content.data === undefined || content.isError || !shown} onClick={() => { if (shown && content.data !== undefined) saveText(shown, content.data); }}><Icon icon={Download} className="mr-1 inline-block" /> File</button>
-        <button type="button" className={secondary} disabled={content.data === undefined || content.isError} onClick={() => { if (content.data !== undefined) void navigator.clipboard.writeText(content.data).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy failed")); }}><Icon icon={Copy} className="mr-1 inline-block" /> Copy</button>
+        <button type="button" className={secondary} disabled={content.data === undefined || content.isError} onClick={() => { if (!navigator.clipboard) { setCopyStatus("Clipboard unavailable"); return; } if (content.data !== undefined) void navigator.clipboard.writeText(content.data).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy failed")); }}><Icon icon={Copy} className="mr-1 inline-block" /> Copy</button>
         <span role="status" className="text-xs text-zinc-500">{copyStatus}</span>
       </div>
       <p className="mb-2 text-xs text-zinc-500">Current working files, not a historical snapshot. Download a release ZIP for an immutable version.</p>
