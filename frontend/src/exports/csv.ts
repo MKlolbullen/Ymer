@@ -18,15 +18,15 @@ function display(value: unknown, property: Property): string {
   return String(value);
 }
 
-export function csvCell(value: string): string {
+export function csvCell(value: string, numeric = false): string {
   // Neutralize spreadsheet formula interpretation, including leading whitespace.
-  const safe = /^[\s\uFEFF]*[=+\-@]/.test(value) || /^[\t\r\n]/.test(value) ? "'" + value : value;
+  const safe = !numeric && (/^[\s\uFEFF]*[=+\-@]/.test(value) || /^[\t\r\n]/.test(value)) ? "'" + value : value;
   return '"' + safe.replace(/"/g, '""') + '"';
 }
 
 export function rowsCsv(properties: Property[], rows: Row[]): string {
   const header = properties.map((p) => csvCell(p.name)).join(",");
-  return [header, ...rows.map((r) => properties.map((p) => csvCell(display(r.values[p.id], p))).join(","))].join("\r\n") + "\r\n";
+  return [header, ...rows.map((r) => properties.map((p) => csvCell(display(r.values[p.id], p), typeof r.values[p.id] === "number")).join(","))].join("\r\n") + "\r\n";
 }
 
 export function exportRows(title: string, properties: Property[], rows: Row[]): void {

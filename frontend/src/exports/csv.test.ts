@@ -5,6 +5,7 @@ test("CSV escapes commas, newlines, quotes and spreadsheet formulas", () => {
   expect(csvCell('a,"b"\nc')).toBe('"a,""b""\nc"');
   expect(csvCell("  =1+1")).toBe('"\'  =1+1"');
   expect(csvCell("normal")).toBe('"normal"');
+  expect(csvCell("-12", true)).toBe('"-12"');
 });
 test("CSV uses readable select labels and preserves visible column order", () => {
   const properties = [

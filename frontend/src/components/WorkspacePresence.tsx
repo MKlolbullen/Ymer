@@ -24,5 +24,10 @@ export function WorkspacePresence({ workspaceId, online }: { workspaceId: string
   const members = online && result?.workspaceId === workspaceId ? result.members : [];
   if (!members.length) return null;
   const names = members.map((m) => m.display_name).join(", ");
-  return <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-1 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300" title={names} aria-label={"Active workspace members: " + names}>{members.length} active</span>;
+  return <details className="relative shrink-0 text-xs">
+    <summary className="cursor-pointer rounded-full bg-zinc-100 px-2 py-1 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300" title={names} aria-label={"Active workspace members: " + names}>{members.length} active</summary>
+    <ul className="absolute right-0 z-30 mt-2 w-48 space-y-1 rounded-lg border border-zinc-200 bg-white p-2 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+      {members.map((m) => <li key={m.id} className="flex items-center gap-2"><span className="size-2 rounded-full bg-green-500" aria-hidden="true" /><span className="truncate">{m.display_name}{m.id === me ? " (you)" : ""}</span></li>)}
+    </ul>
+  </details>;
 }

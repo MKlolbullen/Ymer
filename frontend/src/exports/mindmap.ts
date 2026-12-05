@@ -6,10 +6,14 @@ export function exportMindMap(title: string, nodes: MindNode[]): void {
   if (!nodes.length) return;
   const valid = nodes.filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
   if (!valid.length) return;
-  const minX = Math.min(...valid.map((n) => n.x)) - 40;
-  const minY = Math.min(...valid.map((n) => n.y)) - 40;
-  const width = Math.max(...valid.map((n) => n.x)) - minX + 260;
-  const height = Math.max(...valid.map((n) => n.y)) - minY + 110;
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const n of valid) {
+    left = Math.min(left, n.x); top = Math.min(top, n.y);
+    right = Math.max(right, n.x); bottom = Math.max(bottom, n.y);
+  }
+  const minX = left - 40, minY = top - 40;
+  const width = right - minX + 260, height = bottom - minY + 110;
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return;
   const scale = Math.min(2, 4096 / width, 4096 / height);
   const canvas = document.createElement("canvas");
   canvas.width = Math.ceil(width * scale);

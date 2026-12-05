@@ -22,7 +22,7 @@ export function saveCanvas(title: string, canvas: HTMLCanvasElement): void {
 /** Print the live rendered document, not the application shell. Browser print offers PDF. */
 export function printDocument(title: string, content: HTMLElement): void {
   const existing = document.getElementById("ymer-print-document");
-  existing?.remove();
+  if (existing) return;
   const root = document.createElement("article");
   root.id = "ymer-print-document";
   root.hidden = true;

@@ -16,7 +16,7 @@ import { BoardView } from "./BoardView";
 import { exportRows } from "@/exports/csv";
 import { ChartView } from "./ChartView";
 import { DatabaseContext, useDatabaseContext, type DatabaseContextValue } from "./context";
-import { normalizeConfig, OPTION_COLORS } from "./logic";
+import { normalizeConfig, OPTION_COLORS, visibleProperties } from "./logic";
 import { RowPanel } from "./RowPanel";
 import { TableView } from "./TableView";
 import { ViewToolbar } from "./ViewToolbar";
@@ -201,7 +201,7 @@ export function DatabasePage({ page }: { page: Page }) {
           {canEdit && <AddView properties={properties} onCreated={(id) => setParam("view", id)} />}
         </div>
         <div className="flex items-center gap-2 pb-1">
-          <button type="button" disabled={!rows.data || rows.isFetching || rows.isError} onClick={() => exportRows(page.title, properties.filter((p) => !(view.config.hidden ?? []).includes(p.id)), rows.data ?? [])} className="text-xs text-zinc-500 disabled:opacity-40">Export CSV</button>
+          <button type="button" disabled={!rows.data || rows.isFetching || rows.isError} onClick={() => exportRows(page.title, visibleProperties(properties, view), rows.data ?? [])} className="text-xs text-zinc-500 disabled:opacity-40">Export CSV</button>
           <ViewToolbar view={view} search={search} onSearch={setSearch} />
         </div>
       </div>
