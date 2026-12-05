@@ -4,6 +4,8 @@
  */
 import {
   CircleCheck,
+  Copy,
+  Download,
   Dot,
   FilePen,
   Flag,
@@ -18,6 +20,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { Icon, type LucideIcon } from "@/components/icons";
+import { useOnline } from "@/offline/connectivity";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
@@ -26,6 +29,8 @@ import {
   canBuild,
   plannedChanges,
   runActive,
+  runProgress,
+  useFactoryRuns,
   useFactoryFile,
   useFactoryFiles,
   useFactoryMutations,
@@ -87,7 +92,18 @@ function eventTone(e: RunEvent) {
   return "";
 }
 
+function saveText(name: string, content: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type: "application/octet-stream" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name.split("/").at(-1) || "file.txt";
+  document.body.append(link);
+  try { link.click(); } finally { link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
+}
+
 function RunLog({ events, active }: { events: RunEvent[]; active: boolean }) {
+  const [query, setQuery] = useState("");
+  const filtered = events.filter((event) => `${event.kind} ${event.title} ${event.detail ?? ""}`.toLowerCase().includes(query.toLowerCase()));
   const box = useRef<HTMLOListElement>(null);
   const pinned = useRef(true);
   useEffect(() => {
@@ -95,6 +111,11 @@ function RunLog({ events, active }: { events: RunEvent[]; active: boolean }) {
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
   }, [events.length]);
   return (
+    <>
+    <div className="mb-2 flex flex-wrap items-center gap-2">
+      <input aria-label="Search build log" placeholder="Filter log…" value={query} onChange={(e) => setQuery(e.target.value)} className="min-w-0 flex-1 rounded border bg-transparent px-2 py-1 text-xs" />
+      <button type="button" disabled={!events.length} className={secondary} onClick={() => saveText("build-log.txt", events.map((e) => `[${e.at}] ${e.kind}: ${e.title}\n${e.detail ?? ""}`).join("\n"))}><Icon icon={Download} className="mr-1 inline-block" /> Log</button>
+    </div>
     <ol
       ref={box}
       onScroll={(e) => {
@@ -105,7 +126,7 @@ function RunLog({ events, active }: { events: RunEvent[]; active: boolean }) {
       aria-live="polite"
       className="max-h-96 overflow-y-auto rounded-lg border border-zinc-200 bg-zinc-50 p-2 font-mono text-xs dark:border-zinc-800 dark:bg-zinc-900"
     >
-      {events.map((e) => (
+      {filtered.map((e) => (
         <li
           key={e.seq}
           className={`py-0.5 ${e.kind === "task" ? "mt-2 border-t border-zinc-200 pt-2 first:mt-0 first:border-0 first:pt-0.5 dark:border-zinc-800" : ""}`}
@@ -134,31 +155,44 @@ function RunLog({ events, active }: { events: RunEvent[]; active: boolean }) {
         </li>
       ))}
       {active && <li className="py-0.5 text-zinc-400">…</li>}
-      {!events.length && !active && <li className="py-0.5 text-zinc-400">No log yet.</li>}
+      {!filtered.length && !active && <li className="py-0.5 text-zinc-400">{events.length ? "No matching events." : "No log yet."}</li>}
     </ol>
+    </>
   );
 }
 
 function Files({ page, version }: { page: Page; version: string }) {
   const files = useFactoryFiles(page.workspace_id, page.id, true, version);
   const [path, setPath] = useState<string | null>(null);
-  const shown = path ?? files.data?.[0]?.path ?? null;
+  const [query, setQuery] = useState("");
+  const [copyStatus, setCopyStatus] = useState("");
+  const filtered = (files.data ?? []).filter((file) => file.path.toLowerCase().includes(query.toLowerCase()));
+  const shown = filtered.some((file) => file.path === path) ? path : filtered[0]?.path ?? null;
   const content = useFactoryFile(page.workspace_id, page.id, shown, version);
-  if (!files.data?.length) return null;
+  if (files.isError) return <p role="alert" className="text-sm text-rose-600">Could not load files. <button className="underline" onClick={() => void files.refetch()}>Retry</button></p>;
+  if (files.isLoading) return <p className="text-xs text-zinc-500">Loading files…</p>;
+  if (!files.data?.length) return <p className="text-xs text-zinc-500">No generated files yet.</p>;
   return (
     <div className="mt-4">
       <h3 className="mb-2 text-sm font-medium">
         Files <span className="font-normal text-zinc-500">({files.data.length})</span>
       </h3>
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <input aria-label="Search generated files" placeholder="Filter files…" value={query} onChange={(e) => { setQuery(e.target.value); setCopyStatus(""); }} className="min-w-0 flex-1 rounded border bg-transparent px-2 py-1 text-xs" />
+        <button type="button" className={secondary} disabled={content.data === undefined || content.isError || !shown} onClick={() => { if (shown && content.data !== undefined) saveText(shown, content.data); }}><Icon icon={Download} className="mr-1 inline-block" /> File</button>
+        <button type="button" className={secondary} disabled={content.data === undefined || content.isError} onClick={() => { if (content.data !== undefined) void navigator.clipboard.writeText(content.data).then(() => setCopyStatus("Copied"), () => setCopyStatus("Copy failed")); }}><Icon icon={Copy} className="mr-1 inline-block" /> Copy</button>
+        <span role="status" className="text-xs text-zinc-500">{copyStatus}</span>
+      </div>
+      <p className="mb-2 text-xs text-zinc-500">Current working files, not a historical snapshot. Download a release ZIP for an immutable version.</p>
       <div className="grid overflow-hidden rounded-lg border border-zinc-200 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)] dark:border-zinc-800">
         <ul
           className="max-h-96 overflow-y-auto border-b border-zinc-200 py-1 text-xs sm:border-r sm:border-b-0 dark:border-zinc-800"
           aria-label="Files"
         >
-          {files.data.map((f) => (
+          {filtered.map((f) => (
             <li key={f.path}>
               <button
-                onClick={() => setPath(f.path)}
+                onClick={() => { setPath(f.path); setCopyStatus(""); }}
                 aria-current={f.path === shown ? "true" : undefined}
                 className={`block w-full truncate px-3 py-1 text-left font-mono ${
                   f.path === shown
@@ -173,9 +207,10 @@ function Files({ page, version }: { page: Page; version: string }) {
           ))}
         </ul>
         <pre className="max-h-96 min-h-40 overflow-auto bg-white p-3 font-mono text-xs leading-relaxed dark:bg-zinc-950">
-          {content.isLoading ? "Loading…" : (content.data ?? "")}
+          {content.isError ? "Could not load file. Select it again or retry below." : content.isLoading ? "Loading…" : (content.data ?? "No matching files.")}
         </pre>
       </div>
+      {content.isError && <button className={secondary} onClick={() => void content.refetch()}>Retry file</button>}
     </div>
   );
 }
@@ -201,9 +236,14 @@ function RunCard({ run }: { run: FactoryRun }) {
 
 export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
   const { startRun, stopRun } = useFactoryMutations(page.workspace_id, page.id);
+  const online = useOnline();
   const latest = f.build.latest_run;
-  const { run: live, events } = useRunLog(page.workspace_id, page.id, latest?.id ?? null);
-  const run = live ?? latest;
+  const history = useFactoryRuns(page.workspace_id, page.id);
+  const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  const runId = selectedRun ?? latest?.id ?? null;
+  const { run: live, events, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
+  const run = latest?.id === live?.id ? live ?? latest : latest;
+  const inspected = live ?? (runId === latest?.id ? latest : history.data?.find((item) => item.id === runId));
   const active = runActive(run);
   const open = canBuild(f);
   const sandbox = f.build.sandbox;
@@ -235,7 +275,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
               {active ? (
                 <button
                   onClick={() => run && stopRun.mutate(run.id)}
-                  disabled={stopRun.isPending}
+                  disabled={!online || stopRun.isPending}
                   className={secondary}
                 >
                   {run?.status === "stopping" ? "Stopping… (press again to force)" : "Stop the build"}
@@ -243,7 +283,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
               ) : (
                 <button
                   onClick={() => startRun.mutate()}
-                  disabled={startRun.isPending}
+                  disabled={!online || startRun.isPending}
                   className={run && !changes.length ? secondary : primary}
                 >
                   {startRun.isPending
@@ -254,7 +294,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
                         ? `Build ${changes.length === 1 ? "the change" : `${changes.length} changes`}`
                         : run.status === "passed"
                           ? "Build again"
-                          : "Continue the build"}
+                          : run.status === "failed" ? "Retry remaining tasks" : "Continue the build"}
                 </button>
               )}
               {!active && changes.length > 0 && (
@@ -280,6 +320,8 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
           {run && (
             <>
               <RunCard run={run} />
+              <progress aria-label="Build task progress" value={runProgress(run)} max={100} className="mb-2 h-2 w-full accent-brand-600" />
+              {run.model && <p className="mb-2 text-xs text-zinc-500">Model: {run.model} · Sandbox: {run.sandbox ?? "unknown"}</p>}
               {run.status === "passed" && run.summary && (
                 <p className="mb-3 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
                   <Icon icon={CircleCheck} className="mr-1 inline-block align-[-3px]" />{run.summary} Review it below and approve it as a release.
@@ -293,7 +335,16 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
                   {run.error}
                 </p>
               )}
-              <RunLog events={events} active={active} />
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <label className="text-xs">Inspect build <select value={selectedRun ?? ""} onChange={(e) => setSelectedRun(e.target.value || null)} className="ml-1 max-w-60 rounded border bg-transparent px-2 py-1">
+                  <option value="">Latest run</option>
+                  {(history.data ?? []).map((item) => <option key={item.id} value={item.id}>{formatDateTime(item.created_at)} · {item.status}</option>)}
+                </select></label>
+                {history.isError && <button className="text-xs underline" onClick={() => void history.refetch()}>Retry history</button>}
+              </div>
+              {inspected && inspected.id !== latest?.id && <RunCard run={inspected} />}
+              {disconnected && <p role="status" className="mb-2 text-xs text-amber-700 dark:text-amber-300">Log connection interrupted. Retrying automatically. <button className="underline" onClick={retry}>Retry now</button></p>}
+              <RunLog key={runId} events={events} active={runActive(inspected)} />
             </>
           )}
           <Files page={page} version={`${run?.id ?? "none"}-${run?.status ?? ""}-${f.build.file_count}`} />

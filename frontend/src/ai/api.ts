@@ -79,42 +79,68 @@ export function useSemanticSearch(workspaceId: string, q: string, enabled: boole
   });
 }
 
-export function useConversations(workspaceId: string) {
+export type SavedProvider = "anthropic" | "openai" | "xai" | "gemini" | "venice";
+export type AskOptions = { provider?: SavedProvider | "server"; model?: string; context_page_ids?: string[] };
+export type ProviderSettings = { active: SavedProvider | null; profiles: Partial<Record<SavedProvider, string>>; server_model: string | null };
+
+export function useAskSettings() {
+  const id = useSession()?.user.id;
   return useQuery({
-    queryKey: aiKeys.conversations(workspaceId),
-    queryFn: () =>
-      api<{ conversations: Conversation[] }>(`${ws(workspaceId)}/ai/conversations`).then((r) => r.conversations),
+    queryKey: ["ai-settings", id],
+    queryFn: () => api<ProviderSettings>("/settings/ai"),
+    enabled: !!id,
+  });
+}
+
+export function useConversations(workspaceId: string, search = "") {
+  const userId = useSession()?.user.id;
+  return useQuery({
+    queryKey: [...aiKeys.conversations(workspaceId), userId, "list", search],
+    queryFn: ({ signal }) =>
+      api<{ conversations: Conversation[] }>(`${ws(workspaceId)}/ai/conversations?q=${encodeURIComponent(search)}`, { signal }).then((r) => r.conversations),
+    enabled: !!userId,
   });
 }
 
 export function useConversation(workspaceId: string, conversationId: string | null) {
+  const userId = useSession()?.user.id;
   return useQuery({
-    queryKey: aiKeys.conversation(workspaceId, conversationId ?? ""),
+    queryKey: [...aiKeys.conversation(workspaceId, conversationId ?? ""), userId],
     queryFn: () =>
       api<{ conversation: Conversation; messages: AiMessage[] }>(
         `${ws(workspaceId)}/ai/conversations/${conversationId}`,
       ),
-    enabled: !!conversationId,
+    enabled: !!conversationId && !!userId,
   });
 }
 
-export type AskResult = { conversation: Conversation; question: AiMessage; answer: AiMessage; demo: boolean };
+export type AskResult = { conversation: Conversation; question: AiMessage; answer: AiMessage; demo: boolean; provider: string; model: string };
 
 export function useAsk(workspaceId: string) {
   const qc = useQueryClient();
+  const userId = useSession()?.user.id;
   return useMutation({
-    mutationFn: (body: { question: string; conversation_id?: string | null }) =>
+    mutationFn: (body: { question: string; conversation_id?: string | null } & AskOptions) =>
       api<AskResult>(`${ws(workspaceId)}/ai/ask`, { method: "POST", json: body }),
     onSuccess: (result) => {
       qc.setQueryData(
-        aiKeys.conversation(workspaceId, result.conversation.id),
+        [...aiKeys.conversation(workspaceId, result.conversation.id), userId],
         (old: { conversation: Conversation; messages: AiMessage[] } | undefined) => ({
           conversation: result.conversation,
           messages: [...(old?.messages ?? []), result.question, result.answer],
         }),
       );
-      qc.invalidateQueries({ queryKey: aiKeys.conversations(workspaceId), exact: true });
+      void qc.invalidateQueries({ queryKey: aiKeys.conversations(workspaceId) });
     },
+  });
+}
+
+export function useRenameConversation(workspaceId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) =>
+      api<{ conversation: Conversation }>(`${ws(workspaceId)}/ai/conversations/${id}`, { method: "PATCH", json: { title } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: aiKeys.conversations(workspaceId) }),
   });
 }
 

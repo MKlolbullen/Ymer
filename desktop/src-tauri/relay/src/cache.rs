@@ -22,7 +22,10 @@ pub fn cacheable(path: &str) -> bool {
     if matches!(first, "auth" | "health" | "ai" | "public") {
         return false;
     }
-    if first == "workspaces" && rest.split('/').nth(2) == Some("dashboard") {
+    if first == "settings" && rest.split('/').nth(1) == Some("ai") {
+        return false;
+    }
+    if first == "workspaces" && matches!(rest.split('/').nth(2), Some("dashboard" | "ai")) {
         return false;
     }
     !(path.ends_with("/download") || path.ends_with("/content") || path.ends_with("/public-share"))
@@ -164,6 +167,8 @@ mod tests {
         assert!(!cacheable("/api/public/token"));
         assert!(!cacheable("/api/workspaces/1/pages/2/public-share"));
         assert!(!cacheable("/api/workspaces/1/dashboard"));
+        assert!(!cacheable("/api/workspaces/1/ai/conversations"));
+        assert!(!cacheable("/api/settings/ai"));
         assert!(!cacheable("/api/files/1/download"));
         assert!(!cacheable("/api/files/1/content"));
         assert!(!cacheable("/collab"));

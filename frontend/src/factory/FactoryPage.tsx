@@ -27,11 +27,11 @@ import { Iterate } from "./Changes";
 import { errorText, primary, quiet, secondary, Section } from "./ui";
 
 const STEPS = [
-  { key: "brief", label: "Brief" },
-  { key: "architecture", label: "Architecture" },
-  { key: "build", label: "Build" },
-  { key: "review", label: "Review" },
-  { key: "deliver", label: "Deliver" },
+  { key: "brief", label: "Brief", section: 2 },
+  { key: "architecture", label: "Architecture", section: 4 },
+  { key: "build", label: "Build", section: 5 },
+  { key: "review", label: "Review", section: 6 },
+  { key: "deliver", label: "Deliver", section: 7 },
 ];
 
 function Stepper({ factory }: { factory: Factory }) {
@@ -45,7 +45,7 @@ function Stepper({ factory }: { factory: Factory }) {
         return (
           <li key={step.key} className="flex items-center gap-2">
             {i > 0 && <span aria-hidden className="h-px w-5 bg-zinc-300 dark:bg-zinc-700" />}
-            <span
+            <button type="button" onClick={() => document.getElementById(`factory-step-${step.section}`)?.scrollIntoView({ block: "start" })}
               aria-current={current ? "step" : undefined}
               className={`flex items-center gap-1.5 rounded-full border px-3 py-1 ${
                 current
@@ -58,7 +58,7 @@ function Stepper({ factory }: { factory: Factory }) {
               {complete ? <Icon icon={Check} size={14} /> : <span aria-hidden>{i + 1}</span>}
               {step.label}
               {next && <span className="text-xs">(coming next)</span>}
-            </span>
+            </button>
           </li>
         );
       })}
@@ -234,7 +234,7 @@ export function FactoryPage({ page }: { page: Page }) {
   const { writeBrief, approve, reopen } = useFactoryMutations(page.workspace_id, page.id);
 
   if (factory.isLoading) return <p className="text-sm text-zinc-500">Loading…</p>;
-  if (!factory.data) return <p className="text-sm text-zinc-500">Could not load the factory.</p>;
+  if (!factory.data || factory.isError) return <p role="alert" className="text-sm text-zinc-500">Could not load the factory. <button className="underline" onClick={() => void factory.refetch()}>Retry</button></p>;
   const f = factory.data;
   const approved = briefApproved(f);
   const editable = f.can_edit && !approved;
@@ -248,6 +248,15 @@ export function FactoryPage({ page }: { page: Page }) {
         The Factory turns the pages your team writes into a working app, one reviewed step at a time. Start with a
         brief: what to build, for whom, and what it must do.
       </p>
+      <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {[
+          ["Stage", f.stage],
+          ["Build", f.build.latest_run?.status ?? "Not started"],
+          ["Working files", String(f.build.file_count)],
+          ["Checks", f.checks.latest?.status ?? "Not run"],
+        ].map(([label, value]) => <div key={label} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"><p className="text-xs text-zinc-500">{label}</p><p className="mt-1 text-sm font-medium capitalize">{value}</p></div>)}
+      </div>
+      <p className="mb-3 text-xs text-zinc-500">AI for new work: {status.data?.provider ?? "—"} / {status.data?.model ?? "—"} · <Link to={`/w/${page.workspace_id}/settings`} className="underline">Configure provider</Link></p>
       <Stepper factory={f} />
 
       <Section n={1} title="Sources" hint="The pages to build from: specs, notes, requirement tables, mind maps and sketches.">
