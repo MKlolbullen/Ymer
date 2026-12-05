@@ -13,7 +13,7 @@ const attr = (node: Node | Mark, key: string) => String(node.attrs?.[key] ?? "")
 const children = (node: Node) => node.content ?? [];
 
 function escapeText(text: string): string {
-  return text.replace(/[\\*_~<>&[\]#]/g, "\\$&")
+  return text.replace(/[\\*_~<>&[\]#!\-=]/g, "\\$&")
     .replace(new RegExp(tick, "g"), "\\" + tick)
     .replace(/(^|\n)([ \t]*)([-+!>]|[0-9]+[.)])(?=\s|$)/g, (_, start: string, indent: string, marker: string) =>
       start + indent + marker.replace(/[.!+>)\-]/g, "\\$&"));
@@ -49,7 +49,7 @@ function inline(nodes: Node[], level = 0): string {
   if (level >= markOrder.length) return nodes.map((node) => {
     switch (node.type) {
       case "text": return escapeText(node.text ?? "");
-      case "hardBreak": return "  \n";
+      case "hardBreak": return "\\\n";
       case "pageMention": return "@" + escapeText(attr(node, "label") || "Page");
       default: return inline(children(node));
     }
@@ -75,7 +75,19 @@ function inline(nodes: Node[], level = 0): string {
     else if (type === "link") {
       const url = destination(attr(mark, "href"));
       result += url && value ? "[" + value + "](" + url + ")" : value;
-    } else result += wrap(value, type === "bold" ? "**" : type === "italic" ? "_" : "~~");
+    } else if (type === "italic") {
+      const plain = group.map((n) => n.text ?? "").join("").trim();
+      const before = nodes[i - 1]?.text?.slice(-1) ?? "";
+      const after = nodes[end]?.text?.slice(0, 1) ?? "";
+      const punctuation = /[\p{P}\p{S}]/u;
+      const word = /[^\s\p{P}\p{S}]/u;
+      if ((punctuation.test(plain[0] ?? "") && word.test(before)) ||
+          (punctuation.test(plain.slice(-1)) && word.test(after))) {
+        const leading = value.match(/^\s*/)?.[0] ?? "";
+        const trailing = value.match(/\s*$/)?.[0] ?? "";
+        result += leading + "<em>" + value.slice(leading.length, value.length - trailing.length) + "</em>" + trailing;
+      } else result += wrap(value, "*");
+    } else result += wrap(value, type === "bold" ? "**" : "~~");
     i = end;
   }
   return result;

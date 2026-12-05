@@ -1,12 +1,12 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import inspect, select, update
 
 from tests.factories import grant, make_page, make_user, make_workspace
 from tests.test_links_search import store, yjs_document
 from ymer.db import db_session
-from ymer.models import Role, WorkspaceMember
+from ymer.models import Page, Role, WorkspaceMember
 
 pytestmark = pytest.mark.db
 
@@ -20,6 +20,10 @@ def test_public_snapshot_rotation_and_revocation(app, db, client):
     assert client.post(path, headers=editor.headers).status_code == 403
     store(client, page, yjs_document(["Published content"]))
     first = client.post(path, headers=owner.headers).get_json()["share"]
+    db_session.expire_all()
+    listed_page = db_session.scalar(select(Page).where(Page.id == page.id))
+    assert "public_content" in inspect(listed_page).unloaded
+    assert client.get(path, headers=owner.headers).get_json()["share"] == first
     public_path = "/api/public/" + first["token"]
     response = client.get(public_path)
     assert response.status_code == 200

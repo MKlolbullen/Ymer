@@ -38,12 +38,21 @@ export function printDocument(title: string, content: HTMLElement): void {
     try {
       const img = document.createElement("img");
       img.alt = "Chart";
-      img.src = originalCanvases[i]!.toDataURL("image/png");
+      const source = originalCanvases[i]!;
+      const output = document.createElement("canvas");
+      output.width = source.width;
+      output.height = source.height;
+      const ctx = output.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable");
+      ctx.fillStyle = document.documentElement.dataset.palette === "light" ? "#ffffff" : "#18181b";
+      ctx.fillRect(0, 0, output.width, output.height);
+      ctx.drawImage(source, 0, 0);
+      img.src = output.toDataURL("image/png");
       canvas.replaceWith(img);
     } catch { canvas.replaceWith(document.createTextNode("[Chart not available]")); }
   });
   const css = document.createElement("style");
-  css.textContent = "@media print { @page { margin: 18mm; } body > :not(#ymer-print-document) { display:none !important; } html,body { height:auto !important; overflow:visible !important; background:white !important; color:black !important; } #ymer-print-document { display:block !important; font:11pt/1.5 system-ui,sans-serif; color:#111; background:white; } #ymer-print-document * { color:inherit !important; box-shadow:none !important; } #ymer-print-document h1,#ymer-print-document h2,#ymer-print-document h3 { break-after:avoid; } #ymer-print-document img { max-width:100%; max-height:220mm; object-fit:contain; } #ymer-print-document pre { white-space:pre-wrap; overflow-wrap:anywhere; } #ymer-print-document li { break-inside:avoid; } }";
+  css.textContent = "@media print { @page { margin: 18mm; } body > :not(#ymer-print-document) { display:none !important; } html,body { height:auto !important; overflow:visible !important; background:white !important; color:black !important; } #ymer-print-document { display:block !important; font:11pt/1.5 system-ui,sans-serif; color:#111; background:white; } #ymer-print-document * { color:inherit !important; box-shadow:none !important; } #ymer-print-document pre,#ymer-print-document code { background:transparent !important; } #ymer-print-document h1,#ymer-print-document h2,#ymer-print-document h3 { break-after:avoid; } #ymer-print-document img { max-width:100%; max-height:220mm; object-fit:contain; } #ymer-print-document pre { white-space:pre-wrap; overflow-wrap:anywhere; } #ymer-print-document li { break-inside:avoid; } }";
   // Keep the style in head: the print rule hides other body children.
   document.head.append(css);
   root.append(heading, clone);

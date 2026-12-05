@@ -1,4 +1,4 @@
-import type { MindNode } from "@/mindmap/model";
+import { branchColor, type MindNode } from "@/mindmap/model";
 import { saveCanvas } from "./files";
 
 /** Render the entire map independently of zoom, selection and viewport. */
@@ -37,9 +37,9 @@ export function exportMindMap(title: string, nodes: MindNode[]): void {
   }
   ctx.font = "14px system-ui, sans-serif";
   ctx.textBaseline = "middle";
-  const colors: Record<string, string> = { red:"#fee2e2", orange:"#ffedd5", amber:"#fef3c7", green:"#dcfce7", teal:"#ccfbf1", blue:"#dbeafe", violet:"#ede9fe", pink:"#fce7f3" };
+  const colors: Record<string, string> = { red:"#fee2e2", orange:"#ffedd5", yellow:"#fef3c7", green:"#dcfce7", aqua:"#ccfbf1", blue:"#dbeafe", violet:"#ede9fe", magenta:"#fce7f3" };
   for (const n of valid) {
-    ctx.fillStyle = colors[n.color ?? "violet"] ?? "#e2e8f0";
+    ctx.fillStyle = colors[n.parent ? branchColor(byId, n.id) ?? "" : "violet"] ?? "#e2e8f0";
     ctx.fillRect(n.x, n.y, 200, 60);
     ctx.strokeStyle = "#64748b";
     ctx.strokeRect(n.x, n.y, 200, 60);

@@ -27,7 +27,11 @@ export function PublicShare({ page }: { page: Page }) {
   const share = useQuery({ queryKey: key, queryFn: () => api<{ share: Share | null }>(path), staleTime: 0, enabled: online });
   const mutate = useMutation({
     mutationFn: (method: "POST" | "DELETE") => api<{ share: Share | null }>(path, { method }),
-    onSuccess: (data) => { qc.setQueryData(key, data); setCopied(false); },
+    onSuccess: async (data) => {
+      await qc.cancelQueries({ queryKey: key, exact: true });
+      qc.setQueryData(key, data);
+      setCopied(false);
+    },
   });
   const value = share.data?.share;
   const url = value && origin && online ? origin + "/public/" + value.token : "";

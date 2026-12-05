@@ -96,7 +96,7 @@ class Page(TimestampMixin, Base):
     )
     public_token: Mapped[str | None] = mapped_column(String(64), unique=True)
     public_title: Mapped[str | None] = mapped_column(String(500))
-    public_content: Mapped[str | None] = mapped_column(Text)
+    public_content: Mapped[str | None] = deferred(mapped_column(Text))
     # Saved as a template: listed under "Templates" for the workspace (ymer.duplicate).
     is_template: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
