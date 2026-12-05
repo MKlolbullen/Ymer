@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { History, MessageSquare, Share2, Trash2 } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { GenerateMenu } from "@/ai/GenerateMenu";
 import { Backlinks } from "@/components/Backlinks";
@@ -176,6 +176,8 @@ function HeaderButton({ active, onClick, icon, label }: { active?: boolean; onCl
 
 export function PageView() {
   const { pageId = "" } = useParams();
+  const location = useLocation();
+  const rowReturn: unknown = location.state?.rowReturn;
   const { workspace, setHeader } = useWorkspaceLayout();
   const navigate = useNavigate();
   const page = usePage(workspace.id, pageId);
@@ -193,6 +195,7 @@ export function PageView() {
     const toggle = (p: Exclude<Panel, null>) => setPanel((cur) => (cur === p ? null : p));
     setHeader(
       <>
+        {typeof rowReturn === "string" && rowReturn.startsWith(`/w/${workspace.id}/p/`) && <Link className="shrink-0 text-xs underline" to={rowReturn}>Back to row</Link>}
         <Breadcrumbs page={data} />
         {presence}
         <div className="flex shrink-0 items-center sm:gap-1">
@@ -219,7 +222,7 @@ export function PageView() {
         </div>
       </>,
     );
-  }, [data, panel, presence, setHeader, deletePage, navigate, workspace.id]);
+  }, [data, panel, presence, setHeader, deletePage, navigate, workspace.id, rowReturn]);
   useEffect(() => () => setHeader(null), [setHeader]);
 
   if (!data && page.isLoading) return <p className="text-sm text-zinc-500">Loading…</p>;
