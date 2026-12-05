@@ -60,8 +60,10 @@ function inline(nodes: Node[], level = 0): string {
     const node = nodes[i]!;
     const mark = node.type === "text" ? node.marks?.find((m) => m.type === type) : undefined;
     if (!mark) {
-      result += inline([node], level + 1);
-      i++;
+      let end = i + 1;
+      while (end < nodes.length && !(nodes[end]?.type === "text" && nodes[end]?.marks?.some((m) => m.type === type))) end++;
+      result += inline(nodes.slice(i, end), level + 1);
+      i = end;
       continue;
     }
     let end = i + 1;
