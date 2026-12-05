@@ -157,7 +157,7 @@ export function DatabasePage({ page }: { page: Page }) {
     (row: Row, property: Property, value: unknown) => {
       if (OPTIMISTIC.has(property.type)) {
         qc.setQueriesData<Row[]>({ queryKey: ["rows", workspaceId, page.id] }, (old) =>
-          old?.map((r) => (r.id === row.id ? { ...r, values: { ...r.values, [property.id]: value } } : r)),
+          Array.isArray(old) ? old.map((r) => (r.id === row.id ? { ...r, values: { ...r.values, [property.id]: value } } : r)) : old,
         );
       }
       mutations.updateRow.mutate({ rowId: row.id, values: { [property.id]: value } });
@@ -194,6 +194,7 @@ export function DatabasePage({ page }: { page: Page }) {
 
   return (
     <DatabaseContext.Provider value={context}>
+      {mutations.updateRow.isError && <p role="alert" className="mb-2 rounded-md bg-rose-50 p-2 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">Could not save the last row edit. The latest stored values have been requested. <button type="button" className="underline" onClick={() => mutations.updateRow.reset()}>Dismiss</button></p>}
       <div className="mb-3 flex flex-wrap items-end justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800">
         <div role="tablist" aria-label="Views" className="flex flex-wrap items-center">
           {views.map((v) => (

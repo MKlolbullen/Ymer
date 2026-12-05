@@ -3,6 +3,7 @@ import { Import, LayoutTemplate, Menu, Search, Server, Settings, ShieldCheck, Sp
 import { NavLink, useNavigate } from "react-router";
 
 import { useAiStatus } from "@/ai/api";
+import { useWorkspaceDatabaseEvents } from "@/database/live";
 import { CHANGE_SERVER_URL, IN_APP } from "@/lib/app";
 import { logout, useSession } from "@/lib/auth";
 import { usePages } from "@/lib/queries";
@@ -36,6 +37,7 @@ export function AppShell({ workspace, workspaces, header, children }: Props) {
   const [library, setLibrary] = useState<TemplatesTab | null>(null);
   const ai = useAiStatus();
   const online = useOnline();
+  const databaseLive = useWorkspaceDatabaseEvents(workspace.id, session?.user.id, workspace.role !== null, online);
   const pending = usePendingPages(session?.user.id);
   useBackgroundSync(session?.user.id);
 
@@ -212,6 +214,7 @@ export function AppShell({ workspace, workspaces, header, children }: Props) {
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-3">{header}</div>
           {workspace.role !== null && <WorkspacePresence workspaceId={workspace.id} online={online} />}
+          {online && workspace.role !== null && <span className="hidden shrink-0 text-xs text-zinc-500 sm:inline" title={databaseLive ? "Receiving live database updates" : "Database updates use periodic refresh"}>{databaseLive ? "Live databases" : "Database sync: polling"}</span>}
           {!online && (
             <span
               role="status"

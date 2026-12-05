@@ -24,6 +24,7 @@ from ymer.api.workspaces import workspaces_bp
 from ymer.app import settings_for
 from ymer.auth.cookies import ACCESS_COOKIE
 from ymer.auth.tokens import TokenError, decode_token
+from ymer.database_events import publish_change, workspace_change
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 
@@ -48,6 +49,16 @@ def _api_rate_limit() -> None:
     ratelimit.hit(
         "api", who, settings.rate_limit_api, 60, "Too many requests. Slow down and try again."
     )
+
+
+@api_bp.after_request
+def _notify_database_change(response):
+    # All selected handlers commit before returning a successful mutation response.
+    if 200 <= response.status_code < 300:
+        workspace_id = workspace_change(request.endpoint, request.method, request.view_args)
+        if workspace_id is not None:
+            publish_change(workspace_id)
+    return response
 
 
 api_bp.register_blueprint(health_bp)

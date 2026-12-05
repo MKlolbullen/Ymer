@@ -26,6 +26,7 @@ x-backend: &backend
     YMER_DATABASE_URL: postgresql+psycopg://ymer@postgres:5432/ymer
     PGPASSWORD: ${POSTGRES_PASSWORD}
     YMER_REDIS_URL: redis://redis:6379/0
+    YMER_COLLAB_NOTIFY_URL: http://collab:1234
     YMER_S3_ENDPOINT_URL: http://minio:9000
     YMER_S3_PUBLIC_ENDPOINT_URL: ${YMER_PUBLIC_URL:-http://localhost:8080}
     YMER_S3_ACCESS_KEY: ymer

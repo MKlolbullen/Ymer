@@ -211,6 +211,7 @@ export function useDatabase(workspaceId: string, databaseId: string) {
     queryKey: keys.database(workspaceId, databaseId),
     queryFn: () => api<{ properties: Property[]; views: DatabaseView[] }>(dbPath(workspaceId, databaseId)),
     enabled: !!databaseId,
+    refetchInterval: 15_000,
   });
 }
 
@@ -296,7 +297,7 @@ export function useDatabaseMutations(workspaceId: string, databaseId: string) {
     updateRow: useMutation({
       mutationFn: ({ rowId, ...body }: { rowId: string; values?: RowValues; position?: number }) =>
         api<{ row: Row }>(`${base}/rows/${rowId}`, { method: "PATCH", json: body }).then((r) => r.row),
-      onSuccess: refreshRows,
+      onSettled: refreshRows,
     }),
     deleteRow: useMutation({
       mutationFn: (rowId: string) => api(`${base}/rows/${rowId}`, { method: "DELETE" }),
