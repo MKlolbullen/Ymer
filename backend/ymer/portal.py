@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from ymer.content import outline
 from ymer.factory.document import Block, bullets, document_state, heading, paragraph
-from ymer.factory.releases import can_preview, release_requests
+from ymer.factory.releases import preview_fields, release_requests
 from ymer.models import (
     CustomerEvent,
     CustomerEventKind,
@@ -294,7 +294,7 @@ def customer_view(
                     "number": rel.number,
                     "notes": rel.notes,
                     "created_at": _iso(rel.created_at),
-                    "preview": can_preview(rel),
+                    **preview_fields(rel),
                     "requests": [
                         {"number": c.number, "title": c.title}
                         for c in release_requests(session, rel)

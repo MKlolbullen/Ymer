@@ -76,21 +76,37 @@ def register_cli(app: Flask) -> None:
     @click.option("--interval", default=2.0, show_default=True, help="Seconds between polls.")
     def factory_worker(once: bool, interval: float) -> None:
         """Run queued Factory builds, one at a time (start several workers for more)."""
+        import threading
         import time
 
         from flask import current_app
 
-        from ymer.factory.runner import sandbox_for, work_once
+        from ymer.factory.runner import apphost_for, sandbox_for, work_once, work_previews_once
 
         flask_app = current_app._get_current_object()
         sandbox = sandbox_for(flask_app)
         if sandbox is None:
             raise click.ClickException("Builds are off (YMER_FACTORY_SANDBOX=off).")
-        click.echo(f"Factory worker started (sandbox: {sandbox.name}).")
+        apphost = apphost_for(flask_app)
+        click.echo(
+            f"Factory worker started (sandbox: {sandbox.name}, "
+            f"apps: {apphost.name if apphost else 'off'})."
+        )
+
+        def previews_loop() -> None:
+            while True:
+                if not work_previews_once(flask_app):
+                    time.sleep(interval)
+
+        if not once:
+            # Live previews have a thread of their own, so they never wait for a build.
+            threading.Thread(target=previews_loop, name="factory-previews", daemon=True).start()
         while True:
             heartbeat("factory-worker")
             worked = work_once(flask_app)
             if once and not worked:
+                while work_previews_once(flask_app):
+                    pass
                 return
             if not worked:
                 time.sleep(interval)

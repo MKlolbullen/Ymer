@@ -1,7 +1,7 @@
 {
   "name": "ymer-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0-rc.1",
   "description": "Ymer desktop client: opens a Ymer server in its own window",
   "scripts": {
     "tauri": "tauri",

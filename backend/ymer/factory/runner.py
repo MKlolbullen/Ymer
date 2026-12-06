@@ -12,6 +12,7 @@ import uuid
 from flask import Flask
 
 from ymer.app import settings_for
+from ymer.factory.apps import AppHost, build_apphost
 from ymer.factory.build import claim_next_run, execute_run
 from ymer.factory.ci import after_build, claim_ci, claim_next_ci, execute_ci
 from ymer.factory.recovery import Recovered, orphaned_queued, recover_stale
@@ -24,6 +25,13 @@ def sandbox_for(app: Flask) -> Sandbox | None:
     if "ymer_factory_sandbox" not in app.extensions:
         app.extensions["ymer_factory_sandbox"] = build_sandbox(settings_for(app))
     return app.extensions["ymer_factory_sandbox"]
+
+
+def apphost_for(app: Flask) -> AppHost | None:
+    """Where built apps' own containers are built and run (one per process)."""
+    if "ymer_factory_apphost" not in app.extensions:
+        app.extensions["ymer_factory_apphost"] = build_apphost(settings_for(app))
+    return app.extensions["ymer_factory_apphost"]
 
 
 def _lease(app: Flask) -> int:
@@ -97,7 +105,11 @@ def run_now(app: Flask, run_id: uuid.UUID) -> None:
                 next_run = None
                 if ci_id is not None and claim_ci(db_session, ci_id, _lease(app)):
                     fix = execute_ci(
-                        db_session, ci_id, sandbox=sandbox_for(app), settings=settings_for(app)
+                        db_session,
+                        ci_id,
+                        sandbox=sandbox_for(app),
+                        settings=settings_for(app),
+                        apphost=apphost_for(app),
                     )
                     if fix is not None and _claim_run(db_session, fix, _lease(app)):
                         log.info("Factory checks failed; fix build %s started", fix)
@@ -115,7 +127,11 @@ def check_now(app: Flask, ci_id: uuid.UUID) -> None:
             if not claim_ci(db_session, ci_id, _lease(app)):
                 return
             fix = execute_ci(
-                db_session, ci_id, sandbox=sandbox_for(app), settings=settings_for(app)
+                db_session,
+                ci_id,
+                sandbox=sandbox_for(app),
+                settings=settings_for(app),
+                apphost=apphost_for(app),
             )
             claimed = fix is not None and _claim_run(db_session, fix, _lease(app))
         finally:
@@ -137,6 +153,80 @@ def start_inline(app: Flask, run_id: uuid.UUID) -> None:
         target=run_now, args=(app, run_id), name=f"factory-run-{run_id}", daemon=True
     )
     thread.start()
+
+
+def preview_now(app: Flask, preview_id: uuid.UUID) -> None:
+    """Build and start one live preview in this thread (the worker, or a thread)."""
+    from ymer.db import db_session
+    from ymer.factory import previews
+
+    with app.app_context():
+        try:
+            previews.execute(db_session, preview_id, apphost_for(app), settings_for(app))
+        except Exception:  # noqa: BLE001 - one broken preview must not stop the worker
+            log.exception("Factory preview %s crashed", preview_id)
+            db_session.rollback()
+            row = db_session.get(previews.FactoryPreview, preview_id)
+            if row is not None and row.status in previews.ACTIVE_PREVIEW_STATUSES:
+                row.error = "Starting the preview crashed. The server log has the details."
+                previews._ended(row, "failed", previews.PreviewStatus.FAILED)
+                db_session.commit()
+        finally:
+            db_session.remove()
+
+
+def start_preview_inline(app: Flask, preview_id: uuid.UUID) -> None:
+    thread = threading.Thread(
+        target=preview_now,
+        args=(app, preview_id),
+        name=f"factory-preview-{preview_id}",
+        daemon=True,
+    )
+    thread.start()
+
+
+_last_reap = 0.0
+REAP_SECONDS = 30
+
+
+def reap_previews(app: Flask, *, strays: bool = False, force: bool = False) -> None:
+    """Stop idle and expired previews (at most every REAP_SECONDS unless ``force``)."""
+    global _last_reap
+    import time
+
+    from ymer.db import db_session
+    from ymer.factory import previews
+
+    if not force and time.monotonic() - _last_reap < REAP_SECONDS:
+        return
+    _last_reap = time.monotonic()
+    with app.app_context():
+        try:
+            previews.reap(db_session, apphost_for(app), settings_for(app), strays=strays)
+        except Exception:  # noqa: BLE001
+            log.exception("Stopping idle Factory previews failed")
+            db_session.rollback()
+        finally:
+            db_session.remove()
+
+
+def work_previews_once(app: Flask) -> bool:
+    """Stop idle and expired previews, then build and start the next queued one. The
+    worker runs this in a thread of its own, so a preview never waits behind a build."""
+    from ymer.db import db_session
+    from ymer.factory import previews
+
+    reap_previews(app, strays=True)
+    with app.app_context():
+        try:
+            preview_id = previews.claim_next(db_session)
+        finally:
+            db_session.remove()
+    if preview_id is None:
+        return False
+    log.info("Factory preview %s started", preview_id)
+    preview_now(app, preview_id)
+    return True
 
 
 def work_once(app: Flask) -> bool:
@@ -168,7 +258,11 @@ def _run_claimed_checks(app: Flask, ci_id: uuid.UUID) -> None:
     with app.app_context():
         try:
             fix = execute_ci(
-                db_session, ci_id, sandbox=sandbox_for(app), settings=settings_for(app)
+                db_session,
+                ci_id,
+                sandbox=sandbox_for(app),
+                settings=settings_for(app),
+                apphost=apphost_for(app),
             )
             claimed = fix is not None and _claim_run(db_session, fix, _lease(app))
         finally:

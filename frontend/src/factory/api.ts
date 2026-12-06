@@ -65,6 +65,8 @@ export type FactoryRelease = {
   approved_by: Person | null;
   created_at: string;
   preview: boolean;
+  /** "static": its files open in a frame. "live": its container runs at the factory's preview address. */
+  preview_kind: "static" | "live" | null;
   pushes: FactoryPush[];
   /** Change requests built and shipped in this release. */
   requests: { number: number; title: string }[];
@@ -606,10 +608,68 @@ export function useReleases(workspaceId: string, pageId: string, enabled: boolea
   });
 }
 
+export type LivePreviewStatus = "queued" | "building" | "starting" | "running" | "failed" | "stopped";
+
+/** A release of a server app running in its own container, at the factory's preview address. */
+export type LivePreview = {
+  id: string;
+  release_number: number | null;
+  status: LivePreviewStatus;
+  host?: string | null;
+  simulated: boolean;
+  error: string | null;
+  /** The image build or start-up output, when it failed. */
+  log: string | null;
+  /** Only while it runs: the address with a token that lets this viewer in. */
+  url: string | null;
+  created_at: string;
+  ready_at: string | null;
+  expires_at: string | null;
+  stopped_at: string | null;
+  stop_reason: string | null;
+};
+
+export type PreviewAnswer =
+  | { kind: "static"; url: string; expires_in: number }
+  | { kind: "live"; preview: LivePreview };
+
+export const previewStarting = (p: LivePreview | null | undefined) =>
+  !!p && (p.status === "queued" || p.status === "building" || p.status === "starting");
+
 export function previewLink(workspaceId: string, pageId: string, number: number) {
-  return api<{ url: string; expires_in: number }>(`${base(workspaceId, pageId)}/releases/${number}/preview`, {
+  return api<PreviewAnswer>(`${base(workspaceId, pageId)}/releases/${number}/preview`, {
     method: "POST",
   });
+}
+
+const livePreviewKey = (workspaceId: string, pageId: string) => ["factory-live-preview", workspaceId, pageId];
+
+/** The factory's live preview, polled every 2 s while it starts. */
+export function useLivePreview(workspaceId: string, pageId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: livePreviewKey(workspaceId, pageId),
+    queryFn: () => api<{ preview: LivePreview | null }>(`${base(workspaceId, pageId)}/preview`).then((r) => r.preview),
+    enabled,
+    refetchInterval: (q) => (previewStarting(q.state.data) ? 2_000 : 30_000),
+  });
+}
+
+export function useLivePreviewActions(workspaceId: string, pageId: string) {
+  const qc = useQueryClient();
+  const set = (p: LivePreview | null) => qc.setQueryData(livePreviewKey(workspaceId, pageId), p);
+  return {
+    start: useMutation({
+      mutationFn: (number: number) => previewLink(workspaceId, pageId, number),
+      onSuccess: (r) => {
+        if (r.kind === "live") set(r.preview);
+      },
+    }),
+    stop: useMutation({
+      mutationFn: () =>
+        api<{ preview: LivePreview | null }>(`${base(workspaceId, pageId)}/preview`, { method: "DELETE" }).then((r) => r.preview),
+      onSuccess: set,
+    }),
+  };
 }
 
 export const releaseDownloadPath = (workspaceId: string, pageId: string, number: number) =>

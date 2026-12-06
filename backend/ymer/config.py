@@ -197,6 +197,40 @@ class Settings(BaseSettings):
     factory_git_timeout: int = 120
     # How long a preview link works.
     factory_preview_minutes: int = 60
+    # Built apps' own containers (ymer.factory.apps): the checks build the Dockerfile an
+    # app ships and try it, and server apps get live previews. Where they run:
+    #   auto    the same kind as factory_sandbox (docker, modal, fake; off when it is off)
+    #   docker  the local Docker daemon (or DOCKER_HOST), modal on Modal, fake nothing runs
+    #   off     no container check and no live previews
+    factory_apps: Literal["auto", "docker", "modal", "fake", "off"] = "auto"
+    # Network for `docker build` of an app's image: "default" lets the Dockerfile install
+    # the app's dependencies; "none" allows only images that need nothing from outside.
+    factory_image_network: str = "default"
+    factory_image_timeout: int = Field(default=900, ge=30)
+    # Limits of a running app (a check's smoke run or a live preview).
+    factory_app_memory: str = "512m"
+    factory_app_cpus: str = "0.5"
+    # Live previews are served at their own address, one per factory, from this pattern:
+    # "*" is replaced by the factory's preview name, e.g. "https://*.apps.example.com" (a
+    # wildcard DNS record pointing at Ymer; see docs/production.md), or for development
+    # "http://*.preview.localhost:5000". Empty: no live previews.
+    factory_preview_url: str | None = None
+    # Shorthand for production behind HTTPS: YMER_PREVIEW_DOMAIN=apps.example.com means
+    # https://*.apps.example.com (the bundle's Caddy serves that wildcard too).
+    preview_domain: str | None = None
+    # A live preview stops after this many minutes without a visit, and after this many
+    # minutes in all. At most this many run at once on the server; starting another
+    # stops the one visited least recently.
+    factory_preview_idle_minutes: int = Field(default=30, ge=1)
+    factory_preview_max_minutes: int = Field(default=240, ge=5)
+    factory_preview_max: int = Field(default=5, ge=1)
+    # Docker app host: where a preview's port is published, and the host Ymer's proxy
+    # uses to reach it (another name when Ymer runs in a container or Docker is remote).
+    # With a network set, previews join that Docker network instead and are reached by
+    # container name (nothing is published).
+    factory_preview_publish_host: str = "127.0.0.1"
+    factory_preview_upstream_host: str = "127.0.0.1"
+    factory_preview_network: str | None = None
     # Checks (CI) on built apps: lint, tests, build and a smoke run in the sandbox after
     # every passed build. With the gate on, a release needs the checks to have passed on
     # exactly the files it ships.

@@ -87,18 +87,36 @@ def test_the_built_in_catalog_keeps_the_stack_order_and_fields():
     assert cat.keys()[: len(FIVE)] == FIVE
     for key in FIVE:
         pack = STACKS[key]
-        assert pack.builtin and pack.status == "supported" and pack.version == 1
-        assert pack.digest == digest_of(read_tree(BUILTIN / key / "1"))
+        # Stacks delivered as a container are at version 2 (they gained a container check).
+        assert pack.builtin and pack.status == "supported"
+        assert pack.version == (1 if key == "static-web" else 2)
+        assert pack.digest == digest_of(read_tree(BUILTIN / key / str(pack.version)))
         assert set(pack.ci_files()) >= {f".ymer-ci/{s}.sh" for s in packs.STEP_KEYS}
     listed = {s["key"]: s for s in stacks_json()}
     assert listed["static-web"]["kind"] == "web" and listed["python-cli"]["platforms"]
     assert "cobol" not in STACKS and STACKS.get("cobol") is None
     assert packs.get_pack("cobol").key == "flask-react"  # unknown keys fall back, as before
-    assert packs.get_pack("python-cli@1") is STACKS["python-cli"]
+    assert packs.get_pack("python-cli@2") is STACKS["python-cli"]
+    assert packs.get_pack("python-cli@1").container is None  # pinned factories keep v1
 
 
 def test_only_static_web_releases_preview():
     assert [k for k in FIVE if STACKS[k].preview == "static"] == ["static-web"]
+
+
+def test_server_stacks_preview_live_and_tools_try_their_container():
+    assert [k for k in FIVE if STACKS[k].preview == "container"] == ["flask-react", "python-api"]
+    assert STACKS["flask-react"].container == {
+        "dockerfile": "Dockerfile",
+        "port": 8000,
+        "path": "/",
+        "ready_seconds": 90,
+    }
+    assert STACKS["python-api"].container["path"] == "/docs"
+    for key in ("python-cli", "node-cli"):
+        assert STACKS[key].container == {"dockerfile": "Dockerfile", "args": ["--help"]}
+    for key in ("static-web", "expo-mobile", "electron-desktop"):
+        assert STACKS[key].container is None
 
 
 # --- the manifest ---------------------------------------------------------------------------
@@ -140,6 +158,19 @@ def test_a_valid_pack_loads(tmp_path):
         ({"sandbox": {"image": "a/b:1", "test": "node $(whoami)"}}, "&&"),
         ({"feature": {"../x.mjs": "deliver/gitignore"}}, "leaves the pack"),
         ({"reference": "nothing-here"}, "empty folder"),
+        ({"container": {"port": 8000, "args": ["--help"]}}, "either a port"),
+        ({"container": {}}, "either a port"),
+        ({"container": {"port": 0}}, "port number"),
+        ({"container": {"port": True}}, "port number"),
+        ({"container": {"port": 80, "path": "docs"}}, "plain path"),
+        ({"container": {"port": 80, "path": "/a b"}}, "plain path"),
+        ({"container": {"port": 80, "ready_seconds": 1}}, "ready_seconds"),
+        ({"container": {"args": "--help"}}, "short list"),
+        ({"container": {"port": 80, "dockerfile": "Containerfile"}}, "deliver.files"),
+        ({"container": {"port": 80, "dockerfile": "../Dockerfile"}}, "leaves the pack"),
+        ({"container": {"port": 80, "cmd": ["sh"]}}, "container may hold"),
+        ({"preview": "container"}, "needs a container with a port"),
+        ({"preview": "container", "container": {"args": ["--help"]}}, "with a port"),
     ],
 )
 def test_invalid_manifests_are_refused(tmp_path, change, message):
@@ -194,21 +225,21 @@ def test_the_digest_covers_names_and_contents(tmp_path):
 
 
 def test_extra_packs_need_approval_of_their_exact_digest(tmp_path):
-    folder = _copy(tmp_path, "node-cli", new_version=2)
+    folder = _copy(tmp_path, "node-cli", new_version=9)
     digest = load_pack(folder).digest
 
     unapproved = build_catalog(str(tmp_path))
-    assert unapproved.latest("node-cli").version == 1
+    assert unapproved.latest("node-cli").version == 2
     assert "Not approved" in unapproved.rejected[0]["reason"]
-    assert f"node-cli@2={digest}" in unapproved.rejected[0]["reason"]
+    assert f"node-cli@9={digest}" in unapproved.rejected[0]["reason"]
 
-    approved = build_catalog(str(tmp_path), f"node-cli@2={digest}")
-    assert approved.latest("node-cli").version == 2 and approved.rejected == []
+    approved = build_catalog(str(tmp_path), f"node-cli@9={digest}")
+    assert approved.latest("node-cli").version == 9 and approved.rejected == []
     assert not approved.latest("node-cli").builtin
 
     (folder / "ci" / "lint.sh").write_text("exit 0\n")  # tampered after approval
-    tampered = build_catalog(str(tmp_path), f"node-cli@2={digest}")
-    assert tampered.latest("node-cli").version == 1
+    tampered = build_catalog(str(tmp_path), f"node-cli@9={digest}")
+    assert tampered.latest("node-cli").version == 2
     assert "changed since it was approved" in tampered.rejected[0]["reason"]
 
 
@@ -221,24 +252,24 @@ def test_an_extra_pack_cannot_replace_a_built_in_version(tmp_path):
 
 
 def test_invalid_extra_packs_are_reported_not_loaded(tmp_path):
-    folder = _copy(tmp_path, "node-cli", new_version=3)
+    folder = _copy(tmp_path, "node-cli", new_version=8)
     _patch(folder, checks="../../..")
     cat = build_catalog(str(tmp_path), "")
-    assert cat.latest("node-cli").version == 1
+    assert cat.latest("node-cli").version == 2
     assert "leaves the pack" in cat.rejected[0]["reason"]
 
 
 def test_bad_allow_entries_fail_loudly():
     with pytest.raises(PackError, match="sha256"):
-        build_catalog(None, "node-cli@2=abc")
+        build_catalog(None, "node-cli@9=abc")
 
 
 def test_a_pin_resolves_its_own_version_and_refuses_changes(tmp_path):
-    folder = _copy(tmp_path, "node-cli", new_version=2)
-    cat = build_catalog(str(tmp_path), f"node-cli@2={load_pack(folder).digest}")
+    folder = _copy(tmp_path, "node-cli", new_version=9)
+    cat = build_catalog(str(tmp_path), f"node-cli@9={load_pack(folder).digest}")
     v1 = cat.get("node-cli@1")
     assert cat.resolve(v1.pin) is v1  # a newer version does not move a pinned factory
-    assert cat.resolve(None, "node-cli").version == 2
+    assert cat.resolve(None, "node-cli").version == 9
     with pytest.raises(PackError, match="changed since this factory was planned"):
         cat.resolve({**v1.pin, "digest": "sha256:" + "0" * 64})
     with pytest.raises(PackError, match="not installed"):
@@ -254,9 +285,9 @@ def test_a_pack_without_delivery_files_delivers_none(tmp_path):
 
 
 def test_a_pinned_extra_pack_removed_or_edited_after_loading_is_refused(tmp_path):
-    folder = _copy(tmp_path, "node-cli", new_version=2)
-    cat = build_catalog(str(tmp_path), f"node-cli@2={load_pack(folder).digest}")
-    v2 = cat.get("node-cli@2")
+    folder = _copy(tmp_path, "node-cli", new_version=9)
+    cat = build_catalog(str(tmp_path), f"node-cli@9={load_pack(folder).digest}")
+    v2 = cat.get("node-cli@9")
     assert cat.resolve(v2.pin) is v2
     (folder / "ci" / "lint.sh").write_text("exit 0\n")  # edited while the server runs
     with pytest.raises(PackError, match="changed on disk"):
@@ -295,9 +326,9 @@ def test_planning_pins_the_pack_and_builds_keep_it(app, client, team, tmp_path, 
     assert planned["stack_pack"] == v1.pin
 
     # A newer node-cli pack is installed after the factory was planned.
-    folder = _copy(tmp_path, "node-cli", new_version=2)
-    use_catalog(tmp_path, f"node-cli@2={load_pack(folder).digest}")
-    assert STACKS["node-cli"].version == 2
+    folder = _copy(tmp_path, "node-cli", new_version=9)
+    use_catalog(tmp_path, f"node-cli@9={load_pack(folder).digest}")
+    assert STACKS["node-cli"].version == 9
 
     run = client.post(f"{team.url}/runs", headers=team.editor.headers).get_json()["run"]
     with app.app_context():
@@ -419,10 +450,10 @@ def _build_with_v1_then_install_v2(app, client, team, tmp_path, use_catalog):
     v1 = STACKS["node-cli"]
     _plan(client, team)
     assert client.post(f"{team.url}/runs", headers=team.editor.headers).status_code == 202
-    folder = _copy(tmp_path, "node-cli", new_version=2)
+    folder = _copy(tmp_path, "node-cli", new_version=9)
     (folder / "ci" / "lint.sh").write_text("echo 'v2 lint'\nexit 1\n")
-    use_catalog(tmp_path, f"node-cli@2={load_pack(folder).digest}")
-    assert STACKS["node-cli"].version == 2
+    use_catalog(tmp_path, f"node-cli@9={load_pack(folder).digest}")
+    assert STACKS["node-cli"].version == 9
     assert work_once(app) is True  # the build, then its checks
     return v1
 

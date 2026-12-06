@@ -61,6 +61,18 @@ def can_preview(release: FactoryRelease) -> bool:
         return False
 
 
+def preview_fields(release: FactoryRelease) -> dict:
+    """``preview`` (can it be previewed at all) and ``preview_kind`` ("static" or "live")."""
+    from flask import current_app, has_app_context
+
+    from ymer.config import get_settings
+    from ymer.factory.previews import preview_kind
+
+    settings = current_app.extensions["ymer_settings"] if has_app_context() else get_settings()
+    kind = preview_kind(release, settings)
+    return {"preview": kind is not None, "preview_kind": kind}
+
+
 def create_release(
     session: Session,
     project: FactoryProject,
@@ -151,7 +163,7 @@ def release_json(session: Session, release: FactoryRelease) -> dict:
         "changes": release.changes,
         "approved_by": _person(session, release.approved_by_id),
         "created_at": _iso(release.created_at),
-        "preview": can_preview(release),
+        **preview_fields(release),
         "requests": [
             {"number": c.number, "title": c.title} for c in release_requests(session, release)
         ],

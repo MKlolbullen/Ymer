@@ -32,6 +32,7 @@ from tests.factories import make_page, make_user, make_workspace
 from tests.test_factory import _approved_brief, team  # noqa: F401 (fixture)
 from ymer.app import settings_for
 from ymer.extensions import get_s3
+from ymer.factory.apps.docker import DockerAppHost
 from ymer.factory.runner import work_once
 from ymer.factory.sandbox.docker import DockerSandbox
 from ymer.factory.stacks import STACKS
@@ -251,11 +252,18 @@ def docker_images():
 @pytest.mark.parametrize("stack", sorted(STACKS))
 def test_build_in_docker_then_push_over_https(app, client, team, docker_images, git_server, stack):
     app.extensions["ymer_factory_sandbox"] = DockerSandbox()
+    # The app's own container is built and tried for real too. Building it installs the
+    # app's dependencies: YMER_TEST_IMAGE_NETWORK=host where the internet is reached
+    # through a proxy on this machine.
+    network = os.environ.get("YMER_TEST_IMAGE_NETWORK", "default")
+    app.extensions["ymer_factory_apphost"] = DockerAppHost(build_network=network)
     set_settings(
         app,
         factory_git_hosts="localhost",
         factory_git_ca_bundle=git_server.cert,
         factory_command_timeout=180,
+        factory_image_network=network,
+        factory_preview_url="http://*.preview.test",
     )
     h = team.editor.headers
     _approved_brief(client, team)
@@ -274,9 +282,16 @@ def test_build_in_docker_then_push_over_https(app, client, team, docker_images, 
     # The checks ran for real after the build: lint, build, tests and smoke all pass.
     checks = client.get(team.url, headers=h).get_json()["factory"]["checks"]["latest"]
     assert checks["status"] == "passed", [(s["key"], s["output"]) for s in checks["steps"]]
-    assert checks["simulated"] is False and len(checks["steps"]) == 4
+    pack = STACKS[stack]
+    assert checks["simulated"] is False
+    assert len(checks["steps"]) == (5 if pack.container else 4)
+    if pack.container:
+        # The Dockerfile it ships was built and the container answered (or ran).
+        assert checks["steps"][-1]["key"] == "container"
 
     assert client.post(f"{team.url}/releases", json={}, headers=h).status_code == 201
+    if pack.preview == "container":
+        _live_preview(app, client, team)
 
     # A wrong token is refused by the server, and the token never shows in the error.
     bad = client.post(
@@ -313,6 +328,33 @@ def test_build_in_docker_then_push_over_https(app, client, team, docker_images, 
     assert (checkout / ".ymer-ci" / "smoke.sh").exists()
     assert (checkout / ".github/workflows/ymer-checks.yml").exists()
     assert (checkout / ".gitlab-ci.yml").exists()
+
+
+def _live_preview(app, client, team):
+    """Run the release's container as a live preview and open it through the proxy."""
+    from ymer.factory.runner import work_previews_once
+
+    h = team.editor.headers
+    started = client.post(f"{team.url}/releases/1/preview", headers=h).get_json()
+    assert started["kind"] == "live"
+    assert work_previews_once(app) is True
+    preview = client.get(f"{team.url}/preview", headers=h).get_json()["preview"]
+    assert preview["status"] == "running", preview
+    host = preview["url"].split("://", 1)[1].split("/", 1)[0]
+    visitor = app.test_client()
+    entry = visitor.get(preview["url"].split(host, 1)[1], base_url=f"http://{host}")
+    assert entry.status_code == 303
+    page = visitor.get(entry.headers["Location"], base_url=f"http://{host}")
+    assert page.status_code == 200, page.data[:500]
+    assert b"<html" in page.data.lower()  # the app's own page, from its container
+    stopped = client.delete(f"{team.url}/preview", headers=h).get_json()["preview"]
+    assert stopped["status"] == "stopped"
+    running = subprocess.run(
+        ["docker", "ps", "--filter", "label=ymer.preview", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert not [n for n in running if n.startswith("ymer-preview-")]
 
 
 def test_push_without_the_ca_bundle_is_refused(git_server):

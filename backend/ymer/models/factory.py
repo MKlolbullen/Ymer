@@ -468,3 +468,85 @@ class FactoryCiRun(Base):
     retry_of_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("factory_ci_runs.id", ondelete="SET NULL")
     )
+
+
+class PreviewStatus(enum.StrEnum):
+    QUEUED = "queued"  # asked for; a worker will build and start it
+    BUILDING = "building"  # building (or finding) the app's image
+    STARTING = "starting"  # the container is up; waiting for the app to answer
+    RUNNING = "running"  # answering at the factory's preview address
+    FAILED = "failed"
+    STOPPED = "stopped"  # stopped by a person, for being idle, or replaced
+
+
+ACTIVE_PREVIEW_STATUSES = (
+    PreviewStatus.QUEUED.value,
+    PreviewStatus.BUILDING.value,
+    PreviewStatus.STARTING.value,
+    PreviewStatus.RUNNING.value,
+)
+
+
+class FactoryPreview(Base):
+    """A live preview: one release of a server app, running in its own container and
+    served at the factory's preview address (``ymer.factory.previews``).
+
+    A factory has at most one preview being started and one running; a new one replaces
+    the running one once it answers. Rows are kept after they stop, as a short history.
+    """
+
+    __tablename__ = "factory_previews"
+    __table_args__ = (
+        Index("ix_factory_previews_factory_id", "factory_id"),
+        Index("ix_factory_previews_status", "status"),
+        Index("ix_factory_previews_slug", "slug"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    release_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_releases.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=PreviewStatus.QUEUED.value
+    )
+    # The factory's preview name: the first label of its preview address. The same for
+    # every preview of a factory, so its address (and TLS certificate) stays the same.
+    slug: Mapped[str] = mapped_column(String(40), nullable=False)
+    # The app host (docker, modal, fake), the image, and what finds the running app again.
+    host: Mapped[str | None] = mapped_column(String(20))
+    image: Mapped[str | None] = mapped_column(String(200))
+    handle: Mapped[str | None] = mapped_column(String(200))
+    # Base URL the preview proxy forwards to; None when nothing really runs (fake host).
+    upstream: Mapped[str | None] = mapped_column(String(500))
+    simulated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    # The image build and start-up output, cut to its end.
+    log: Mapped[str | None] = mapped_column(Text)
+    started_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    # Set when a customer started it from the portal.
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customer_projects.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+    )
+    # When a worker took it, when it first answered, when someone last opened it, when it
+    # must stop at the latest, and when it stopped.
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stop_reason: Mapped[str | None] = mapped_column(String(40))
