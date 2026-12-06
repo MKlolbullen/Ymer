@@ -862,9 +862,11 @@ worse.
   expected stack was picked, time per idea (median and p90), build tokens (`--usd-per-mtok`
   turns them into a cost estimate) and one row per idea. `--out report.json` also writes
   `report.md`.
-- **Comparing:** `--baseline old.json` lists regressions: a lower success rate (allow some
-  noise with `--tolerance 0.1`), or an idea that passed before and fails now.
-  `--fail-on-regression` exits 1 on any.
+- **Comparing:** `--baseline old.json` lists regressions: a lower success rate, or an idea
+  that passed before and fails now. `--fail-on-regression` exits 1 on any. Real models
+  vary from run to run, so for them pass `--tolerance 0.1`: then only a success rate more
+  than 10 points below the baseline fails, and ideas that flipped are listed but do not
+  fail the run.
 
 It uses whatever model and sandbox the server is configured with. Stop factory workers
 first, or they may pick up the eval's builds.

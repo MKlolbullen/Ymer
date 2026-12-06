@@ -153,6 +153,7 @@ class _Client:
     def __init__(self, app: Flask, user_id: uuid.UUID, result: IdeaResult) -> None:
         self.app, self.user_id, self.result = app, user_id, result
         self.http = app.test_client()
+        self.stage = "setup"
 
     def headers(self) -> dict[str, str]:
         # A fresh token per call: a real build can outlast an access token.
@@ -166,6 +167,7 @@ class _Client:
         return {"Authorization": f"Bearer {token}"}
 
     def call(self, stage: str, method: str, url: str, ok: tuple[int, ...], **kw) -> dict:
+        self.stage = stage  # so a crash inside the request is put down to this stage
         started = time.monotonic()
         resp = self.http.open(url, method=method, headers=self.headers(), **kw)
         took = time.monotonic() - started
@@ -236,8 +238,10 @@ def _run_idea(
             db_session.remove()
         if not claimed:
             raise _Stop("build", "Another worker took the build; stop factory workers first.")
+        c.stage = "build"
         run_now(app, uuid.UUID(run["id"]))
-        result.seconds["build"] = round(time.monotonic() - started, 3)
+        # run_now also ran the checks; their time is counted per step below.
+        build_and_checks = time.monotonic() - started
 
         runs = c.call("build", "GET", f"{url}/runs", (200,))["runs"]
         result.builds = len(runs)
@@ -255,6 +259,10 @@ def _run_idea(
             result.failed_steps = [s["key"] for s in checks["steps"] if s["status"] == "failed"]
             for s in checks["steps"]:
                 result.seconds[f"check_{s['key']}"] = float(s.get("seconds") or 0)
+            build_and_checks -= sum(float(s.get("seconds") or 0) for s in checks["steps"])
+        result.seconds["build"] = round(
+            result.seconds.get("build", 0.0) + max(0.0, build_and_checks), 3
+        )
         if last["status"] != "passed":
             raise _Stop("build", last.get("error") or last.get("summary") or last["status"])
         if checks is None:
@@ -266,8 +274,7 @@ def _run_idea(
         result.outcome, result.reason = stop.stage, stop.reason
     except Exception as exc:  # a crash is a result too, not the end of the eval
         result.reason = f"{type(exc).__name__}: {exc}"[:500]
-        stage = next((s for s in reversed(STAGES[:-1]) if s in result.seconds), "setup")
-        result.outcome = stage
+        result.outcome = c.stage
     return result
 
 
@@ -344,7 +351,7 @@ def run_eval(
     from ymer.app import settings_for
     from ymer.auth import hash_password
     from ymer.db import db_session
-    from ymer.models import Role, User, Workspace, WorkspaceMember
+    from ymer.models import AuditEvent, Role, User, Workspace, WorkspaceMember
 
     settings = settings_for(app)
     started_at = datetime.now(UTC)
@@ -357,7 +364,11 @@ def run_eval(
         )
         db_session.add(user)
         db_session.flush()
-        workspace = Workspace(name=f"Factory eval {tag}", created_by_id=user.id)
+        # No monthly token limit: every idea gets the same per-build caps, so the ideas
+        # built first cannot use up the budget of the ones built last.
+        workspace = Workspace(
+            name=f"Factory eval {tag}", created_by_id=user.id, factory_monthly_tokens=0
+        )
         workspace.members.append(WorkspaceMember(user_id=user.id, role=Role.OWNER))
         db_session.add(workspace)
         db_session.commit()
@@ -374,6 +385,11 @@ def run_eval(
     finally:
         if not keep:
             with app.app_context():
+                # The audit log keeps no link to the workspace, so its rows go by hand.
+                db_session.query(AuditEvent).filter(
+                    AuditEvent.workspace_id == workspace_id
+                ).delete()
+                db_session.commit()
                 for model, key in ((Workspace, workspace_id), (User, user_id)):
                     row = db_session.get(model, key)
                     if row is not None:
@@ -403,10 +419,25 @@ def run_eval(
 # --- comparing and reporting ------------------------------------------------------------
 
 
+def newly_failing(report: dict, baseline: dict) -> list[str]:
+    """Ideas that passed in ``baseline`` and fail in ``report``, with why."""
+    old = {r["id"]: r for r in baseline["results"]}
+    return [
+        f"{r['id']} passed in the baseline and now stops at {r['outcome']}: "
+        f"{r['reason'] or 'no reason given'}"
+        for r in report["results"]
+        if old.get(r["id"], {}).get("passed") and not r["passed"]
+    ]
+
+
 def compare(report: dict, baseline: dict, *, tolerance: float = 0.0) -> list[str]:
-    """Regressions of ``report`` against ``baseline``: a lower success rate (beyond
-    ``tolerance``), or an idea that passed before and fails now. Empty means no
-    regression. Reports on a different idea set are not compared."""
+    """Regressions of ``report`` against ``baseline``. Empty means no regression.
+
+    With no ``tolerance`` (the default, right for the deterministic fake run) any idea
+    that passed before and fails now is a regression. With a tolerance (for real models,
+    whose results vary run to run) only a success rate more than ``tolerance`` below the
+    baseline's is; ideas that flipped are still listed by :func:`markdown_report`.
+    Reports on a different idea set are not compared."""
     problems: list[str] = []
     if report.get("ideas_digest") != baseline.get("ideas_digest"):
         return [
@@ -416,14 +447,8 @@ def compare(report: dict, baseline: dict, *, tolerance: float = 0.0) -> list[str
     now, before = report["summary"]["success_rate"], baseline["summary"]["success_rate"]
     if now is not None and before is not None and now + tolerance < before:
         problems.append(f"Success rate fell from {before:.0%} to {now:.0%}.")
-    old = {r["id"]: r for r in baseline["results"]}
-    for r in report["results"]:
-        prior = old.get(r["id"])
-        if prior and prior["passed"] and not r["passed"]:
-            problems.append(
-                f"{r['id']} passed in the baseline and now stops at {r['outcome']}: "
-                f"{r['reason'] or 'no reason given'}"
-            )
+    if not tolerance:
+        problems += newly_failing(report, baseline)
     return problems
 
 
@@ -468,6 +493,12 @@ def markdown_report(report: dict, baseline: dict | None = None, *, tolerance: fl
         ]
         problems = compare(report, baseline, tolerance=tolerance)
         lines += [f"- Regression: {p}" for p in problems] or ["- No regressions."]
+        if report.get("ideas_digest") == baseline.get("ideas_digest"):
+            lines += [
+                f"- Within tolerance: {p}"
+                for p in newly_failing(report, baseline)
+                if p not in problems
+            ]
     lines += [
         "",
         "| Idea | Expected stack | Picked | Result | Tasks | Builds | Tokens | Seconds | Why |",

@@ -19,7 +19,7 @@ from ymer.factory.evals import (
 from ymer.factory.sandbox import ExecResult
 from ymer.factory.sandbox.fake import FakeSandbox
 from ymer.factory.stacks import STACKS
-from ymer.models import User, Workspace
+from ymer.models import AuditEvent, User, Workspace
 
 BASELINE = Path(__file__).resolve().parent.parent / "evals" / "baselines" / "fake.json"
 
@@ -128,7 +128,9 @@ def test_compare_finds_regressions():
         ]
     )
     assert any("Success rate fell" in p for p in compare(worse_rate, base))
-    assert not any("Success rate fell" in p for p in compare(worse_rate, base, tolerance=0.34))
+    # A tolerance is for noisy real models: a single idea flipping is then not a failure.
+    assert compare(worse_rate, base, tolerance=0.34) == []
+    assert "Within tolerance: b passed" in markdown_report(worse_rate, base, tolerance=0.34)
     other = _report(base["results"], digest="other")
     assert "idea set changed" in compare(other, base)[0]
     text = markdown_report(worse, base)
@@ -160,6 +162,7 @@ def test_the_fake_eval_matches_the_baseline(app, db):
     # Nothing is left behind.
     assert db_session.query(Workspace).filter(Workspace.name.like("Factory eval %")).count() == 0
     assert db_session.query(User).filter(User.email.like("factory-eval-%")).count() == 0
+    assert db_session.query(AuditEvent).filter(AuditEvent.action == "factory.build").count() == 0
 
 
 @pytest.mark.db

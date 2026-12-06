@@ -136,7 +136,11 @@ def register_cli(app: Flask) -> None:
         "--tolerance",
         default=0.0,
         show_default=True,
-        help="How far (0-1) the success rate may fall below the baseline before it counts.",
+        type=click.FloatRange(0, 1),
+        help=(
+            "How far (0-1) the success rate may fall below the baseline before it "
+            "counts; ideas that flip then do not fail the run on their own."
+        ),
     )
     @click.option("--auto-fix", is_flag=True, help="Let failed checks start fix builds.")
     @click.option("--keep", is_flag=True, help="Keep the eval workspace to look at afterwards.")
