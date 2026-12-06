@@ -1,0 +1,40 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "dotnet-api",
+  "version": 1,
+  "status": "experimental",
+  "name": "Web API (C# / ASP.NET Core)",
+  "summary": "A JSON web API in C# on ASP.NET Core minimal APIs and .NET 10 (LTS), with SQLite.",
+  "good_for": "Business back ends and integrations for teams on Microsoft and Azure, or that already run .NET services.",
+  "languages": "C# 14 on .NET 10 (ASP.NET Core minimal APIs, Microsoft.Data.Sqlite), xUnit",
+  "kind": "api",
+  "platforms": ["server", "linux", "windows"],
+  "test_command": "dotnet test",
+  "delivers": "A .NET solution with a container image that serves the API",
+  "layout": "App.slnx at the root lists src/App/App.csproj and tests/App.Tests/App.Tests.csproj; keep the project names App and App.Tests and namespaces under App. src/App (Microsoft.NET.Sdk.Web, net10.0, nullable and implicit usings on) has Program.cs with top-level statements that registers services and calls one MapXxxEndpoints() extension per area from src/App/Endpoints/*.cs, GET /health returning {status: ok}, and ends with public partial class Program; so tests can start it. Records for requests and responses; validation answers Results.ValidationProblem or Results.Problem. Data goes through Microsoft.Data.Sqlite with parameterised SQL in src/App/Data/*.cs (a store per area that opens a connection from the ConnectionStrings:Default setting, default Data Source=app.db, and creates its tables on start). Domain rules as plain classes in src/App/Domain/. Only these NuGet packages, at these versions (builds are offline): Microsoft.Data.Sqlite 10.0.15 in App; xunit 2.9.3, xunit.runner.visualstudio 3.1.4, Microsoft.NET.Test.Sdk 17.14.1 and Microsoft.AspNetCore.Mvc.Testing 10.0.15 in App.Tests. Tests use WebApplicationFactory<Program> with UseSetting(\"ConnectionStrings:Default\", ...) pointing at a temporary SQLite file, plus plain unit tests for the domain.",
+  "sandbox": {
+    "image": "ymer-factory/dotnet-api:1",
+    "test": "dotnet test App.slnx"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile",
+      ".dockerignore": "deliver/dockerignore"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {"github": "deliver/github.yml", "gitlab": "deliver/gitlab.yml"}
+  },
+  "reference": "reference",
+  "feature": {
+    "src/App/Features/{{name}}.cs": "feature/Feature.cs",
+    "tests/App.Tests/{{name}}Tests.cs": "feature/FeatureTests.cs"
+  },
+  "components": [
+    {"name": "API", "kind": "api", "detail": "Minimal API endpoints that check input and answer JSON or problem details."},
+    {"name": "Domain", "kind": "library", "detail": "The rules of the app as plain C# classes."},
+    {"name": "Database", "kind": "database", "detail": "SQLite through Microsoft.Data.Sqlite with parameterised SQL."}
+  ],
+  "keywords": ["c# api", "c# backend", "c# service", "csharp", "dotnet", "asp.net", "asp.net core"]
+}

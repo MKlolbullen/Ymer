@@ -17,11 +17,25 @@ the first run of each stack, so no local Docker is needed. Keep each file self-c
 | python-api | `ymer-factory/python-api:1` | `python -m pytest -q` |
 | expo-mobile | `ymer-factory/expo-mobile:1` | Jest with jest-expo (`/opt/ymer/run-tests.sh`) |
 | electron-desktop | `ymer-factory/electron-desktop:1` | `node --test 'tests/**/*.test.mjs'` |
+| go-api | `ymer-factory/go-api:1` | `go test ./...` (`/opt/ymer/run-tests.sh`) |
+| rust-cli | `ymer-factory/rust-cli:1` | `cargo test -q` |
+| dotnet-api | `ymer-factory/dotnet-api:1` | `dotnet test App.slnx` |
+| nextjs-web | `ymer-factory/nextjs-web:1` | Vitest (`/opt/ymer/run-tests.sh`) |
 
 The mobile and desktop images keep their npm packages in `/opt/ymer/node_modules` (Expo,
 React Native, Jest and TypeScript; Electron with Xvfb). The check scripts link it into
 the app as `node_modules`, since the sandbox cannot run `npm install`. They are larger
 (about 1.2 and 1.5 GB) and take a few minutes to build.
+
+The language images carry what their stack may use, ready offline: Go's standard library
+with a warm build cache (copied to `/tmp` by the image's entrypoint and by the check
+scripts, because the sandbox's `/tmp` cannot run programs and the root is read-only);
+Rust with rustfmt, clippy and the crates clap, serde, serde_json and anyhow in Cargo's
+registry; the .NET 10 SDK with Microsoft.Data.Sqlite, xUnit and
+Microsoft.AspNetCore.Mvc.Testing restored into `/opt/ymer/nuget`; and Next.js, React,
+better-sqlite3, Vitest and TypeScript in `/opt/ymer/node_modules`. Builds that load native
+code (Go test binaries, .NET's SQLite) keep their temporary files in the app folder
+(`.ymer-tmp/`). Each is 1-1.6 GB.
 
 Because there is no network inside the sandbox, a build can only use the packages baked
 into its image. Add a package here (and bump the tag in the stack pack's `pack.json`,
