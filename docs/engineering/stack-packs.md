@@ -52,7 +52,7 @@ must stay inside the pack folder, and links are refused.
   skipped again, and an extra pack cannot replace a built-in key and version.
 - The digest is a SHA-256 over every file name and content in the pack folder.
 - Planning a factory pins `{key, version, digest}` on it (`factory_projects.stack_pack`,
-  migration 0020). Builds, checks and deliveries use that pack even after a newer
+  migration 0021). Builds, checks and deliveries use that pack even after a newer
   version is installed, and stop with a clear message if it is missing or its files
   changed. Factories planned before packs pin the newest pack on their first build.
   Designing the architecture again pins the newest pack.
@@ -73,7 +73,7 @@ must stay inside the pack folder, and links are refused.
 Built-in packs are code: revert the commit. For an installed pack, remove its folder or
 its `YMER_FACTORY_PACK_ALLOW` entry; factories pinned to it stop at their next build
 with a message saying the pack is not installed, and designing the architecture again
-moves them to another pack. Migration 0020 only adds a nullable column, so downgrading
+moves them to another pack. Migration 0021 only adds a nullable column, so downgrading
 it loses nothing but the pins.
 
 ## The built-in packs
