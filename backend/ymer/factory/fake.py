@@ -10,6 +10,7 @@ import json
 import re
 
 from ymer.ai.fake import _outline_items, extract
+from ymer.factory.stacks import STACKS
 
 SECTIONS = {
     "users": r"\b(users?|audience|who|personas?|customers?)\b",
@@ -116,32 +117,6 @@ def fake_brief(payload: dict) -> str:
 
 # --- architecture -----------------------------------------------------------------------
 
-STACK_COMPONENTS = {
-    "static-web": [
-        ("Page", "ui", "The single page: forms, lists and results, in plain HTML and JavaScript."),
-        ("Browser storage", "storage", "Keeps the data in the browser's local storage."),
-    ],
-    "python-cli": [
-        ("Command line", "cli", "Parses commands and prints results."),
-        ("Core logic", "library", "The rules of the app, free of input and output."),
-        ("Storage", "storage", "A SQLite file in the user's data folder."),
-    ],
-    "flask-react": [
-        ("Web UI", "ui", "React pages for every feature, talking to the API."),
-        ("API", "api", "Flask JSON endpoints that check input and apply the rules."),
-        ("Database", "database", "SQLite through SQLAlchemy, with a migration per change."),
-    ],
-    "node-cli": [
-        ("Command line", "cli", "Parses arguments with node:util and prints results."),
-        ("Core logic", "library", "The rules of the app as plain ES modules."),
-        ("Storage", "storage", "JSON files in the user's data folder."),
-    ],
-    "python-api": [
-        ("API", "api", "FastAPI routes that check input and apply the rules."),
-        ("Core logic", "library", "The rules of the app, free of HTTP."),
-        ("Database", "database", "SQLite through SQLAlchemy."),
-    ],
-}
 UI_WORDS = r"\b(show|shows|display|list|view|see|page|screen|history|chart|dashboard)\b"
 
 
@@ -161,6 +136,10 @@ def _brief_sections(text: str) -> dict[str, list[tuple[str, str]]]:
 
 def _pick_stack(text: str) -> tuple[str, str]:
     lowered = text.lower()
+    for pack in (STACKS[k] for k in STACKS):
+        hits = [w for w in pack.keywords if re.search(rf"\b{re.escape(w)}\b", lowered)]
+        if hits:
+            return pack.key, f"The brief asks for {hits[0]}, which the {pack.name} stack builds."
     if re.search(r"\b(node(\.js)?|npm|javascript)\b", lowered) and re.search(
         r"\b(cli|command[- ]line|terminal)\b", lowered
     ):
@@ -199,7 +178,9 @@ def fake_architecture(payload: dict) -> str:
     reason = "The team chose this stack."
     if not stack:
         stack, reason = _pick_stack(text)
-    comps = STACK_COMPONENTS[stack]
+    pack = STACKS[stack] if stack in STACKS else STACKS["flask-react"]
+    # A pack may list no components; the plan still needs somewhere to put tasks.
+    comps = pack.components or (("App", "module", "The whole app."),)
     ui_name, main_name = comps[0][0], comps[1][0] if len(comps) > 1 else comps[0][0]
 
     sections = _brief_sections(text)
@@ -218,7 +199,8 @@ def fake_architecture(payload: dict) -> str:
             "component": main_name,
             "priority": "must",
             "size": "S",
-            "detail": f"Create the {STACKS_NAMES[stack]} layout, linting and an empty test run.",
+            "detail": f"Create the {STACKS_NAMES.get(stack, pack.name)} layout, linting "
+            "and an empty test run.",
             "depends_on": [],
         }
     ]

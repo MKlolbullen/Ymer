@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { keys as baseKeys } from "@/lib/queries";
 import type { Page, PageType, Person } from "@/lib/types";
+import type { CustomerSummary } from "@/portal/api";
 
 export type FactoryStage = "sources" | "brief" | "approved" | "architecture" | "planned" | "built" | "released";
 
@@ -74,7 +75,7 @@ export type ChangeRequest = {
   number: number;
   title: string;
   detail: string;
-  origin: "review" | "spec" | "ci";
+  origin: "review" | "spec" | "ci" | "customer";
   status: ChangeStatus;
   /** Titles of the tasks planning added for it. */
   tasks: string[];
@@ -170,6 +171,11 @@ export type Stack = {
   languages: string;
   test_command: string;
   delivers: string;
+  /** From the stack pack; missing on servers older than stack packs. */
+  version?: number;
+  kind?: string;
+  platforms?: string[];
+  status?: "supported" | "experimental";
 };
 
 export type FactorySource =
@@ -214,6 +220,8 @@ export type Factory = {
   spec_changes: SpecChange[];
   budget: FactoryBudget;
   checks: Checks;
+  /** Set when the factory came in through the customer portal. */
+  customer: CustomerSummary | null;
 };
 
 /** Brief approved, so the architecture step is open (or already done). */
@@ -562,3 +570,16 @@ export function previewLink(workspaceId: string, pageId: string, number: number)
 
 export const releaseDownloadPath = (workspaceId: string, pageId: string, number: number) =>
   `${base(workspaceId, pageId)}/releases/${number}/download`;
+
+const PLATFORMS: Record<string, string> = {
+  web: "Web",
+  android: "Android",
+  ios: "iOS",
+  linux: "Linux",
+  macos: "macOS",
+  windows: "Windows",
+  server: "Server",
+};
+
+/** "ios" -> "iOS"; names the list does not know keep their spelling. */
+export const platformLabel = (platform: string) => PLATFORMS[platform] ?? platform;

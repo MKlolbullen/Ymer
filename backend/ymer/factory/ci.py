@@ -43,9 +43,9 @@ from ymer.factory.lease import (
     holding,
     take_lease,
 )
-from ymer.factory.releases import current_files
+from ymer.factory.packs import PackError, pack_for
+from ymer.factory.releases import current_files, recorded_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
-from ymer.factory.stacks import STACKS
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
     ChangeOrigin,
@@ -101,7 +101,13 @@ def queue_ci(
     trigger: CiTrigger,
     run_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
+    stack_pack: dict | None = None,
 ) -> FactoryCiRun:
+    """Queue check runs. They use the pack pin of the build they follow (or ``stack_pack``,
+    for a retry), so they check the app with the same scripts it was built with."""
+    stack, pin = recorded_pack(session, project, run_id)
+    if stack_pack:
+        stack, pin = stack_pack["key"], stack_pack
     last = session.scalar(
         select(func.max(FactoryCiRun.number)).where(FactoryCiRun.factory_id == project.page_id)
     )
@@ -111,7 +117,8 @@ def queue_ci(
         status=CiStatus.QUEUED.value,
         trigger=trigger.value,
         run_id=run_id,
-        stack=project.stack if project.stack in STACKS else "flask-react",
+        stack=stack,
+        stack_pack=pin,
         steps=[],
         started_by_id=user_id,
     )
@@ -213,15 +220,15 @@ def _execute_ci(
     project = session.get(FactoryProject, ci.factory_id)
     files = current_files(session, ci.factory_id)
     ci.files_hash, ci.file_count = files_hash(files), len(files)
-    stack = STACKS.get(ci.stack, STACKS["flask-react"])
     status, summary = CiStatus.PASSED, None
     try:
+        stack = pack_for(ci.stack_pack, ci.stack)
         if sandbox is None:
             raise SandboxError("Checks are turned off on this server (YMER_FACTORY_SANDBOX=off).")
         if not files:
             raise SandboxError("There are no files to check yet. Build the app first.")
         ci.sandbox = sandbox.name
-        snapshot = {**files, **ci_files(stack.key)}
+        snapshot = {**files, **ci_files(stack)}
         steps: list[dict] = []
         for key, name in STEPS:
             command = step_command(key)
@@ -252,7 +259,7 @@ def _execute_ci(
             summary = f"All {len(steps)} checks passed."
         if ci.simulated:
             summary += " (Demo sandbox: the files were checked, nothing ran.)"
-    except SandboxError as exc:
+    except (SandboxError, PackError) as exc:
         status, summary = CiStatus.ERROR, str(exc)
     except LeaseLost:
         raise
@@ -421,9 +428,22 @@ def auto_fix(
         note("Auto-fix skipped: the workspace's monthly Factory budget is used up.")
         return None
     tasks = read_tasks(session, project.tasks_page_id)
-    keep = ("app", "stack", "brief", "architecture", "sandbox", "model", "personal_provider")
+    keep = (
+        "app",
+        "stack",
+        "stack_pack",
+        "brief",
+        "architecture",
+        "sandbox",
+        "model",
+        "personal_provider",
+    )
     context = {k: template.context[k] for k in keep if k in template.context}
-    context |= {"stack": project.stack or context.get("stack"), "tasks": tasks}
+    # The fix builds with the pack the failed checks used, so it fixes what they checked.
+    pin = ci.stack_pack or project.stack_pack or context.get("stack_pack")
+    context |= {"stack": ci.stack or project.stack or context.get("stack"), "tasks": tasks}
+    if pin:
+        context |= {"stack": pin["key"], "stack_pack": pin}
     context["auto_fix"] = ci.number
     if left is not None:
         context["max_tokens"] = left
@@ -601,6 +621,7 @@ def ci_json(session: Session, ci: FactoryCiRun, *, output: bool = False) -> dict
         "trigger": ci.trigger,
         "run_id": str(ci.run_id) if ci.run_id else None,
         "stack": ci.stack,
+        "stack_pack": ci.stack_pack,
         "sandbox": ci.sandbox,
         "simulated": ci.simulated,
         "summary": ci.summary,

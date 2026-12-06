@@ -230,13 +230,13 @@ same build and review into the next release.
 | **The brief** | The AI writes a brief as an ordinary document under the factory: summary, users, features by priority, constraints, out of scope, decisions and links to the sources. Edit it like any page. Rewriting keeps the earlier draft. |
 | **Questions** | What the sources do not say (who uses it, where it runs, what it stores, sign-in) comes back as questions. Answer them or mark them not needed, and the next brief includes your answers as decisions. |
 | **Approval** | An editor approves the brief once no questions are open. The approved text is saved as a named version, and the brief is frozen until someone reopens it. |
-| **Architecture** | From the approved brief, the AI picks one of five stacks (static web tool, Python command-line tool, Node.js command-line tool, FastAPI JSON API, Flask + React web app), or uses the one you choose, and designs the app: an Architecture document (stack, components, data model, interfaces, risks), a System map mind map, and a Tasks database with status, component, priority, size and dependencies, shown as a table and a board. An editor approves the plan; redesigning keeps earlier drafts. |
+| **Architecture** | From the approved brief, the AI picks one of seven stacks (static web tool, Python command-line tool, Node.js command-line tool, FastAPI JSON API, Flask + React web app, and, experimental, an Expo / React Native mobile app for Android and iOS and an Electron desktop app for Linux, Windows and macOS), or uses the one you choose, and designs the app: an Architecture document (stack, components, data model, interfaces, risks), a System map mind map, and a Tasks database with status, component, priority, size and dependencies, shown as a table and a board. An editor approves the plan; redesigning keeps earlier drafts. |
 | **Build** | An AI agent works through the approved tasks in order. For each one it reads the files so far, writes code and tests, runs the tests in a sandbox, and marks the task Done in the Tasks database when they pass. Follow it in a live log, stop it at any time, and browse the files it wrote. A build stops at the first task it cannot finish, and the next build picks up from there. |
 | **Review and release** | When a build passes, the page lists the files it added, changed and removed since the last release. An editor adds release notes and approves it as release 1, 2, 3... A release is a frozen copy, so later builds never change what was approved. |
 | **Deliver** | Download a release as a zip, with a `RELEASE.md` on how to run it, a `.gitignore` and, for apps that run in a container, a `Dockerfile`. Preview a web app right on the page. Push a release to a GitHub, GitLab, Bitbucket or Codeberg repository: Ymer adds one commit on top of the branch, never force-pushes, and uses your token for that push only. |
 | **Change requests** | Once the plan is approved, anyone who can edit asks for changes on the factory page, with a title and details. When a source page is edited after the brief, the factory notices, shows which pages changed, and turns the edits into change requests for you. |
 | **Rebuild only what changed** | Planning turns open change requests into new tasks at the end of the Tasks database. Tasks already Done stay Done, so the next build works only on the new ones, starting from the files the last build left. The review then shows what changed, and the release lists the requests it includes, also in its `RELEASE.md`. |
-| **Checks (CI)** | After every passed build, the app's checks run in the sandbox: lint (ruff, or Node's syntax check), build (the package or site is complete), tests, and a smoke run that starts the app or command. Each step's output is on the factory page, and every run is a row in a **Checks** database under the factory, with a chart of passes and failures per day. A release needs the checks to have passed on exactly the files it ships. When they fail, a fix task with the failing output is added to the Tasks database, so the next build repairs it; turn on auto-fix and that build starts by itself, up to three times in a row. Delivered apps get the same check scripts (`.ymer-ci/`) and a GitHub Actions or GitLab CI workflow that runs them. |
+| **Checks (CI)** | After every passed build, the app's checks run in the sandbox: lint (ruff, TypeScript, or Node's syntax check), build (the package or site is complete; mobile apps bundle their Android JavaScript), tests, and a smoke run that starts the app or command (a desktop app opens its window on a virtual display). Each step's output is on the factory page, and every run is a row in a **Checks** database under the factory, with a chart of passes and failures per day. A release needs the checks to have passed on exactly the files it ships. When they fail, a fix task with the failing output is added to the Tasks database, so the next build repairs it; turn on auto-fix and that build starts by itself, up to three times in a row. Delivered apps get the same check scripts (`.ymer-ci/`) and a GitHub Actions or GitLab CI workflow that runs them. Mobile apps also get a debug Android APK (and an iOS simulator build on request) from that workflow, and desktop apps get installers for Linux, Windows and macOS. |
 | **Budgets** | Every workspace has a monthly token budget for builds (20 million tokens unless the server sets another default). The build step shows how much is used. Workspace owners can raise, lower or remove the limit; when it runs out, builds stop and say why. |
 | **Sandbox** | Code the AI writes never runs inside Ymer. Each command runs in a throwaway container with no network and limits on memory, CPU and time: Docker on your own server (also with a read-only system, no privileges and a process limit), or a hosted Modal sandbox when the server has no Docker. Builds also have budgets for steps and tokens. In development a demo sandbox checks the files without running anything. |
 
@@ -324,6 +324,44 @@ same build and review into the next release.
 > These screenshots use the demo model and the demo sandbox, so the code is placeholder and the tests were checked
 > rather than run (the checks screenshots ran in the real Docker sandbox). With `YMER_AI_PROVIDER=anthropic` and `YMER_FACTORY_SANDBOX=docker` (or `modal`) the agent
 > writes real code and the tests really run.
+
+### Customer portal
+
+Customers bring an idea without becoming workspace members. An owner opens the intake form under
+**Customer portal** in the sidebar and shares its link. Each idea that comes in becomes a factory under
+"Customer requests", with the customer's own words as its spec page, and the customer gets a private
+project page (a link only they hold, shown once; the team can replace or turn it off):
+
+- **Follow along:** Received, Brief, Design, Build, Your review, Delivered, in plain words.
+- **Shape the brief:** read it, answer the Factory's questions, and sign it off. By default the team cannot
+  approve a brief until the customer has signed off that exact version (a rewritten brief needs a new sign-off).
+- **Review releases:** try web apps in the sandboxed preview, download any release, accept it or ask for
+  changes. A change request lands in the factory's change list like any other, ready to plan and build.
+- **Talk to the team:** one conversation per project, with sign-offs, answers and decisions in it.
+
+The team sees who asked, their email and the conversation in a **Customer** panel on the factory, and takes
+the request on or declines it with a reason the customer reads. Customers never see the workspace's other pages,
+the architecture, the build log or the code outside a release. The form has a hidden bot trap and rate limits
+per address and per day; customer links are stored only as hashes.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/screenshots/portal-intake-form.png" alt="The public intake form: name, email, company, the idea, goals, users, platforms, timeline and budget"></td>
+    <td width="50%"><img src="docs/assets/screenshots/portal-project.png" alt="The customer's project page: progress steps, release 1 with Try it, Download, Accept and Ask for changes, the signed-off brief with answered questions, and the conversation"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Anyone with the link sends in an idea.</sub></td>
+    <td align="center"><sub>The customer's own page: the brief, questions, releases and the conversation.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/assets/screenshots/portal-team-panel.png" alt="The Customer panel on a factory: who asked, status, link controls, the sign-off setting and the conversation"></td>
+    <td width="50%"><img src="docs/assets/screenshots/portal-settings.png" alt="The Customer portal page: the intake form's settings and link, and the list of requests"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The team's side, on the factory.</sub></td>
+    <td align="center"><sub>Form settings and every request that came in.</sub></td>
+  </tr>
+</table>
 
 ### Appearance
 

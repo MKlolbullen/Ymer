@@ -1,0 +1,89 @@
+# Written by Ymer Factory: the checks Ymer runs before every release (type check, the
+# Android JavaScript bundle, tests and a smoke render), using the scripts in .ymer-ci/,
+# then a debug Android APK, and an iOS simulator build when started by hand. Edit freely.
+name: Ymer checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ios:
+        description: Build for iOS (needs a macOS runner)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install packages
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Lint
+        run: sh .ymer-ci/lint.sh
+      - name: Build
+        run: sh .ymer-ci/build.sh
+      - name: Tests
+        run: sh .ymer-ci/test.sh
+      - name: Smoke run
+        run: sh .ymer-ci/smoke.sh
+
+  android:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install packages
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Generate the Android project
+        run: npx expo prebuild --platform android --no-install
+      - name: Build a debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  ios:
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' && inputs.ios
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install packages
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Generate the iOS project
+        run: npx expo prebuild --platform ios
+      - name: Build for the iOS simulator
+        run: |
+          workspace=$(ls -d ios/*.xcworkspace | head -n 1)
+          scheme=$(basename "$workspace" .xcworkspace)
+          xcodebuild -workspace "$workspace" -scheme "$scheme" -configuration Debug \
+            -sdk iphonesimulator -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO build
+          cd ios/build/Build/Products/Debug-iphonesimulator && zip -qr "$GITHUB_WORKSPACE/ios-simulator.zip" *.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-app
+          path: ios-simulator.zip

@@ -6,18 +6,18 @@ import { ArrowUpRight } from "lucide-react";
 import "@xyflow/react/dist/style.css";
 
 import {
-  applyNodeChanges,
   Background,
   Controls,
   Handle,
   MiniMap,
+  NodeChangeset,
   Position,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
   type Edge,
   type Node,
-  type NodeChange,
+  type OnNodesChange,
   type NodeProps,
 } from "@xyflow/react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -158,6 +158,7 @@ const IdeaNodeView = memo(function IdeaNodeView({ data, selected }: NodeProps<Id
 });
 
 const NODE_TYPES = { idea: IdeaNodeView };
+const FIT_PADDING = "8.333333%";
 
 export type CanvasProps = {
   nodes: MindNode[];
@@ -187,7 +188,7 @@ function FitOnChange({ fitKey }: { fitKey?: number }) {
       first.current = false;
       return;
     }
-    void flow.fitView({ padding: 0.2, duration: 300 });
+    void flow.fitView({ padding: FIT_PADDING, duration: 300 });
   }, [fitKey, flow]);
   return null;
 }
@@ -268,8 +269,9 @@ function Canvas(props: CanvasProps) {
     [nodes, byId, theme],
   );
 
-  const onNodesChange = (changes: NodeChange<IdeaNode>[]) => {
-    setFlowNodes((prev) => applyNodeChanges(changes.filter((c) => c.type !== "select"), prev));
+  const onNodesChange: OnNodesChange<IdeaNode> = (changes) => {
+    const controlledChanges = new NodeChangeset(changes.toArray().filter((c) => c.type !== "select"));
+    setFlowNodes((prev) => controlledChanges.applyTo(prev));
     if (readOnly) return;
     const moves: { id: string; x: number; y: number }[] = [];
     for (const change of changes) {
@@ -313,10 +315,10 @@ function Canvas(props: CanvasProps) {
       multiSelectionKeyCode={null}
       zoomOnDoubleClick={false}
       fitView
-      fitViewOptions={{ padding: 0.2, maxZoom: 1.2 }}
+      fitViewOptions={{ padding: FIT_PADDING, maxZoom: 1.2 }}
       minZoom={0.2}
       maxZoom={2}
-      colorMode={theme}
+      forceColorMode={theme}
       proOptions={{ hideAttribution: false }}
     >
       <Background gap={24} size={1} />

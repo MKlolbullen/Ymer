@@ -42,8 +42,9 @@ factory-worker: ## Run Factory builds (not needed with YMER_FACTORY_RUN_INLINE=t
 	cd $(BACKEND) && .venv/bin/flask --app wsgi factory-worker
 
 factory-images: ## Build the Docker images Factory builds run in
-	for stack in static-web python-cli flask-react node-cli python-api; do \
-		docker build -t ymer-factory/$$stack:1 -f infra/factory/$$stack.Dockerfile infra/factory; \
+	for file in infra/factory/*.Dockerfile; do \
+		stack=$$(basename $$file .Dockerfile); \
+		docker build -t ymer-factory/$$stack:1 -f $$file infra/factory || exit 1; \
 	done
 
 test: ## Run backend, collab and frontend tests

@@ -75,6 +75,11 @@ class Settings(BaseSettings):
     rate_limit_git_push: int = 20
     # Imports and template uses per user per minute.
     rate_limit_imports: int = 10
+    # Customer portal: ideas sent in per address per hour and per form per day, and
+    # changes (messages, answers, sign-offs) per address per minute.
+    rate_limit_intake: int = 5
+    rate_limit_intake_daily: int = 100
+    rate_limit_portal: int = 30
 
     # Audit events older than this are removed by `flask --app wsgi prune-audit`.
     audit_retention_days: int = 365
@@ -155,6 +160,11 @@ class Settings(BaseSettings):
     factory_modal_dockerfiles: str | None = None
     factory_modal_registry: str | None = None
     factory_command_timeout: int = 300
+    # Stack packs (ymer.factory.packs): more folders of packs, comma separated, and the
+    # ones an admin approved, as key@version=sha256:<digest>, comma separated. A pack in
+    # those folders is loaded only when its exact digest is approved.
+    factory_pack_dirs: str | None = None
+    factory_pack_allow: str | None = None
     # Run builds in the request that starts them (development) instead of in
     # `flask --app wsgi factory-worker`.
     factory_run_inline: bool = False

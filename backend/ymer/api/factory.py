@@ -80,6 +80,7 @@ from ymer.factory.changes import MAX_SEEN_CHARS, change_json, changes_of, text_h
 from ymer.factory.ci import checks_json
 from ymer.factory.document import document_state
 from ymer.factory.lease import give_up_lease
+from ymer.factory.packs import PackError, get_pack
 from ymer.factory.releases import delivery_json
 from ymer.factory.runner import recover, sandbox_for, start_inline
 from ymer.factory.stacks import STACKS, stacks_json
@@ -106,6 +107,7 @@ from ymer.models import (
     ViewType,
 )
 from ymer.permissions import WorkspaceScope
+from ymer.portal import brief_signed, customer_of
 
 factory_bp = Blueprint(
     "factory", __name__, url_prefix="/workspaces/<uuid:workspace_id>/factories/<uuid:page_id>"
@@ -232,6 +234,7 @@ def factory_json(scope: WorkspaceScope, page: Page, project: FactoryProject) -> 
         "approved_at": _iso(project.approved_at),
         "approved_by": person(project.approved_by_id),
         "stack": project.stack,
+        "stack_pack": project.stack_pack,
         "stacks": stacks_json(),
         "architecture": linked(project.architecture_page_id),
         "system_map": linked(project.map_page_id),
@@ -250,6 +253,22 @@ def factory_json(scope: WorkspaceScope, page: Page, project: FactoryProject) -> 
             db_session, scope.workspace, settings_for(current_app), can_edit=scope.is_owner
         ),
         "checks": checks_json(db_session, project, settings_for(current_app)),
+        "customer": _customer_summary(project),
+    }
+
+
+def _customer_summary(project: FactoryProject) -> dict | None:
+    """Whether the factory came from the customer portal, and where the customer is.
+    The conversation itself is at ``/customer``."""
+    customer = customer_of(db_session, project.page_id)
+    if customer is None:
+        return None
+    return {
+        "name": customer.name,
+        "company": customer.company,
+        "status": customer.status,
+        "require_signoff": customer.require_signoff,
+        "brief_signed": brief_signed(customer, project),
     }
 
 
@@ -532,6 +551,9 @@ def approve(workspace_id: uuid.UUID, page_id: uuid.UUID):
             f"{open_count} question{'s are' if open_count != 1 else ' is'} still open. "
             "Answer or dismiss them first, then rewrite the brief if the answers change it."
         )
+    from ymer.api.portal import require_signoff
+
+    require_signoff(project)
     user = current_user()
     content = db_session.get(DocumentContent, project.brief_page_id)
     if content is not None:
@@ -673,6 +695,8 @@ def design_architecture(workspace_id: uuid.UUID, page_id: uuid.UUID):
     mark_dirty(db_session, [tasks_page.id])
 
     project.stack = arch["stack"]
+    # Pin the exact pack, so later builds use it even after a newer version is installed.
+    project.stack_pack = get_pack(arch["stack"]).pin
     project.architecture_page_id = doc.id
     project.map_page_id = map_page.id
     project.tasks_page_id = tasks_page.id
@@ -812,14 +836,17 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         if seen is None:
             raise Conflict(f"You need access to the {key} page to start a build.")
         texts[key] = page_text(seen[0]).strip() if key != "tasks" else ""
-    run = queue_run(
-        db_session,
-        project,
-        title=page.title,
-        brief_text=texts["brief"],
-        architecture_text=texts["architecture"],
-        user_id=current_user().id,
-    )
+    try:
+        run = queue_run(
+            db_session,
+            project,
+            title=page.title,
+            brief_text=texts["brief"],
+            architecture_text=texts["architecture"],
+            user_id=current_user().id,
+        )
+    except PackError as exc:
+        raise Conflict(str(exc)) from exc
     run.context = {**run.context, "sandbox": sandbox.name, "model": chat.model}
     if left is not None:
         run.context = {**run.context, "max_tokens": left}
