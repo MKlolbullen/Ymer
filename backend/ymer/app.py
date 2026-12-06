@@ -35,6 +35,10 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
         MAX_CONTENT_LENGTH=settings.max_upload_bytes + 1024 * 1024,
     )
     app.extensions["ymer_settings"] = settings
+    from ymer.api.live_preview import PreviewDispatcher
+
+    # Requests for a live preview address go to the preview proxy, never to Ymer's routes.
+    app.wsgi_app = PreviewDispatcher(app, app.wsgi_app)  # type: ignore[method-assign]
     if settings.trusted_proxies > 0:
         n = settings.trusted_proxies
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=n, x_proto=n, x_host=n)  # type: ignore[method-assign]

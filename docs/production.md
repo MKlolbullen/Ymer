@@ -73,7 +73,15 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
 - `YMER_AI_PROVIDER=anthropic` and `ANTHROPIC_API_KEY=...` for Claude. Workspace owners
   can also bring their own key in the app.
 - `YMER_FACTORY_SANDBOX=modal` with `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` to run
-  Factory builds for real.
+  Factory builds for real. The apps' own containers (the container check and live
+  previews) then run on Modal too.
+- `YMER_PREVIEW_DOMAIN=apps.example.com` for live previews of built web apps and APIs,
+  each at its own `https://<name>.apps.example.com`. It needs `YMER_DOMAIN` and a
+  wildcard DNS record, `*.apps.example.com`, pointing at this server. Caddy gets a
+  certificate for each preview address the first time it is opened, and only for
+  addresses Ymer knows. A separate domain (like `example-apps.net`) keeps the apps
+  furthest from Ymer; a subdomain works too, since previews never get Ymer's cookies and
+  Ymer's API needs a CSRF token they cannot read.
 - Alert receivers and backup settings, below.
 
 ### Secrets

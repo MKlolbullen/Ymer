@@ -11,6 +11,7 @@ import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
 import { Checks } from "./Checks";
+import { LivePreviewPanel } from "./LivePreviewPanel";
 import {
   canBuild,
   previewLink,
@@ -19,6 +20,8 @@ import {
   releaseDownloadPath,
   runActive,
   useFactoryMutations,
+  useLivePreview,
+  useLivePreviewActions,
   useReleases,
   type Changes,
   type Factory,
@@ -155,6 +158,29 @@ export function Review({ page, factory: f }: { page: Page; factory: Factory }) {
 }
 
 function Preview({ page, release }: { page: Page; release: FactoryRelease }) {
+  if (release.preview_kind === "live") return <LivePreviewSection page={page} release={release} />;
+  return <StaticPreview page={page} release={release} />;
+}
+
+function LivePreviewSection({ page, release }: { page: Page; release: FactoryRelease }) {
+  const live = useLivePreview(page.workspace_id, page.id, true);
+  const { start, stop } = useLivePreviewActions(page.workspace_id, page.id);
+  const failure = start.error ?? stop.error;
+  return (
+    <LivePreviewPanel
+      release={release.number}
+      preview={live.data}
+      onStart={() => start.mutate(release.number)}
+      onStop={() => stop.mutate()}
+      busy={start.isPending || stop.isPending}
+      error={failure ? errorText(failure, "The preview could not be started.") : null}
+      buttonClass={secondary}
+      quietClass={quiet}
+    />
+  );
+}
+
+function StaticPreview({ page, release }: { page: Page; release: FactoryRelease }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -163,7 +189,7 @@ function Preview({ page, release }: { page: Page; release: FactoryRelease }) {
     setError(null);
     try {
       const link = await previewLink(page.workspace_id, page.id, release.number);
-      setUrl(apiOrigin(link.url));
+      if (link.kind === "static") setUrl(apiOrigin(link.url));
     } catch (e) {
       setError(errorText(e, "The preview could not be opened."));
     } finally {

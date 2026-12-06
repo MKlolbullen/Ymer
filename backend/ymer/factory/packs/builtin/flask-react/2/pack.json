@@ -1,0 +1,57 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "flask-react",
+  "version": 2,
+  "status": "supported",
+  "name": "Web app (Flask + React)",
+  "summary": "A Flask JSON API with SQLite, and a React + TypeScript front end built by Vite.",
+  "good_for": "Multi-user apps with shared data, forms, lists and dashboards.",
+  "languages": "Python 3.12 (Flask, SQLAlchemy), TypeScript (React, Vite)",
+  "kind": "web",
+  "platforms": [
+    "web"
+  ],
+  "test_command": "pytest && npm test",
+  "delivers": "A container image that serves the API and the built front end",
+  "layout": "backend/ (Flask app factory create_app() in backend/app/__init__.py, tests in backend/tests/test_*.py using the Flask test client and SQLite in memory) and frontend/ (React + TypeScript with Vite, calling the API with relative /api/... URLs). The API lives under /api/. create_app also serves the built front end: Flask(__name__, static_folder=<the backend folder>/static, static_url_path=\"\"), with GET / returning index.html when it exists (the container copies the Vite build there), so the whole app answers on one port. Builds run the backend tests; the front end is built when the container image is built.",
+  "sandbox": {
+    "image": "ymer-factory/flask-react:1",
+    "test": "cd backend && python -m pytest -q -p no:cacheprovider"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "preview": "container",
+  "container": {
+    "dockerfile": "Dockerfile",
+    "port": 8000,
+    "path": "/",
+    "ready_seconds": 90
+  },
+  "components": [
+    {
+      "name": "Web UI",
+      "kind": "ui",
+      "detail": "React pages for every feature, talking to the API."
+    },
+    {
+      "name": "API",
+      "kind": "api",
+      "detail": "Flask JSON endpoints that check input and apply the rules."
+    },
+    {
+      "name": "Database",
+      "kind": "database",
+      "detail": "SQLite through SQLAlchemy, with a migration per change."
+    }
+  ]
+}

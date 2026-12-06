@@ -8,6 +8,8 @@ before tagging. If the section is missing or empty, GitHub generates the notes.
 
 ## Unreleased
 
+- **Live previews and container checks:** the checks now build the Dockerfile a web app, API or command-line tool ships with and try it (the server must answer, the tool must run), and a failure blocks the release like any other check. Flask + React and FastAPI releases open as live previews: the app runs in its own container at its own private address, for the team on the factory page and for the customer in the portal, and stops by itself when nobody uses it. Set `YMER_PREVIEW_DOMAIN` (production) or `YMER_FACTORY_PREVIEW_URL` (development).
+
 - **Customer portal:** a public intake form per workspace turns customers' ideas into factories, and each customer follows their project on a private page without a Ymer account: answer the brief's questions, sign the brief off, try and download releases, accept them or ask for changes, and talk to the team. See the README's "Customer portal".
 
 ## [0.1.0] - 2026-11-28

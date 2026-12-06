@@ -47,7 +47,10 @@ STEP_KEYS = ("lint", "build", "test", "smoke")
 CI_PROVIDERS = ("github", "gitlab")
 KINDS = ("web", "cli", "api", "mobile", "desktop", "library", "service")
 STATUSES = ("supported", "experimental")
-PREVIEWS = ("static",)
+# static: a release opens in the browser as it is. container: the app's container image
+# is started and served at its own address (see ymer.factory.previews).
+PREVIEWS = ("static", "container")
+CONTAINER_KEYS = {"dockerfile", "port", "path", "args", "ready_seconds"}
 # The programs a pack's test command may start. The sandbox has no network and runs as
 # nobody, so this is about keeping manifests reviewable, not about containment.
 PROGRAMS = frozenset(
@@ -90,6 +93,9 @@ class Pack:
     platforms: tuple[str, ...]
     status: str
     preview: str | None
+    # How the delivered container is built and tried (None when the stack ships none):
+    # {dockerfile, port, path, ready_seconds} for a server, {dockerfile, args} for a tool.
+    container: Mapping[str, Any] | None
     builtin: bool
     components: tuple[tuple[str, str, str], ...]
     keywords: tuple[str, ...]
@@ -176,6 +182,8 @@ class Pack:
             "kind": self.kind,
             "platforms": list(self.platforms),
             "status": self.status,
+            "preview": self.preview,
+            "container": dict(self.container) if self.container else None,
             "builtin": self.builtin,
         }
 
@@ -276,6 +284,45 @@ def check_command(command: Any) -> str:
     return command
 
 
+def check_container(container: Any, deliver: Any) -> dict | None:
+    """The ``container`` section: which Dockerfile the app ships, and how to try it.
+
+    A server names the ``port`` it listens on (and optionally the ``path`` to open and how
+    many ``ready_seconds`` it may take to answer); a tool names the ``args`` a smoke run
+    passes (like ``["--help"]``). Exactly one of the two."""
+    if container is None:
+        return None
+    if not isinstance(container, dict) or set(container) - CONTAINER_KEYS:
+        raise PackError(f"container may hold {', '.join(sorted(CONTAINER_KEYS))}.")
+    dockerfile = safe_dest(container.get("dockerfile", "Dockerfile"), "container.dockerfile")
+    delivered = (deliver or {}).get("files", {}) if isinstance(deliver, dict) else {}
+    if dockerfile not in delivered:
+        raise PackError(f"container.dockerfile ({dockerfile}) must be one of deliver.files.")
+    out: dict[str, Any] = {"dockerfile": dockerfile}
+    port, args = container.get("port"), container.get("args")
+    if (port is None) == (args is None):
+        raise PackError("container needs either a port (a server) or args (a tool).")
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise PackError("container.port must be a port number.")
+        path = container.get("path", "/")
+        if not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9._~/-]{0,200}", path):
+            raise PackError("container.path must be a plain path starting with /.")
+        ready = container.get("ready_seconds", 60)
+        if isinstance(ready, bool) or not isinstance(ready, int) or not 5 <= ready <= 600:
+            raise PackError("container.ready_seconds must be 5 to 600.")
+        out |= {"port": port, "path": path, "ready_seconds": ready}
+    else:
+        if (
+            not isinstance(args, list)
+            or len(args) > 10
+            or not all(isinstance(a, str) and 0 < len(a) <= 100 for a in args)
+        ):
+            raise PackError("container.args must be a short list of words.")
+        out["args"] = list(args)
+    return out
+
+
 def _text(m: Mapping, key: str) -> str:
     value = m.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -327,6 +374,9 @@ def load_pack(folder: Path, *, builtin: bool = False) -> Pack:
     preview = m.get("preview")
     if preview is not None and preview not in PREVIEWS:
         raise PackError(f"preview must be one of {', '.join(PREVIEWS)}.")
+    container = check_container(m.get("container"), m.get("deliver"))
+    if preview == "container" and (container is None or "port" not in container):
+        raise PackError("preview container needs a container with a port.")
 
     texts = {k: _text(m, k) for k in TEXT_LIMITS}
     sandbox = m.get("sandbox")
@@ -397,6 +447,7 @@ def load_pack(folder: Path, *, builtin: bool = False) -> Pack:
         platforms=tuple(platforms),
         status=status,
         preview=preview,
+        container=container,
         builtin=builtin,
         components=tuple((c["name"], c["kind"], c["detail"]) for c in components),
         keywords=tuple(k.lower() for k in keywords),

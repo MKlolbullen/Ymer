@@ -17,6 +17,7 @@ from ymer.api.factory_ci import ci_bp
 from ymer.api.factory_deliver import deliver_bp, preview_bp
 from ymer.api.files import files_bp
 from ymer.api.health import health_bp
+from ymer.api.live_preview import host_bp as preview_host_bp
 from ymer.api.pages import pages_bp
 from ymer.api.polish import polish_bp
 from ymer.api.portal import customer_bp, portal_admin_bp, public_bp
@@ -80,6 +81,7 @@ api_bp.register_blueprint(templates_bp)
 api_bp.register_blueprint(factory_bp)
 api_bp.register_blueprint(deliver_bp)
 api_bp.register_blueprint(preview_bp)
+api_bp.register_blueprint(preview_host_bp)
 api_bp.register_blueprint(changes_bp)
 api_bp.register_blueprint(budget_bp)
 api_bp.register_blueprint(ci_bp)

@@ -234,7 +234,8 @@ def test_checks_run_after_a_build_and_fill_the_history_database(app, client, tea
     latest = checks["latest"]
     assert latest["number"] == 1 and latest["status"] == "passed", latest
     assert latest["trigger"] == "build" and latest["simulated"] is True
-    assert [s["key"] for s in latest["steps"]] == ["lint", "build", "test", "smoke"]
+    # flask-react ships a container: the demo app host "builds" and "runs" it too.
+    assert [s["key"] for s in latest["steps"]] == ["lint", "build", "test", "smoke", "container"]
     assert checks["pass_rate"] == 1.0 and checks["release_blocker"] is None
     with app.app_context():
         page = db_session.get(Page, uuid.UUID(checks["page_id"]))
@@ -280,7 +281,8 @@ def test_failed_checks_block_the_release_and_become_a_fix_task(app, client, team
     data = _build(app, client, team)
     latest = data["checks"]["latest"]
     assert latest["status"] == "failed"
-    assert [s["status"] for s in latest["steps"]] == ["passed", "passed", "passed", "failed"]
+    statuses = [s["status"] for s in latest["steps"]]
+    assert statuses == ["passed", "passed", "passed", "failed", "passed"]
     assert "boom on start" in latest["steps"][3]["output"]
     assert latest["change"]["title"] == "Fix failing checks: Smoke run"
 

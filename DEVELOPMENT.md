@@ -689,11 +689,13 @@ the first release is `released`; building again stays possible.
   release. The factory's `delivery` block shows what is unreleased (`added`, `changed`,
   `removed`), which the Review section lists.
 - **Packaging** (`ymer/factory/package.py`): a delivered release gets `RELEASE.md` (how to
-  run and test it, the notes), a `.gitignore` and, for `python-cli` and `flask-react`, a
-  `Dockerfile` (multi-stage for Flask + React). Fixed templates, not model output, and a
+  run and test it, the notes), a `.gitignore` and, for `python-cli`, `node-cli`,
+  `python-api` and `flask-react`, a `Dockerfile` (multi-stage for Flask + React), which
+  the container check builds and tries (see "Containers and live previews" below). Fixed templates, not model output, and a
   file the build already wrote wins. `GET /releases/<n>/download` returns it as a zip
   under one folder, with stable ordering and timestamps.
-- **Preview** (static web apps with an `index.html`): `POST /releases/<n>/preview`
+- **Preview** (static web apps with an `index.html`; server apps get a live preview,
+  below): `POST /releases/<n>/preview`
   returns a signed link (`itsdangerous`, `YMER_FACTORY_PREVIEW_MINUTES`) under
   `/api/factory-preview/<token>/...`, which serves the release's files without the login
   header, since an iframe cannot send one. Every response carries
@@ -714,14 +716,77 @@ the first release is `released`; building again stays possible.
 
 Assumptions for F4, open to change:
 
-- Ymer writes a Dockerfile but does not build or publish images: that needs network and
-  a Docker daemon with registry credentials, which belongs in the team's CI.
-- Only static web apps preview in the page. Previewing the Flask + React stack would need
-  a running container per preview, which can come with a hosted sandbox.
+- Ymer builds the Dockerfile it delivers (the container check) but does not publish
+  images: that needs registry credentials, which belong in the team's CI (or in the
+  one-step deploy to come).
 - A push runs in the request (up to two minutes). Tokens are never stored, so each push
   asks for one; a stored deploy key per factory could come later.
 - Releases store a full copy of the files in Postgres (JSONB). That is fine for apps of a
   few hundred files; large apps would move to object storage.
+
+### Containers and live previews
+
+Code: `ymer/factory/apps/` (where apps' own containers run), `ymer/factory/container.py`
+(the check), `ymer/factory/previews.py` (previews), `ymer/api/live_preview.py` (the
+proxy). Table `factory_previews` (migration 0023).
+
+- **App host** (`YMER_FACTORY_APPS`, `auto` follows `YMER_FACTORY_SANDBOX`): `docker`
+  runs the `docker` CLI (it honours `DOCKER_HOST`, so apps can run on another machine),
+  `modal` builds the image with `Image.from_dockerfile` and runs it in a Modal Sandbox
+  behind an encrypted tunnel, `fake` runs nothing. Separate from the build sandbox: an
+  image build may use the network (`YMER_FACTORY_IMAGE_NETWORK=default`, or `none`), and
+  a preview keeps running. Running apps get memory, CPU and process limits
+  (`YMER_FACTORY_APP_MEMORY` 512m, `YMER_FACTORY_APP_CPUS` 0.5), no capabilities, no
+  privilege escalation, a label with their end time, and their port published on
+  127.0.0.1 only (`YMER_FACTORY_PREVIEW_PUBLISH_HOST`, or `YMER_FACTORY_PREVIEW_NETWORK`
+  to join a Docker network instead).
+- **Container check**: stacks whose pack has a `container` section (packs v2 of
+  `python-cli`, `node-cli`, `python-api`, `flask-react`) get a fifth check, "Container",
+  after the four sandbox steps. It builds the image from the app's files plus the pack's
+  delivery files (exactly what a release ships), then waits for a server to answer HTTP
+  below 500 on its port (`python-api` at `/docs`, `flask-react` at `/`), or runs a tool
+  with `--help`. A failure blocks the release and becomes a fix task like any other
+  check; a host that is off or broken marks the step "skipped" and does not block. The
+  image is tagged by the files and the pack digest, so a preview of the same files
+  reuses it. Factories pinned to v1 packs keep four checks until their architecture is
+  designed again.
+- **Live previews**: `POST /releases/<n>/preview` answers `{kind: "live", preview}` for
+  those stacks (`{kind: "static", url}` stays for static web apps). The factory worker
+  builds or reuses the image, starts it and waits for it to answer, in a thread of its
+  own so a preview never waits behind a build (`flask factory-worker`; with
+  `YMER_FACTORY_RUN_INLINE` a request thread). `GET /preview` follows it (the frontend
+  polls every 2 s while it starts); `DELETE /preview` stops it (editor). The portal has
+  the same for the customer: `POST /api/portal/<secret>/releases/<n>/preview` and
+  `GET /api/portal/<secret>/preview`.
+- **Addresses**: one per factory, `YMER_FACTORY_PREVIEW_URL` with `*` replaced by a
+  20-character name derived from the factory id and the server secret (so the address,
+  and its TLS certificate, stay the same across releases). `YMER_PREVIEW_DOMAIN=x` is
+  short for `https://*.x`. In development `http://*.preview.localhost:5000` works with no
+  DNS: browsers send `*.localhost` to this machine.
+- **The proxy**: a WSGI middleware in front of Flask sends every request whose Host is a
+  preview address to `live_preview.serve`; Ymer's own routes are never reachable there.
+  The link the API returns carries `?ymer_preview_token=` (signed; a team member's token
+  checks viewer access to the factory on use, a customer's checks that their private link
+  is still the one it was made with). The proxy swaps it for an HttpOnly cookie for that
+  address only (`SameSite=None; Secure; Partitioned` over HTTPS so it also works in
+  Ymer's frame), redirects to the clean address, strips the cookie before forwarding,
+  and streams the answer. A starting preview shows a page that reloads itself; a stopped
+  one says so. WebSockets are not forwarded. `GET /api/factory-preview-host?domain=`
+  answers 200 only for known preview names (Caddy's on-demand TLS `ask`).
+- **Lifetime**: a newer release's preview replaces the running one once it answers.
+  Previews stop after `YMER_FACTORY_PREVIEW_IDLE_MINUTES` (30) without a visit, after
+  `YMER_FACTORY_PREVIEW_MAX_MINUTES` (240) in all, and the least recently visited stops
+  when more than `YMER_FACTORY_PREVIEW_MAX` (5) run. The worker also removes preview
+  containers it does not know and fails previews whose worker vanished mid-start.
+- **Mobile and desktop packs** have no live preview yet. A sensible one for `expo-mobile`
+  is the Expo web export of the same code (react-native-web) served like a static app;
+  it needs those packages in the sandbox image. `electron-desktop` apps need a desktop:
+  customers download the release or the installers its CI builds.
+- **Tests**: `tests/test_factory_previews.py` (a stand-in app host and a real HTTP server
+  as the app); `pytest -m live -k docker` builds and runs each stack's container for
+  real and opens the Flask + React and FastAPI previews through the proxy
+  (`YMER_TEST_IMAGE_NETWORK=host` where the internet is only reachable through a proxy on
+  the machine).
 
 ### Stage F5: iterating on a built app
 
