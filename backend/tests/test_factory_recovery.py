@@ -508,3 +508,90 @@ def test_a_worker_never_runs_a_build_it_does_not_hold(app, client, team):
             )
             db_session.remove()
         assert _events(app, run_id) == []  # it never started
+
+
+class NoSandbox:
+    """A sandbox a worker that does not hold the run must never touch."""
+
+    def run(self, *args, **kwargs):
+        raise AssertionError("ran a command for a run this worker does not hold")
+
+
+def _queued_checks(app, client, team) -> uuid.UUID:
+    _planned(client, team)
+    _start(client, team)
+    assert work_once(app) is True  # the build passes and its checks pass
+    resp = client.post(f"{team.url}/checks", headers=team.editor.headers)
+    assert resp.status_code == 202, resp.get_json()
+    with app.app_context():
+        ci_id = claim_next_ci(db_session)
+        assert ci_id is not None
+        db_session.remove()
+    return ci_id
+
+
+def test_a_worker_never_runs_checks_it_does_not_hold(app, client, team):
+    from ymer.factory.ci import execute_ci
+    from ymer.factory.lease import WORKER_ID
+
+    ci_id = _queued_checks(app, client, team)
+    for owner in (None, "other-host:1:abcd"):
+        with SessionLocal() as session:
+            session.execute(
+                update(FactoryCiRun)
+                .where(FactoryCiRun.id == ci_id)
+                .values(lease_owner=owner, lease_token=FactoryCiRun.lease_token + 1)
+            )
+            session.commit()
+            before = session.get(FactoryCiRun, ci_id)
+            status, steps, summary = before.status, list(before.steps), before.summary
+            history = session.scalar(select(func.count()).select_from(FactoryCiRun))
+        assert owner != WORKER_ID
+        with app.app_context():
+            fix = execute_ci(db_session, ci_id, sandbox=NoSandbox(), settings=settings_for(app))
+            db_session.remove()
+        assert fix is None
+        with SessionLocal() as session:
+            after = session.get(FactoryCiRun, ci_id)
+            assert (after.status, after.steps, after.summary) == (status, steps, summary)
+            assert after.status == "running"
+            assert session.scalar(select(func.count()).select_from(FactoryCiRun)) == history
+
+
+def test_a_build_dispatched_twice_in_one_process_runs_once(app, client, team):
+    """Threads of one process share its worker name, so the lease alone cannot stop a
+    second thread from running a build or checks the first is already running."""
+    from ymer.factory.build import execute_run
+    from ymer.factory.lease import executing_here
+
+    _planned(client, team)
+    run_id = _start(client, team)
+    with app.app_context():
+        claim_next_run(db_session)
+        db_session.remove()
+    with executing_here(FactoryRun, run_id) as first:
+        assert first
+        with app.app_context():
+            execute_run(
+                db_session, run_id, chat=None, sandbox=NoSandbox(), settings=settings_for(app)
+            )
+            db_session.remove()
+        assert _events(app, run_id) == []  # the second dispatch did nothing
+    with executing_here(FactoryRun, run_id) as again:
+        assert again  # released when the first one finished
+
+
+def test_checks_dispatched_twice_in_one_process_run_once(app, client, team):
+    from ymer.factory.ci import execute_ci
+    from ymer.factory.lease import executing_here
+
+    ci_id = _queued_checks(app, client, team)
+    with executing_here(FactoryCiRun, ci_id) as first:
+        assert first
+        with app.app_context():
+            fix = execute_ci(db_session, ci_id, sandbox=NoSandbox(), settings=settings_for(app))
+            db_session.remove()
+        assert fix is None
+        with SessionLocal() as session:
+            ci = session.get(FactoryCiRun, ci_id)
+            assert ci.status == "running" and ci.steps == []

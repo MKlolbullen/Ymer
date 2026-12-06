@@ -39,6 +39,7 @@ from ymer.factory.ci_scripts import STEPS, ci_files, step_command
 from ymer.factory.lease import (
     DEFAULT_LEASE_SECONDS,
     LeaseLost,
+    executing_here,
     held_here,
     holding,
     take_lease,
@@ -187,6 +188,15 @@ def execute_ci(
 
     Returns the id of a fix build it queued (auto-fix), or None. Like a build, the checks
     hold the run's lease, and stop quietly if it is taken away."""
+    with executing_here(FactoryCiRun, ci_id) as mine:
+        if not mine:
+            return None  # another thread of this process is running them already
+        return _claim_and_execute_ci(session, ci_id, sandbox=sandbox, settings=settings)
+
+
+def _claim_and_execute_ci(
+    session: Session, ci_id: uuid.UUID, *, sandbox: Sandbox | None, settings: Settings
+) -> uuid.UUID | None:
     ci = session.get(FactoryCiRun, ci_id, populate_existing=True)
     if ci is None or ci.status not in ACTIVE_CI:
         return None

@@ -36,6 +36,7 @@ from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
 from ymer.factory.lease import (
     DEFAULT_LEASE_SECONDS,
     LeaseLost,
+    executing_here,
     held_here,
     holding,
     take_lease,
@@ -504,6 +505,19 @@ def execute_run(
     The build holds the run's lease throughout: if the lease is taken away (the worker
     stalled and recovery gave the run up), the build stops without writing anything more.
     """
+    with executing_here(FactoryRun, run_id) as mine:
+        if mine:  # else another thread of this process is running it already
+            _claim_and_execute_run(session, run_id, chat=chat, sandbox=sandbox, settings=settings)
+
+
+def _claim_and_execute_run(
+    session: Session,
+    run_id: uuid.UUID,
+    *,
+    chat: ChatProvider | None,
+    sandbox: Sandbox | None,
+    settings: Settings,
+) -> None:
     run = session.get(FactoryRun, run_id, populate_existing=True)
     if run is None:
         return

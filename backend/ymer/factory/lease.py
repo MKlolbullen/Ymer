@@ -78,6 +78,30 @@ def held_here(row: Any) -> bool:
     return row.lease_owner == WORKER_ID or (row.lease_owner is None and row.lease_token == 0)
 
 
+_executing: set[tuple[str, uuid.UUID]] = set()
+_executing_lock = threading.Lock()
+
+
+@contextmanager
+def executing_here(model: Any, row_id: uuid.UUID) -> Iterator[bool]:
+    """Let one thread of this process execute a run at a time.
+
+    Every thread in a process shares ``WORKER_ID``, so :func:`held_here` cannot tell two
+    of them apart: if a run is dispatched twice (inline mode starts a thread per run, and
+    recovery may start one again), both would pass it. Yields False to the second."""
+    key = (model.__tablename__, row_id)
+    with _executing_lock:
+        mine = key not in _executing
+        if mine:
+            _executing.add(key)
+    try:
+        yield mine
+    finally:
+        if mine:
+            with _executing_lock:
+                _executing.discard(key)
+
+
 def give_up_lease(row: Any) -> None:
     """Take a run away from whoever holds it (recovery, or a forced stop): the holder's
     next commit fails its fence."""
