@@ -16,6 +16,7 @@ the publish and upstream hosts to an address of that machine Ymer can reach.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -184,7 +185,8 @@ class DockerAppHost:
             raise AppHostError(f"Docker could not start the app: {clip(done.stderr, 2000)}")
         upstream = self.address(name, port)
         if upstream is None:
-            self.stop(name)
+            with contextlib.suppress(AppHostError):
+                self.stop(name)
             raise AppHostError("Docker started the app but did not publish its port.")
         return Started(handle=name, upstream=upstream)
 
@@ -200,7 +202,9 @@ class DockerAppHost:
         return f"http://{self.upstream_host}:{line[0].rsplit(':', 1)[-1]}"
 
     def stop(self, handle: str) -> None:
-        self._docker("rm", "--force", handle, timeout=60)
+        done = self._docker("rm", "--force", handle, timeout=60)
+        if done.returncode != 0 and "No such container" not in (done.stderr or ""):
+            raise AppHostError(f"Docker could not remove {handle}: {clip(done.stderr, 1000)}")
 
     def alive(self, handle: str) -> bool:
         done = self._docker("inspect", "--format", "{{.State.Running}}", handle, timeout=30)

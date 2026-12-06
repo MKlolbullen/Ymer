@@ -29,7 +29,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from html import escape
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from flask import Blueprint, Flask, abort, current_app, request
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
@@ -185,6 +185,19 @@ def _cookie_args(settings: Settings, secure: bool) -> dict:
 # --- forwarding ------------------------------------------------------------------------------
 
 
+def _raw_path(req: Request) -> str:
+    """The path as the browser sent it, still percent-encoded (``req.path`` is decoded,
+    which would turn ``%20`` into a space and ``%2F`` into another path segment)."""
+    raw = req.environ.get("RAW_URI") or req.environ.get("REQUEST_URI")
+    if raw:
+        raw = raw.split("?", 1)[0]
+        if raw.startswith("/"):
+            return raw
+        if "://" in raw:  # an absolute request target
+            return urlsplit(raw).path or "/"
+    return quote(req.path or "/", safe="/:@!$&'()*+,;=-._~")
+
+
 def _forward(req: Request, upstream: str, *, deployed: bool = False) -> Response:
     """Send ``req`` to ``upstream`` and stream the answer back. ``deployed``: a deployed
     app (public, may be indexed) rather than a private preview."""
@@ -198,16 +211,25 @@ def _forward(req: Request, upstream: str, *, deployed: bool = False) -> Response
     body = req.get_data(cache=False) if length or req.headers.get("Transfer-Encoding") else None
     if body is not None and len(body) > MAX_BODY:
         return _page(413, "Too large", "Requests to a preview may be at most 20 MB.")
-    query = urlencode(
-        [(k, v) for k, v in parse_qsl(req.query_string.decode("latin-1"), True) if k != TOKEN_PARAM]
-    )
-    path = (req.path or "/") + (f"?{query}" if query else "")
+    if deployed:
+        # A public app's query and cookies are all its own: pass them on as they came.
+        query = req.query_string.decode("latin-1")
+    else:
+        query = urlencode(
+            [
+                (k, v)
+                for k, v in parse_qsl(req.query_string.decode("latin-1"), True)
+                if k != TOKEN_PARAM
+            ]
+        )
+    path = _raw_path(req) + (f"?{query}" if query else "")
     headers = {k: v for k, v in req.headers.items() if k.lower() not in HOP}
-    cookies = [c.strip() for c in req.headers.get("Cookie", "").split(";") if c.strip()]
-    kept = [c for c in cookies if not c.startswith(f"{COOKIE}=")]
-    headers.pop("Cookie", None)
-    if kept:
-        headers["Cookie"] = "; ".join(kept)
+    if not deployed:
+        cookies = [c.strip() for c in req.headers.get("Cookie", "").split(";") if c.strip()]
+        kept = [c for c in cookies if not c.startswith(f"{COOKIE}=")]
+        headers.pop("Cookie", None)
+        if kept:
+            headers["Cookie"] = "; ".join(kept)
     headers["Host"] = target.netloc
     headers["X-Forwarded-Host"] = req.host
     headers["X-Forwarded-Proto"] = req.scheme

@@ -129,7 +129,13 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
     page, project = _factory(scope, page_id, Role.EDITOR)
     body = parse_body(TargetBody)
     settings = settings_for(current_app)
-    target = deploy.target_for(db_session, project.page_id)
+    # Locked, like request_deploy does, so no deploy is queued between the check that
+    # the app is not deployed and saving the new place.
+    target = db_session.scalars(
+        select(FactoryDeployTarget)
+        .where(FactoryDeployTarget.factory_id == project.page_id)
+        .with_for_update()
+    ).first()
     busy = deploy.live_deployment(db_session, project.page_id) or deploy.in_progress(
         db_session, project.page_id
     )
@@ -141,7 +147,7 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
             host = deploy.check_ssh_host(body.host or "", settings)
             user = deploy.check_ssh_user(body.user or "")
             public_url = deploy.check_public_url(body.public_url)
-            where = ("ssh", host, body.port, user)
+            where = ("ssh", host, body.port, user, body.public_port)
             if body.private_key:
                 secrets.load(body.private_key)
     except ValueError as exc:
@@ -150,12 +156,18 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
         before = (
             ("hosted", target.name)
             if target.kind == DeployKind.HOSTED.value
-            else ("ssh", target.ssh_host, target.ssh_port, target.ssh_user)
+            else (
+                "ssh",
+                target.ssh_host,
+                target.ssh_port,
+                target.ssh_user,
+                target.public_port,
+            )
         )
         if before != where:
             raise Conflict(
                 "The app is deployed (or deploying) where it is now. Take it down first, "
-                "then move it."
+                "then move it (or change its port)."
             )
     if body.kind == DeployKind.HOSTED.value:
         clash = db_session.scalars(

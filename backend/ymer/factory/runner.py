@@ -286,7 +286,41 @@ def deploy_targets_for(app: Flask):
 
 
 def deploy_now(app: Flask, deployment_id: uuid.UUID) -> None:
-    """Deploy one release in this thread (the worker, or a thread in development)."""
+    """Deploy one release in this thread (the worker, or a thread in development), then
+    the one that waited behind it for the same factory, if any."""
+    next_id: uuid.UUID | None = deployment_id
+    seen: set[uuid.UUID] = set()
+    while next_id is not None and next_id not in seen:
+        seen.add(next_id)
+        _deploy_one(app, next_id)
+        next_id = _waiting_after(app, next_id)
+
+
+def _waiting_after(app: Flask, deployment_id: uuid.UUID) -> uuid.UUID | None:
+    from sqlalchemy import select
+
+    from ymer.db import db_session
+    from ymer.models import DeployStatus, FactoryDeployment
+
+    with app.app_context():
+        try:
+            done = db_session.get(FactoryDeployment, deployment_id)
+            if done is None:
+                return None
+            return db_session.scalars(
+                select(FactoryDeployment.id)
+                .where(
+                    FactoryDeployment.factory_id == done.factory_id,
+                    FactoryDeployment.status == DeployStatus.QUEUED.value,
+                )
+                .order_by(FactoryDeployment.created_at)
+                .limit(1)
+            ).first()
+        finally:
+            db_session.remove()
+
+
+def _deploy_one(app: Flask, deployment_id: uuid.UUID) -> None:
     from ymer.db import db_session
     from ymer.factory import deploy
     from ymer.models import DeployStatus, FactoryDeployment
@@ -321,8 +355,9 @@ _last_deploy_check = 0.0
 
 
 def check_deploys(app: Flask, *, force: bool = False) -> None:
-    """Fail deploys whose worker vanished, and look up again where hosted apps answer
-    (at most every REAP_SECONDS unless ``force``)."""
+    """Fail deploys whose worker vanished (and remove what they started), retry failed
+    clean-ups, and look up again where hosted apps answer (at most every REAP_SECONDS
+    unless ``force``)."""
     global _last_deploy_check
     import time
 
@@ -335,7 +370,10 @@ def check_deploys(app: Flask, *, force: bool = False) -> None:
     _last_deploy_check = time.monotonic()
     with app.app_context():
         try:
-            deploy.fail_stale(db_session, settings_for(app))
+            targets = deploy_targets_for(app)
+            lost = deploy.fail_stale(db_session, settings_for(app))
+            deploy.clean_failed(db_session, lost, targets)
+            deploy.retry_cleanups(db_session, targets)
             refresh_upstreams(db_session, apphost_for(app))
         except Exception:  # noqa: BLE001
             log.exception("Checking Factory deploys failed")
@@ -354,6 +392,9 @@ def work_deploys_once(app: Flask) -> bool:
     with app.app_context():
         try:
             deployment_id = deploy.claim_next(db_session)
+        except Exception:  # noqa: BLE001 - a database hiccup must not end the deploy thread
+            log.exception("Claiming a Factory deploy failed")
+            deployment_id = None
         finally:
             db_session.remove()
     if deployment_id is None:

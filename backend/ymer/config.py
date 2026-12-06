@@ -250,6 +250,10 @@ class Settings(BaseSettings):
     # servers on the same network as Ymer; it lets editors reach internal machines).
     factory_deploy_timeout: int = Field(default=1200, ge=60)
     factory_deploy_ssh_allow_private: bool = False
+    # A secret deploy keys were saved with before a rotation (the old
+    # YMER_AI_CREDENTIAL_SECRET, or the old YMER_SECRET_KEY when that was unset). Keys are
+    # read with it and saved again with the current secret (`flask deploy-rekey`).
+    deploy_secret_previous: str | None = None
     # Checks (CI) on built apps: lint, tests, build and a smoke run in the sandbox after
     # every passed build. With the gate on, a release needs the checks to have passed on
     # exactly the files it ships.

@@ -42,7 +42,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from ymer.config import Settings
 from ymer.factory.packs import Pack, PackError, pack_for
@@ -261,6 +261,9 @@ class Job:
     mode: str  # "static" or "container"
     app_title: str
     settings: Settings
+    # Called while deploying, as soon as each is known (see ``execute``).
+    pin_host_key: Callable[[str], None] = lambda key: None
+    started: Callable[[str], None] = lambda handle: None
 
 
 @dataclass
@@ -273,6 +276,8 @@ class Outcome:
     simulated: bool = False
     # Target settings learned while deploying (the SSH host key pinned on first use).
     pinned_host_key: str | None = None
+    # The port the app listens on in its container (to find it again after a reboot).
+    app_port: int | None = None
 
 
 class Target(Protocol):
@@ -380,9 +385,20 @@ def request_deploy(
     *,
     user_id: uuid.UUID | None = None,
     customer_id: uuid.UUID | None = None,
-) -> tuple[FactoryDeployment, bool]:
-    """Queue a deploy of ``release`` to ``target``. Returns (deployment, queued): one
-    already queued or deploying for the factory is returned as it is (queued False)."""
+    only_if_newer: bool = False,
+) -> tuple[FactoryDeployment | None, bool]:
+    """Queue a deploy of ``release`` to ``target``. Returns (deployment, queued).
+
+    One deploy runs at a time per factory, and at most one more waits behind it:
+
+    - the same release already queued or deploying is returned as it is (queued False);
+    - a deploy of another release while one runs waits behind it, and takes the place of
+      a queued one (the newest request wins);
+    - ``only_if_newer`` (a customer's acceptance) queues nothing when the release is not
+      newer than the one live or on its way, and returns (None, False).
+
+    The checks run with the factory's target row locked, so requests at the same moment
+    see each other's rows."""
     problem = target_problem(target, settings)
     if problem:
         raise DeployError(problem)
@@ -391,15 +407,42 @@ def request_deploy(
             "This kind of app is not deployed to a server. Download it, or push it to a "
             "git repository."
         )
-    # Lock the factory's target row, so two requests at once queue one deploy.
     session.scalars(
         select(FactoryDeployTarget)
         .where(FactoryDeployTarget.factory_id == release.factory_id)
         .with_for_update()
     ).first()
-    running = in_progress(session, release.factory_id)
-    if running is not None:
-        return running, False
+    rows = session.scalars(
+        select(FactoryDeployment)
+        .where(
+            FactoryDeployment.factory_id == release.factory_id,
+            FactoryDeployment.status.in_(IN_PROGRESS),
+        )
+        .order_by(FactoryDeployment.created_at)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    if only_if_newer:
+        live = live_deployment(session, release.factory_id)
+        others = [*rows, *([live] if live else [])]
+        numbers = [
+            r.number
+            for r in (session.get(FactoryRelease, d.release_id) for d in others)
+            if r is not None
+        ]
+        if numbers and max(numbers) >= release.number:
+            return None, False
+    for row in rows:
+        if row.release_id == release.id:
+            return row, False
+    waiting = next((r for r in rows if r.status == DeployStatus.QUEUED.value), None)
+    if waiting is not None:
+        waiting.release_id = release.id
+        waiting.kind = target.kind
+        waiting.name = target.name if target.kind == DeployKind.HOSTED.value else None
+        waiting.started_by_id, waiting.customer_id = user_id, customer_id
+        session.flush()
+        return waiting, True
     row = FactoryDeployment(
         factory_id=release.factory_id,
         release_id=release.id,
@@ -417,10 +460,26 @@ def request_deploy(
 # --- running one ---------------------------------------------------------------------------
 
 
+def _busy(factory_id) -> object:
+    """A deploy of the same factory is running (a queued one waits for it)."""
+    other = aliased(FactoryDeployment)
+    return (
+        select(other.id)
+        .where(
+            other.factory_id == factory_id,
+            other.status == DeployStatus.DEPLOYING.value,
+        )
+        .exists()
+    )
+
+
 def claim_next(session: Session) -> uuid.UUID | None:
     row = session.scalars(
         select(FactoryDeployment)
-        .where(FactoryDeployment.status == DeployStatus.QUEUED.value)
+        .where(
+            FactoryDeployment.status == DeployStatus.QUEUED.value,
+            ~_busy(FactoryDeployment.factory_id),
+        )
         .order_by(FactoryDeployment.created_at)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -439,6 +498,7 @@ def claim(session: Session, deployment_id: uuid.UUID) -> bool:
         .where(
             FactoryDeployment.id == deployment_id,
             FactoryDeployment.status == DeployStatus.QUEUED.value,
+            ~_busy(FactoryDeployment.factory_id),
         )
         .with_for_update(skip_locked=True)
     ).first()
@@ -456,6 +516,13 @@ def _append(row: FactoryDeployment, text: str) -> None:
         row.log = f"{row.log or ''}\n{text}".strip()[-LOG_LIMIT:]
 
 
+def _still_ours(session: Session, row: FactoryDeployment, claimed_at: datetime | None) -> bool:
+    """Lock the row again and check this worker still holds the claim it made: a person
+    may have taken the app down meanwhile, or ``fail_stale`` given up on it."""
+    session.refresh(row, with_for_update=True)
+    return row.status == DeployStatus.DEPLOYING.value and row.claimed_at == claimed_at
+
+
 def execute(
     session: Session,
     deployment_id: uuid.UUID,
@@ -470,8 +537,12 @@ def execute(
         if not claim(session, deployment_id):
             return
         session.refresh(row)
+    claimed_at = row.claimed_at
 
     def fail(message: str) -> None:
+        if not _still_ours(session, row, claimed_at):
+            session.commit()
+            return
         row.error = message
         row.status, row.stopped_at, row.stop_reason = DeployStatus.FAILED.value, now(), "failed"
         session.commit()
@@ -488,6 +559,22 @@ def execute(
     if mode is None:
         return fail("This kind of app is not deployed to a server.")
     page = session.get(Page, row.factory_id)
+
+    def say(text: str) -> None:
+        _append(row, text)
+        session.commit()
+
+    def pin_host_key(key: str) -> None:
+        # Kept as soon as the connection succeeds, whether or not the deploy does.
+        if not target.ssh_host_key:
+            target.ssh_host_key = key
+            session.commit()
+
+    def started(handle: str) -> None:
+        # Kept at once, so a deploy that dies later still knows what to clean up.
+        row.handle = handle
+        session.commit()
+
     job = Job(
         deployment=row,
         target=target,
@@ -496,12 +583,9 @@ def execute(
         mode=mode,
         app_title=(page.title if page else None) or "App",
         settings=settings,
+        pin_host_key=pin_host_key,
+        started=started,
     )
-
-    def say(text: str) -> None:
-        _append(row, text)
-        session.commit()
-
     try:
         outcome = targets(row.kind).deploy(job, say)
     except DeployError as exc:
@@ -510,44 +594,138 @@ def execute(
         log.exception("Factory deploy %s crashed", deployment_id)
         _append(row, f"{exc.__class__.__name__}: {clip(str(exc), 2000)}")
         return fail("The deploy crashed. Its log is below; the server log has the details.")
-    row.url, row.handle, row.upstream = outcome.url, outcome.handle, outcome.upstream
-    row.image, row.static, row.simulated = outcome.image, outcome.static, outcome.simulated
     if outcome.pinned_host_key and not target.ssh_host_key:
         target.ssh_host_key = outcome.pinned_host_key
+    if not _still_ours(session, row, claimed_at):
+        revived = (
+            row.status == DeployStatus.FAILED.value
+            and row.stop_reason == "worker lost"
+            and not session.scalar(select(_busy(row.factory_id)))
+        )
+        if not revived:
+            _abandon(session, row, outcome, target, targets)
+            return
+        # Given up on as stale, yet it finished and nothing newer runs: it is live.
+        _append(row, "The deploy finished after it was given up on, so it is live after all.")
+        row.error = row.stopped_at = row.stop_reason = None
+    row.url, row.handle, row.upstream = outcome.url, outcome.handle, outcome.upstream
+    row.image, row.static, row.simulated = outcome.image, outcome.static, outcome.simulated
+    row.app_port = outcome.app_port
     moment = now()
     row.status, row.live_at = DeployStatus.LIVE.value, moment
     previous = session.scalars(
-        select(FactoryDeployment).where(
+        select(FactoryDeployment)
+        .where(
             FactoryDeployment.factory_id == row.factory_id,
             FactoryDeployment.status == DeployStatus.LIVE.value,
             FactoryDeployment.id != row.id,
         )
+        .with_for_update()
     ).all()
     for old in previous:
         old.status, old.stopped_at, old.stop_reason = (
             DeployStatus.REPLACED.value,
             moment,
-            "replaced",
+            CLEANUP_PENDING,
         )
     session.commit()
     for old in previous:
-        try:
-            targets(old.kind).retire(old, target)
-        except Exception:  # noqa: BLE001 - the new one is live; a leftover is logged
-            log.warning("Could not clean up deployment %s", old.id, exc_info=True)
+        _retire(session, old, target, targets)
+
+
+CLEANUP_PENDING = "replaced, cleaning up"
+
+
+def _retire(
+    session: Session,
+    old: FactoryDeployment,
+    target: FactoryDeployTarget,
+    targets: TargetFactory,
+) -> bool:
+    """Clean up after a replaced deployment. One that fails keeps ``CLEANUP_PENDING`` as
+    its reason, and ``retry_cleanups`` tries it again."""
+    try:
+        targets(old.kind).retire(old, target)
+    except Exception:  # noqa: BLE001 - the new one is live; the leftover is tried again
+        log.warning("Could not clean up deployment %s", old.id, exc_info=True)
+        return False
+    old.stop_reason = "replaced"
+    session.commit()
+    return True
+
+
+def retry_cleanups(session: Session, targets: TargetFactory) -> int:
+    """Clean up replaced deployments whose clean-up failed before. Returns how many."""
+    rows = session.scalars(
+        select(FactoryDeployment).where(
+            FactoryDeployment.status == DeployStatus.REPLACED.value,
+            FactoryDeployment.stop_reason == CLEANUP_PENDING,
+        )
+    ).all()
+    done = 0
+    for old in rows:
+        target = session.get(FactoryDeployTarget, old.factory_id)
+        if target is None:
+            old.stop_reason = "replaced"
+            session.commit()
+            continue
+        done += _retire(session, old, target, targets)
+    return done
+
+
+def _abandon(
+    session: Session,
+    row: FactoryDeployment,
+    outcome: Outcome,
+    target: FactoryDeployTarget,
+    targets: TargetFactory,
+) -> None:
+    """A deploy finished after it stopped being wanted (taken down, or given up on as
+    stale). Nothing in the database changes but its log; what it started is taken down,
+    so the app is not served without a live row behind it."""
+    stray = FactoryDeployment(
+        factory_id=row.factory_id,
+        release_id=row.release_id,
+        kind=row.kind,
+        status=row.status,
+        handle=outcome.handle,
+        upstream=outcome.upstream,
+        static=outcome.static,
+        simulated=outcome.simulated,
+    )
+    _append(
+        row,
+        "The deploy finished after it was stopped, so what it started was taken down again.",
+    )
+    session.commit()
+    if row.kind == DeployKind.SSH.value and session.scalar(select(_busy(row.factory_id))):
+        return  # a newer deploy is replacing the container on the server right now
+    try:
+        targets(row.kind).take_down(stray, target)
+    except Exception:  # noqa: BLE001
+        log.warning("Could not take down abandoned deployment %s", row.id, exc_info=True)
+        _append(row, "Taking it down failed; take the app down from Ymer to retry.")
+        session.commit()
 
 
 def take_down(
     session: Session, factory_id: uuid.UUID, targets: TargetFactory, reason: str = "stopped"
 ) -> list[FactoryDeployment]:
-    """Stop the factory's live deployment and cancel a queued one. A deploy already
-    running finishes, then sees it is no longer wanted only if a person deploys again."""
-    target = session.get(FactoryDeployTarget, factory_id)
+    """Stop the factory's live deployment and cancel queued and running ones. A deploy
+    that is running when it is cancelled takes down what it started once it finishes."""
+    target = session.scalars(
+        select(FactoryDeployTarget)
+        .where(FactoryDeployTarget.factory_id == factory_id)
+        .with_for_update()
+    ).first()
     rows = session.scalars(
-        select(FactoryDeployment).where(
+        select(FactoryDeployment)
+        .where(
             FactoryDeployment.factory_id == factory_id,
-            FactoryDeployment.status.in_((DeployStatus.QUEUED.value, DeployStatus.LIVE.value)),
+            FactoryDeployment.status.in_((*IN_PROGRESS, DeployStatus.LIVE.value)),
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
     moment = now()
     for row in rows:
@@ -561,17 +739,20 @@ def take_down(
     return list(rows)
 
 
-def fail_stale(session: Session, settings: Settings) -> int:
-    """Deploys whose worker vanished (deploying far longer than any deploy may take)."""
+def fail_stale(session: Session, settings: Settings) -> list[FactoryDeployment]:
+    """Deploys whose worker vanished (deploying far longer than any deploy may take).
+    Returns them, so the caller can take down what they started."""
     from datetime import timedelta
 
     limit = max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 600
     stale = now() - timedelta(seconds=limit)
     rows = session.scalars(
-        select(FactoryDeployment).where(
+        select(FactoryDeployment)
+        .where(
             FactoryDeployment.status == DeployStatus.DEPLOYING.value,
             FactoryDeployment.claimed_at < stale,
         )
+        .with_for_update(skip_locked=True)
     ).all()
     for row in rows:
         row.error = "The worker deploying this stopped responding. Deploy again."
@@ -579,7 +760,23 @@ def fail_stale(session: Session, settings: Settings) -> int:
         row.stop_reason = "worker lost"
     if rows:
         session.commit()
-    return len(rows)
+    return list(rows)
+
+
+def clean_failed(session: Session, rows: list[FactoryDeployment], targets: TargetFactory) -> None:
+    """Remove hosted containers that failed deploys left behind (their handle is known
+    as soon as they start). An SSH deploy's container has the live app's name, so it is
+    left for the next deploy to replace."""
+    for row in rows:
+        if row.kind != DeployKind.HOSTED.value or not row.handle:
+            continue
+        target = session.get(FactoryDeployTarget, row.factory_id)
+        if target is None:
+            continue
+        try:
+            targets(row.kind).take_down(row, target)
+        except Exception:  # noqa: BLE001
+            log.warning("Could not remove what deployment %s left", row.id, exc_info=True)
 
 
 # --- showing one ---------------------------------------------------------------------------

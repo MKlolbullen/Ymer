@@ -199,6 +199,16 @@ def test_a_static_app_is_hosted_from_its_files(app, client, team):
     assert visitor.get("/missing.js", base_url=base).status_code == 404
     assert visitor.post("/", base_url=base).status_code == 405
     assert visitor.get("/../../etc/passwd", base_url=base).data == page.data
+    # A folder with its own index.html is redirected to its slash form, so its relative
+    # links resolve inside it.
+    from ymer.models import FactoryRelease
+
+    release = db_session.get(FactoryRelease, db_session.query(FactoryDeployment).one().release_id)
+    release.files = {**release.files, "docs/index.html": "<p>docs</p>"}
+    db_session.commit()
+    moved = visitor.get("/docs?a=1", base_url=base)
+    assert moved.status_code == 301 and moved.headers["Location"].endswith("/docs/?a=1")
+    assert visitor.get("/docs/", base_url=base).data == b"<p>docs</p>"
 
     # Caddy's on-demand TLS gets certificates for live names only.
     ask = "/api/factory-preview-host?domain="
@@ -239,6 +249,11 @@ def test_a_server_app_is_hosted_in_its_container(app, client, team, echo, monkey
     data = visitor.get("/docs?x=1", base_url=base).get_json()
     assert data["path"] == "/docs?x=1" and data["forwarded_host"] == "orders-api.app.test"
     assert visitor.post("/api/items", json={"a": 1}, base_url=base).get_json()["body"] == '{"a": 1}'
+    # The app's own path encoding, query and cookies reach it as they came.
+    data = visitor.get("/files/a%20b%2Fc?ymer_preview_token=order-1", base_url=base).get_json()
+    assert data["path"] == "/files/a%20b%2Fc?ymer_preview_token=order-1"
+    visitor.set_cookie("ymer_preview", "app-owned", domain="orders-api.app.test")
+    assert "ymer_preview=app-owned" in visitor.get("/", base_url=base).get_json()["cookie"]
 
     # Release 2 replaces it once it answers; the old container is removed.
     client.post(f"{team.url}/releases/2/deploy", headers=h)
@@ -462,6 +477,186 @@ def test_ssh_failures_say_what_to_do(app, client, team):
         f"{team.url}/deploy/target", json=body | {"forget_host_key": True}, headers=h
     ).get_json()
     assert state["target"]["host_key"] is None
+
+
+def _ssh_target(client, team, **more):
+    body = {"kind": "ssh", "host": "8.8.8.8", "user": "deploy", **more}
+    resp = client.put(f"{team.url}/deploy/target", json=body, headers=team.editor.headers)
+    assert resp.status_code == 200, resp.get_json()
+    return db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+
+
+def test_the_host_key_is_pinned_even_when_the_deploy_fails(app, client, team):
+    server = FakeServer()
+    server.build_fails = True
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    target = db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+    assert target.ssh_host_key == FakeRemote.host_key
+
+
+class BrokenServer(FakeServer):
+    """A server where one command times out (raises) or fails."""
+
+    def __init__(self, raises: str = "", fails: str = "") -> None:
+        super().__init__()
+        self.running = True
+        self.raises, self.fails = raises, fails
+
+    def answer(self, command):
+        if self.raises and command.startswith(self.raises):
+            raise deploy.DeployError("A command on the server took longer than 120s.")
+        if self.fails and command.startswith(self.fails):
+            return 1, "port is already allocated"
+        return super().answer(command)
+
+
+def test_ssh_brings_the_previous_release_back_when_cutover_raises(app, client, team):
+    server = BrokenServer(raises="docker run")
+    _ssh(app, server)
+    _released(app, client, team)
+    container, _repo, _volume = names(_ssh_target(client, team))
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    row = db_session.query(FactoryDeployment).one()
+    assert row.status == "failed" and "running again" in row.error
+    assert f"docker rename {container}-previous {container}" in server.commands
+    assert server.commands[-1] == f"docker start {container}"
+
+
+def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _ssh(app, server)
+    _released(app, client, team)
+    container, _repo, _volume = names(_ssh_target(client, team))
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    row = db_session.query(FactoryDeployment).one()
+    assert "failed too" in row.error and f"kept on the server as {container}" in row.error
+
+
+def test_ssh_without_tunnels_asks_with_curl_on_the_server(app, client, team, monkeypatch):
+    class NoTunnels(FakeServer):
+        probe = "200"
+
+        def answer(self, command):
+            if command.startswith("if command -v curl"):
+                return 0, self.probe
+            return super().answer(command)
+
+    server = NoTunnels()
+
+    def refuse(self, port, path, *, timeout=10):
+        raise deploy.DeployError("no tunnels")
+
+    monkeypatch.setattr(FakeRemote, "http_status", refuse)
+    monkeypatch.setattr(ssh_module, "time", FakeClock())
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    assert client.get(f"{team.url}/deploy", headers=h).get_json()["live"]["release_number"] == 1
+
+    # A server with neither curl nor wget cannot vouch for the app: it is not promoted.
+    server.probe = "no-client"
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["release_number"] == 1
+    assert "AllowTcpForwarding" in state["history"][0]["log"] + state["history"][0]["error"]
+
+
+def test_deploys_wait_their_turn_and_take_down_cancels_them(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    first = client.post(f"{team.url}/releases/1/deploy", headers=h).get_json()["deploying"]
+    # Another release while one is queued takes its place.
+    second = client.post(f"{team.url}/releases/2/deploy", headers=h)
+    assert second.status_code == 202 and second.get_json()["deploying"]["id"] == first["id"]
+    assert second.get_json()["deploying"]["release_number"] == 2
+    # Once one runs, another waits behind it and is not claimed meanwhile.
+    running = deploy.claim_next(db_session)
+    behind = client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert behind.status_code == 202 and behind.get_json()["deploying"]["id"] != str(running)
+    assert deploy.claim_next(db_session) is None
+
+    # Taking the app down while it builds cancels both; the running one, when it
+    # finishes, takes down what it started instead of going live.
+    from ymer.factory.runner import deploy_targets_for
+
+    targets = deploy_targets_for(app)
+    factory_id = uuid.UUID(team.factory["id"])
+
+    class TakenDownMeanwhile(FakeServer):
+        def answer(self, command):
+            if command.startswith("docker build"):
+                deploy.take_down(db_session, factory_id, targets)
+            return super().answer(command)
+
+    server.__class__ = TakenDownMeanwhile
+    deploy.execute(db_session, running, targets, app.extensions["ymer_settings"])
+    rows = db_session.query(FactoryDeployment).all()
+    assert {r.status for r in rows} == {"stopped"}
+    assert server.commands[-1].startswith("docker rm -f ymer-")
+    assert "taken down again" in db_session.get(FactoryDeployment, running).log
+
+
+def test_a_stale_deploy_that_finishes_still_goes_live(app, client, team):
+    from ymer.factory.runner import deploy_targets_for
+
+    class GivenUpMeanwhile(FakeServer):
+        def answer(self, command):
+            if command.startswith("docker build"):
+                row = db_session.get(FactoryDeployment, running)
+                row.status, row.stop_reason = "failed", "worker lost"
+                db_session.commit()
+            return super().answer(command)
+
+    server = GivenUpMeanwhile()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    running = deploy.claim_next(db_session)
+    deploy.execute(db_session, running, deploy_targets_for(app), app.extensions["ymer_settings"])
+    row = db_session.get(FactoryDeployment, running)
+    assert row.status == "live" and row.error is None
+
+
+def test_the_public_port_cannot_change_under_a_live_app(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team, public_port=8080)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    body = {"kind": "ssh", "host": "8.8.8.8", "user": "deploy", "public_port": 8081}
+    assert client.put(f"{team.url}/deploy/target", json=body, headers=h).status_code == 409
+
+
+def test_deploy_keys_survive_a_secret_rotation(app):
+    settings = app.extensions["ymer_settings"].model_copy(
+        update={"ai_credential_secret": None, "secret_key": "a" * 40}
+    )
+    target = FactoryDeployTarget(factory_id=uuid.uuid4(), kind="ssh")
+    key = secrets.generate()
+    target.ssh_key_encrypted = secrets.encrypt(settings, target.factory_id, key)
+    rotated = settings.model_copy(update={"secret_key": "b" * 40})
+    with pytest.raises(deploy.DeployError, match="YMER_DEPLOY_SECRET_PREVIOUS"):
+        secrets.decrypt(rotated, target)
+    carried = rotated.model_copy(update={"deploy_secret_previous": "a" * 40})
+    assert secrets.decrypt(carried, target) == key
+    # Read once with the old secret, it is saved again with the new one.
+    assert secrets.decrypt(rotated, target) == key
 
 
 # --- the customer accepts ----------------------------------------------------------------------

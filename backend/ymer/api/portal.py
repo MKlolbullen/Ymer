@@ -703,14 +703,16 @@ def _deploy_on_accept(
     target = deploy.target_for(db_session, release.factory_id)
     if target is None or not target.auto_on_accept:
         return None
-    live = deploy.live_deployment(db_session, release.factory_id)
-    if live is not None:
-        live_release = db_session.get(FactoryRelease, live.release_id)
-        if live_release is not None and live_release.number >= release.number:
-            return None
     try:
+        # only_if_newer compares with the live and in-progress releases under the
+        # target's lock, so a newer deploy finishing meanwhile is seen.
         row, queued = deploy.request_deploy(
-            db_session, release, target, settings_for(current_app), customer_id=customer.id
+            db_session,
+            release,
+            target,
+            settings_for(current_app),
+            customer_id=customer.id,
+            only_if_newer=True,
         )
     except deploy.DeployError as exc:
         audit.record(
@@ -720,7 +722,7 @@ def _deploy_on_accept(
             details={"release": release.number, "reason": str(exc)[:300]},
         )
         return None
-    if not queued:
+    if not queued or row is None:
         return None
     audit.record(
         "factory.deploy",

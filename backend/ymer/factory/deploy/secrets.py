@@ -1,7 +1,8 @@
 """The SSH key a factory deploys with: made by Ymer, or pasted by an editor, and kept
 encrypted (AES-GCM, bound to the factory) with a key derived from
-``YMER_AI_CREDENTIAL_SECRET`` (or ``YMER_SECRET_KEY``). It is never sent back; only its
-public half is shown, to add to the server's ``~/.ssh/authorized_keys``.
+``YMER_AI_CREDENTIAL_SECRET`` (or ``YMER_SECRET_KEY`` when that is unset; ``ymerctl
+init`` sets both, so rotating the session secret leaves deploy keys readable). It is
+never sent back; only its public half is shown, to add to the server's ``~/.ssh/authorized_keys``.
 """
 
 from __future__ import annotations
@@ -23,17 +24,33 @@ from ymer.models import FactoryDeployTarget
 MAX_KEY = 16_000
 
 
+def _derive(secret: str) -> AESGCM:
+    key = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=b"ymer/deploy-ssh-key/v1"
+    ).derive(secret.encode())
+    return AESGCM(key)
+
+
 def _cipher(settings: Settings) -> AESGCM:
+    """The cipher keys are saved with: ``YMER_AI_CREDENTIAL_SECRET``, which stays the same
+    when the session secret is rotated, or else ``YMER_SECRET_KEY``."""
     secret = settings.ai_credential_secret or settings.secret_key
     if len(secret) < 32:
         raise DeployError(
             "Set a random YMER_AI_CREDENTIAL_SECRET of at least 32 characters on the server "
             "before saving deploy keys."
         )
-    key = HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=None, info=b"ymer/deploy-ssh-key/v1"
-    ).derive(secret.encode())
-    return AESGCM(key)
+    return _derive(secret)
+
+
+def _readers(settings: Settings) -> list[AESGCM]:
+    """Ciphers a saved key may be read with: the current one first, then the secrets it
+    may have been saved with before a rotation."""
+    out = [_cipher(settings)]
+    for secret in (settings.secret_key, settings.deploy_secret_previous):
+        if secret and len(secret) >= 32 and secret != settings.ai_credential_secret:
+            out.append(_derive(secret))
+    return out
 
 
 def _aad(factory_id: uuid.UUID) -> bytes:
@@ -46,16 +63,42 @@ def encrypt(settings: Settings, factory_id: uuid.UUID, private_key: str) -> byte
 
 
 def decrypt(settings: Settings, target: FactoryDeployTarget) -> str:
+    """The target's private key. One saved with an older secret is saved again with the
+    current one (the caller commits)."""
     data = target.ssh_key_encrypted
     if not data:
         raise DeployError("There is no deploy key. Save the server settings again.")
-    try:
-        return _cipher(settings).decrypt(data[:12], data[12:], _aad(target.factory_id)).decode()
-    except (InvalidTag, ValueError) as exc:
-        raise DeployError(
-            "The deploy key cannot be read (the server's secret changed). Make a new key "
-            "in the server settings."
-        ) from exc
+    for index, cipher in enumerate(_readers(settings)):
+        try:
+            text = cipher.decrypt(data[:12], data[12:], _aad(target.factory_id)).decode()
+        except (InvalidTag, ValueError):
+            continue
+        if index:
+            target.ssh_key_encrypted = encrypt(settings, target.factory_id, text)
+        return text
+    raise DeployError(
+        "The deploy key cannot be read (the server's secret changed). Set the old secret as "
+        "YMER_DEPLOY_SECRET_PREVIOUS on the server, or make a new key in the server settings."
+    )
+
+
+def rekey(session, settings: Settings) -> tuple[int, int]:
+    """Save every deploy key again with the current secret. Returns (rekeyed, unreadable)."""
+    from sqlalchemy import select
+
+    done = bad = 0
+    for target in session.scalars(
+        select(FactoryDeployTarget).where(FactoryDeployTarget.ssh_key_encrypted.is_not(None))
+    ):
+        before = target.ssh_key_encrypted
+        try:
+            decrypt(settings, target)
+        except DeployError:
+            bad += 1
+            continue
+        done += target.ssh_key_encrypted != before
+    session.commit()
+    return done, bad
 
 
 def generate() -> str:

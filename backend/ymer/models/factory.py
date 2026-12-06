@@ -662,6 +662,9 @@ class FactoryDeployment(Base):
     image: Mapped[str | None] = mapped_column(String(200))
     handle: Mapped[str | None] = mapped_column(String(200))
     upstream: Mapped[str | None] = mapped_column(String(500))
+    # The port the app listens on inside its container, kept so its published port can
+    # be looked up again without the pack that built it.
+    app_port: Mapped[int | None] = mapped_column(Integer)
     static: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )

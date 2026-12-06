@@ -9,6 +9,12 @@
   deploys; ``DATA_DIR`` and ``DATABASE_URL`` (SQLite in it) tell the app where that is.
   The new release must answer before it takes over, so a broken release never replaces
   a working one.
+
+  The new release mounts the same ``/data`` as the one live while it starts, so both run
+  side by side for a moment. A release must therefore change its data only in ways the
+  release before it still understands (add tables and columns; do not rename or drop
+  them in the same release), or a release that then fails its check leaves the live one
+  with data it cannot read.
 """
 
 from __future__ import annotations
@@ -66,11 +72,14 @@ class HostedTarget:
             built = ensure_image(
                 host, job.release.factory_id, job.release.files, job.pack, self.settings
             )
-            say(built.output)
-            if not built.ok:
-                raise DeployError("The app's image did not build. Its log is below.")
-            handle = f"ymer-deploy-{name}-{job.deployment.id.hex[:8]}"
-            say(f"Starting {built.image} as {handle}.")
+        except AppHostError as exc:
+            raise DeployError(str(exc)) from exc
+        say(built.output)
+        if not built.ok:
+            raise DeployError("The app's image did not build. Its log is below.")
+        handle = f"ymer-deploy-{name}-{job.deployment.id.hex[:8]}"
+        say(f"Starting {built.image} as {handle}.")
+        try:
             started = host.start(
                 built.image,
                 name=handle,
@@ -81,6 +90,12 @@ class HostedTarget:
                 ),
                 deploy=Deploy(volume=volume_name(job.release), env=app_env(self.settings)),
             )
+        except AppHostError as exc:
+            with contextlib.suppress(AppHostError):
+                host.stop(handle)  # in case it was created before the error
+            raise DeployError(str(exc)) from exc
+        job.started(started.handle)
+        try:
             if started.upstream is not None:
                 ok, message = wait_http(
                     started.upstream.rstrip("/") + spec.get("path", "/"),
@@ -90,22 +105,26 @@ class HostedTarget:
                 say(message)
                 if not ok:
                     say(host.logs(started.handle))
-                    with contextlib.suppress(AppHostError):
-                        host.stop(started.handle)
                     raise DeployError(
                         "The new release started but did not answer, so the one before it "
                         "stays live. Its output is below."
                     )
             else:
                 say("Demo app host: nothing really runs.")
-        except AppHostError as exc:
-            raise DeployError(str(exc)) from exc
+        except BaseException as exc:
+            # Whatever went wrong, the new container must not keep running on its own.
+            with contextlib.suppress(AppHostError):
+                host.stop(started.handle)
+            if isinstance(exc, AppHostError):
+                raise DeployError(str(exc)) from exc
+            raise
         return Outcome(
             url=url,
             handle=started.handle,
             upstream=started.upstream,
             image=built.image,
             simulated=built.simulated or started.simulated,
+            app_port=spec["port"],
         )
 
     def _check_room(self, job: Job) -> None:
@@ -152,15 +171,8 @@ def refresh_upstreams(session, host: AppHost | None) -> int:
             FactoryDeployment.simulated.is_(False),
         )
     ).all()
-    from ymer.factory.packs import PackError, pack_for
-    from ymer.models import FactoryRelease
-
     for row in rows:
-        release = session.get(FactoryRelease, row.release_id)
-        try:
-            port = (pack_for(release.stack_pack, release.stack).container or {}).get("port")
-        except PackError:
-            continue
+        port = row.app_port
         if not port:
             continue
         try:

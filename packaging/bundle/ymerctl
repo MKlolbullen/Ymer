@@ -152,6 +152,9 @@ POSTGRES_PASSWORD=$(secret)
 MINIO_ROOT_PASSWORD=$(secret)
 YMER_SECRET_KEY=$(secret)
 YMER_COLLAB_SECRET=$(secret)
+# Encrypts saved credentials (personal AI keys, Factory deploy keys). Keep it when you
+# rotate YMER_SECRET_KEY.
+YMER_AI_CREDENTIAL_SECRET=$(secret)
 
 # Accounts: set false to stop sign-ups; then add people with
 #   ymerctl compose exec api flask --app wsgi create-user

@@ -64,6 +64,7 @@ def upgrade() -> None:
         sa.Column("image", sa.String(length=200), nullable=True),
         sa.Column("handle", sa.String(length=200), nullable=True),
         sa.Column("upstream", sa.String(length=500), nullable=True),
+        sa.Column("app_port", sa.Integer(), nullable=True),
         sa.Column("static", sa.Boolean(), server_default="false", nullable=False),
         sa.Column("simulated", sa.Boolean(), server_default="false", nullable=False),
         sa.Column("error", sa.Text(), nullable=True),

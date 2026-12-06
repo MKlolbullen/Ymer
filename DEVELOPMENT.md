@@ -824,26 +824,51 @@ hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migrati
     preview domain, or hosting is off.
   - `ssh`: a Linux server with Docker that the team or customer owns. Ymer makes an
     Ed25519 key (or takes a pasted one without a passphrase), keeps it encrypted
-    (AES-GCM bound to the factory, key from `YMER_AI_CREDENTIAL_SECRET` or
-    `YMER_SECRET_KEY`) and only ever shows its public half. The host key is pinned on the
+    (AES-GCM bound to the factory, key from `YMER_AI_CREDENTIAL_SECRET`, which
+    `ymerctl init` sets, or `YMER_SECRET_KEY`; `YMER_DEPLOY_SECRET_PREVIOUS` and `flask
+    deploy-rekey` carry keys across a rotation) and only ever shows its public half. The host key is pinned on the
     first connection. Private, loopback and link-local server addresses are refused
     unless `YMER_FACTORY_DEPLOY_SSH_ALLOW_PRIVATE=true`. `POST /deploy/check` connects and
     asks Docker for its version.
 - **A deploy** (`POST /releases/<n>/deploy`, editor; or by itself when the customer
   accepts a newer release in the portal and the target has `auto_on_accept`) queues a
   `factory_deployments` row; the factory worker runs it in a thread of its own
-  (`YMER_FACTORY_RUN_INLINE`: a request thread). The new release must answer HTTP below
-  500 on its health path before it counts as live; then the one before it is `replaced`.
-  A failure leaves the live release alone. Over SSH: `docker build -` with the release as
-  a tar on stdin (static apps get an nginx image), the running container is kept aside as
-  `<name>-previous`, the new one starts on the target's public port, Ymer asks it for
-  its health path through an SSH tunnel to the server's own loopback, and the previous
-  one is removed (or started again when the new one does not answer). Images but the
-  last three are removed. Up to `YMER_FACTORY_DEPLOY_TIMEOUT` (1200 s) per deploy.
-- **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server) and
-  keeps its data volume. Deploying an earlier release is the rollback.
+  (`YMER_FACTORY_RUN_INLINE`: a request thread). One deploy runs per factory; one more
+  may wait behind it (asking for another release replaces the waiting one; asking for
+  the same one again returns it). The checks run under a lock on the target row, so the
+  customer's "only if newer" and an editor's move of the target see each other.
+- **Going live**: hosted, the new container must answer HTTP below 500 on its health
+  path before the proxy switches to it, so a failure leaves the live release serving.
+  Over SSH there is one public port, so the switch is not seamless: `docker build -`
+  with the release as a tar on stdin (static apps get an nginx image), the running
+  container is stopped and kept aside as `<name>-previous`, the new one starts on the
+  target's public port and is asked for its health path through an SSH tunnel to the
+  server's own loopback (or with curl or wget on the server when it allows no tunnels).
+  Requests in between fail or reach the new release before it is checked. If anything
+  after the stop fails (including a timeout), the new container is removed and the
+  previous one started again, and the log says whether that worked. Images but the last
+  three are removed (a failure there does not fail the deploy). Commands time out after
+  `YMER_FACTORY_DEPLOY_TIMEOUT` (1200 s) at most; a watchdog closes the SSH connection
+  when Paramiko itself would wait longer.
+- **Data during a switch**: the new release mounts the same `/data` while it starts, so
+  its data changes must keep working for the release before it (add tables and columns;
+  rename or drop them in a later release), or a release that then fails leaves the live
+  one with data it cannot read.
+- **When things go wrong**: the deploy holds its claim (`claimed_at`) and checks it again,
+  locked, before it goes live. A deploy that finishes after a person took the app down
+  takes down what it started; one that `fail_stale` gave up on goes live if nothing newer
+  runs. A hosted container's name is saved the moment it starts, so one a lost worker
+  left behind is removed. A replaced release whose clean-up failed keeps the reason
+  `replaced, cleaning up` and is retried by the worker. The SSH host key is pinned as
+  soon as the first connection succeeds, and the server's address is resolved once and
+  checked before connecting (no DNS rebinding to a private address).
+- **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server),
+  cancels a queued or running deploy, and keeps the data volume. Deploying an earlier release is the rollback.
 - **TLS**: `GET /api/factory-preview-host?domain=` also answers 200 for names with a live
   hosted deploy, so the bundle's Caddy gets certificates for those only.
+- **Proxy**: a hosted server app gets the request path still percent-encoded, and its
+  query and cookies untouched. A static app's directory without a slash (`/docs`) is
+  redirected to `/docs/`, so relative links work.
 - **Tests**: `tests/test_factory_deploy.py` (a stand-in app host, a fake SSH server and
   the proxy). Live: `YMER_TEST_SSH_DEPLOY=user@host:port` with
   `YMER_TEST_SSH_KEY_FILE` runs `tests/test_factory_deploy.py -m live` against a real

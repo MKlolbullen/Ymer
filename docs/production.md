@@ -105,7 +105,12 @@ your password manager: the database and storage passwords in it are needed to op
 volumes, and `YMER_BACKUP_PASSPHRASE` is needed to read encrypted backups.
 
 To rotate the session secret (signs everyone out): replace `YMER_SECRET_KEY` and
-restart. The database and storage passwords cannot be changed in the file alone; they
+restart. Saved credentials (personal AI keys, Factory deploy keys) are encrypted with
+`YMER_AI_CREDENTIAL_SECRET`, which `ymerctl init` sets, so they stay readable. On a
+server set up before `ymerctl init` set it, they are encrypted with `YMER_SECRET_KEY`:
+when you replace it, put the old value in `YMER_DEPLOY_SECRET_PREVIOUS`, restart, and
+run `ymerctl compose exec api flask --app wsgi deploy-rekey` to save deploy keys again
+with the new secret (personal AI keys have to be entered again). The database and storage passwords cannot be changed in the file alone; they
 are set inside those services on first start.
 
 ## 3. Backups

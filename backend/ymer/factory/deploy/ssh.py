@@ -11,11 +11,13 @@ each deploy Ymer, over one SSH connection:
    new one as ``<name>``, with ``--restart unless-stopped``, published on the target's
    public port, and a volume ``<name>-data`` at ``/data`` that is kept across deploys;
 4. asks the app for its health path through an SSH tunnel to that port on the server
-   itself, so a firewall in front of the server does not matter;
+   itself, so a firewall in front of the server does not matter (or with curl or wget on
+   the server, when it allows no tunnels);
 5. removes the previous release once the new one answers, and older images but the
-   last three. If the new one does not answer, it is removed and the previous one is
-   started again, so the app stays as it was. (Between steps 3 and 4 the app is down for
-   as long as the new release takes to start.)
+   last three. If the new one does not answer, or anything after step 3 fails, it is
+   removed and the previous one is started again. (Between steps 3 and 4 the app is down
+   for as long as the new release takes to start, and requests may reach the new release
+   before it has been checked.)
 
 The server's host key is pinned on the first connection and checked on every one after.
 Commands are built only from values Ymer controls (names derived from the factory id,
@@ -27,7 +29,9 @@ from __future__ import annotations
 import base64
 import io
 import shlex
+import socket
 import tarfile
+import threading
 import time
 from collections.abc import Callable
 from typing import Protocol
@@ -45,6 +49,7 @@ STATIC_DOCKERFILE = "ymer.Dockerfile"
 STATIC_IMAGE = "nginx:1.29-alpine"
 KEEP_IMAGES = 3
 CONNECT_TIMEOUT = 20
+OUTPUT_LIMIT = 200_000  # bytes of a command's output kept (its end)
 
 
 class Remote(Protocol):
@@ -126,6 +131,8 @@ class SshTarget:
         remote = self._open(target, say)
         pinned = None if target.ssh_host_key else remote.host_key
         if pinned:
+            # Kept now, so a deploy that fails later still checks this key next time.
+            job.pin_host_key(pinned)
             say(f"First connection: pinned the server's host key ({pinned.split()[0]}).")
         try:
             code, out = remote.run("docker version --format '{{.Server.Version}}'", timeout=60)
@@ -145,59 +152,113 @@ class SshTarget:
             if code != 0:
                 raise DeployError("The app's image did not build on the server. Its log is below.")
             previous = f"{container}-previous"
-            remote.run(f"docker rm -f {q(previous)}", timeout=60)
+            self._check(remote.run(f"docker rm -f {q(previous)}", timeout=60), "clear", previous)
             code, _ = remote.run(f"docker container inspect {q(container)}", timeout=30)
             had_previous = code == 0
             if had_previous:
-                remote.run(f"docker stop -t 20 {q(container)}", timeout=90)
-                remote.run(f"docker rename {q(container)} {q(previous)}", timeout=30)
-            env = " ".join(
-                f"--env {q(f'{k}={v}')}" for k, v in sorted(app_env(self.settings).items())
-            )
-            run = (
-                f"docker run --detach --name {q(container)} --restart unless-stopped "
-                f"--label ymer.deploy=1 --publish {int(target.public_port)}:{int(port)} "
-                f"--volume {q(volume)}:{DATA_DIR} {env} {q(tag)}"
-            )
-            say(f"$ {run}")
-            code, out = remote.run(run, timeout=120)
-            if code != 0:
-                self._restore(remote, container, previous, had_previous)
-                raise DeployError(
-                    f"Docker could not start the new release; the one before it is back.\n"
-                    f"{clip(out, 2000)}"
+                self._check(
+                    remote.run(f"docker stop -t 20 {q(container)}", timeout=90), "stop", container
                 )
-            ready = 30
-            if job.mode != "static":
-                ready = (job.pack.container or {}).get("ready_seconds", 60)
-            ok, message = self._wait(remote, container, target.public_port, path, ready)
-            say(message)
-            if not ok:
-                _code, logs = remote.run(f"docker logs --tail 100 {q(container)}", timeout=30)
-                say(clip(logs, 6000))
-                remote.run(f"docker rm -f {q(container)}", timeout=60)
-                self._restore(remote, container, previous, had_previous)
-                raise DeployError(
-                    "The new release started but did not answer, so the one before it is "
-                    "running again. Its output is below."
+                self._check(
+                    remote.run(f"docker rename {q(container)} {q(previous)}", timeout=30),
+                    "set aside",
+                    container,
                 )
+            try:
+                self._cut_over(remote, job, say, container, volume, tag, port, path)
+            except BaseException as exc:
+                # The release before is set aside and stopped: whatever failed, start it
+                # again, and say so only when that worked.
+                restored = self._restore(remote, container, previous, had_previous)
+                if isinstance(exc, DeployError):
+                    raise DeployError(f"{exc}\n{restored}") from exc
+                raise
             remote.run(f"docker rm -f {q(previous)}", timeout=60)
-            self._prune(remote, repo, tag)
+            try:
+                self._prune(remote, repo, tag)
+            except DeployError:
+                say("Removing old images failed; they are tried again on the next deploy.")
         finally:
             remote.close()
-        return Outcome(url=ssh_url(target), handle=container, image=tag, pinned_host_key=pinned)
+        return Outcome(
+            url=ssh_url(target),
+            handle=container,
+            image=tag,
+            pinned_host_key=pinned,
+            app_port=port,
+        )
 
-    def _restore(self, remote: Remote, container: str, previous: str, had: bool) -> None:
-        if not had:
-            return
+    @staticmethod
+    def _check(result: tuple[int, str], what: str, name: str) -> None:
+        code, out = result
+        if code != 0 and "No such container" not in out:
+            raise DeployError(f"Docker could not {what} {name}.\n{clip(out, 1500)}")
+
+    def _cut_over(
+        self,
+        remote: Remote,
+        job: Job,
+        say: Callable[[str], None],
+        container: str,
+        volume: str,
+        tag: str,
+        port: int,
+        path: str,
+    ) -> None:
+        """Start the new release and wait until it answers; raise when it does not."""
         q = shlex.quote
-        remote.run(f"docker rm -f {q(container)}", timeout=60)
-        remote.run(f"docker rename {q(previous)} {q(container)}", timeout=30)
-        remote.run(f"docker start {q(container)}", timeout=60)
+        target = job.target
+        env = " ".join(f"--env {q(f'{k}={v}')}" for k, v in sorted(app_env(self.settings).items()))
+        run = (
+            f"docker run --detach --name {q(container)} --restart unless-stopped "
+            f"--label ymer.deploy=1 --publish {int(target.public_port)}:{int(port)} "
+            f"--volume {q(volume)}:{DATA_DIR} {env} {q(tag)}"
+        )
+        say(f"$ {run}")
+        code, out = remote.run(run, timeout=120)
+        if code != 0:
+            raise DeployError(f"Docker could not start the new release.\n{clip(out, 2000)}")
+        ready = 30
+        if job.mode != "static":
+            ready = (job.pack.container or {}).get("ready_seconds", 60)
+        ok, message = self._wait(remote, container, target.public_port, path, ready)
+        say(message)
+        if not ok:
+            _code, logs = remote.run(f"docker logs --tail 100 {q(container)}", timeout=30)
+            say(clip(logs, 6000))
+            raise DeployError("The new release started but did not answer. Its output is above.")
+
+    def _restore(self, remote: Remote, container: str, previous: str, had: bool) -> str:
+        """Remove the new release and start the one set aside again. Returns what happened,
+        for the log; never raises."""
+        q = shlex.quote
+        try:
+            remote.run(f"docker rm -f {q(container)}", timeout=60)
+            if not had:
+                return "Nothing was running before, so nothing runs now."
+            kept = previous
+            code, out = remote.run(f"docker rename {q(previous)} {q(container)}", timeout=30)
+            if code == 0:
+                kept = container
+                code, out = remote.run(f"docker start {q(container)}", timeout=60)
+            if code == 0:
+                return "The release before it is running again."
+            return (
+                f"Starting the release before it again failed too; it is kept on the server "
+                f"as {kept}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
+            )
+        except DeployError as exc:
+            return (
+                f"Starting the release before it again failed ({exc}); it is kept on the "
+                f"server as {previous} or {container}. Deploy again, or start it with "
+                "docker start."
+            )
 
     def _wait(
         self, remote: Remote, container: str, port: int, path: str, seconds: int
     ) -> tuple[bool, str]:
+        """Wait until the app answers HTTP with a status below 500: through an SSH tunnel,
+        or, when the server allows none, with curl or wget on the server."""
         deadline = time.monotonic() + seconds
         last = "no answer"
         tunnels = True
@@ -208,21 +269,43 @@ class SshTarget:
             )
             if code != 0 or out.strip() != "true":
                 return False, "The app stopped right after it started."
+            status = None
             if tunnels:
                 try:
                     status = remote.http_status(port, path)
-                except DeployError as exc:
-                    tunnels, last = False, str(exc)
-                    status = None
-                if status is not None and status < 500:
-                    return True, f"GET {path} on the server answered {status}."
-                if status is not None:
-                    last = f"GET {path} answered {status}"
-            elif time.monotonic() + seconds / 2 > deadline:
-                # Without tunnels, a container that stays up for half the wait counts.
-                return True, f"The app is running ({last}; it was not asked over HTTP)."
+                except DeployError:
+                    tunnels = False
+            if not tunnels:
+                status, why = self._probe(remote, port, path)
+                if why:
+                    return False, why
+            if status is not None and status < 500:
+                return True, f"GET {path} on the server answered {status}."
+            if status is not None:
+                last = f"GET {path} answered {status}"
             time.sleep(2)
         return False, f"The app did not answer within {seconds} seconds ({last})."
+
+    @staticmethod
+    def _probe(remote: Remote, port: int, path: str) -> tuple[int | None, str | None]:
+        """(status, None), or (None, why) when the server has no way to ask."""
+        url = shlex.quote(f"http://127.0.0.1:{int(port)}{path}")
+        code, out = remote.run(
+            f"if command -v curl >/dev/null; then curl -s -o /dev/null -m 5 -w '%{{http_code}}' "
+            f"{url}; elif command -v wget >/dev/null; then wget -q -S -O /dev/null -T 5 {url} "
+            "2>&1 | awk '/^  HTTP/{print $2}' | tail -1; else echo no-client; fi",
+            timeout=30,
+        )
+        text = out.strip().split()[-1] if out.strip() else ""
+        if text == "no-client":
+            return None, (
+                "The server allows no SSH tunnels and has neither curl nor wget, so Ymer "
+                "cannot check that the app answers. Allow TCP forwarding for the deploy user "
+                "(AllowTcpForwarding in sshd_config), or install curl."
+            )
+        if text.isdigit() and text != "000":
+            return int(text), None
+        return None, None
 
     def _prune(self, remote: Remote, repo: str, keep: str) -> None:
         code, out = remote.run(
@@ -264,7 +347,25 @@ class ParamikoRemote:
         channel.set_combine_stderr(True)
         channel.settimeout(timeout)
         deadline = time.monotonic() + timeout
-        chunks: list[bytes] = []
+        expired = threading.Event()
+
+        def expire() -> None:
+            # Paramiko waits for some answers (to exec_command, for the exit status)
+            # without a timeout; closing the connection is what ends those waits.
+            expired.set()
+            channel.close()
+            transport.close()
+
+        watchdog = threading.Timer(timeout + 5, expire)
+        watchdog.daemon = True
+        watchdog.start()
+        tail = bytearray()
+
+        def keep(data: bytes) -> None:
+            tail.extend(data)
+            if len(tail) > OUTPUT_LIMIT:
+                del tail[: len(tail) - OUTPUT_LIMIT]
+
         try:
             channel.exec_command(command)
             if stdin is not None:
@@ -273,24 +374,32 @@ class ParamikoRemote:
                     sent = channel.send(view[:32768])
                     view = view[sent:]
                     while channel.recv_ready():
-                        chunks.append(channel.recv(65536))
+                        keep(channel.recv(65536))
                 channel.shutdown_write()
             while True:
                 if time.monotonic() > deadline:
-                    raise DeployError(f"A command on the server took longer than {timeout}s.")
+                    raise TimeoutError
                 data = channel.recv(65536)
                 if not data:
                     break
-                chunks.append(data)
+                keep(data)
             code = channel.recv_exit_status()
-        except TimeoutError as exc:
+            if expired.is_set():
+                raise TimeoutError
+        except (TimeoutError, EOFError) as exc:
             raise DeployError(f"A command on the server took longer than {timeout}s.") from exc
         except OSError as exc:
+            if expired.is_set():
+                raise DeployError(f"A command on the server took longer than {timeout}s.") from exc
             raise DeployError(f"The SSH connection failed: {exc}") from exc
+        except Exception as exc:  # paramiko.SSHException after the watchdog closed it
+            if expired.is_set():
+                raise DeployError(f"A command on the server took longer than {timeout}s.") from exc
+            raise
         finally:
+            watchdog.cancel()
             channel.close()
-        output = b"".join(chunks)
-        return code, output[-200_000:].decode(errors="replace")
+        return code, bytes(tail).decode(errors="replace")
 
     def http_status(self, port: int, path: str, *, timeout: int = 10) -> int | None:
         import paramiko
@@ -340,6 +449,17 @@ def paramiko_connect(target: FactoryDeployTarget, settings: Settings) -> Remote:
         host = check_ssh_host(target.ssh_host or "", settings)
     except ValueError as exc:
         raise DeployError(str(exc)) from exc
+    # Resolve once and connect to the address that was checked, so a name that answers
+    # differently the second time (DNS rebinding) cannot reach a private address.
+    try:
+        infos = socket.getaddrinfo(host, target.ssh_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise DeployError(f"{host} could not be found ({exc.strerror or exc}).") from exc
+    address = infos[0][4]
+    try:
+        check_ssh_host(address[0], settings)
+    except ValueError as exc:
+        raise DeployError(str(exc)) from exc
     try:
         pkey = load(decrypt(settings, target))
     except ValueError as exc:
@@ -369,9 +489,15 @@ def paramiko_connect(target: FactoryDeployTarget, settings: Settings) -> Remote:
         client.get_host_keys().add(name, key.get_name(), key)
     client.set_missing_host_key_policy(Pin())
     try:
+        sock = socket.create_connection(address[:2], timeout=CONNECT_TIMEOUT)
+    except OSError as exc:
+        client.close()
+        raise DeployError(f"Could not connect to {host}:{target.ssh_port}: {exc}") from exc
+    try:
         client.connect(
             host,
             port=target.ssh_port,
+            sock=sock,
             username=target.ssh_user,
             pkey=pkey,
             timeout=CONNECT_TIMEOUT,
@@ -381,6 +507,7 @@ def paramiko_connect(target: FactoryDeployTarget, settings: Settings) -> Remote:
             look_for_keys=False,
         )
     except DeployError:
+        sock.close()
         client.close()
         raise
     except paramiko.BadHostKeyException as exc:

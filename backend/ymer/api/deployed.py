@@ -49,6 +49,11 @@ def _static(req: Request, row: FactoryDeployment) -> Response:
     if path in ("", "."):
         path = "index.html"
     elif path not in files and f"{path}/index.html" in files:
+        if not (req.path or "").endswith("/"):
+            # /docs -> /docs/, so the page's relative links resolve inside docs/.
+            query = req.query_string.decode("latin-1")
+            location = f"/{path}/" + (f"?{query}" if query else "")
+            return Response(status=301, headers={"Location": location})
         path = f"{path}/index.html"
     if path not in files:
         if "." in path.rsplit("/", 1)[-1] or "index.html" not in files:
