@@ -33,7 +33,14 @@ from ymer.ai.providers import AiError, ChatProvider
 from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
-from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
+from ymer.factory.lease import (
+    DEFAULT_LEASE_SECONDS,
+    LeaseLost,
+    executing_here,
+    held_here,
+    holding,
+    take_lease,
+)
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
@@ -498,6 +505,19 @@ def execute_run(
     The build holds the run's lease throughout: if the lease is taken away (the worker
     stalled and recovery gave the run up), the build stops without writing anything more.
     """
+    with executing_here(FactoryRun, run_id) as mine:
+        if mine:  # else another thread of this process is running it already
+            _claim_and_execute_run(session, run_id, chat=chat, sandbox=sandbox, settings=settings)
+
+
+def _claim_and_execute_run(
+    session: Session,
+    run_id: uuid.UUID,
+    *,
+    chat: ChatProvider | None,
+    sandbox: Sandbox | None,
+    settings: Settings,
+) -> None:
     run = session.get(FactoryRun, run_id, populate_existing=True)
     if run is None:
         return
@@ -518,8 +538,10 @@ def execute_run(
         session.refresh(run)
     elif run.status not in (RunStatus.RUNNING.value, RunStatus.STOPPING.value):
         return  # finished, or recovered and failed while it waited
-    # The token of the claim that led here: if recovery took the run since, the first
-    # fenced commit fails and nothing runs.
+    if not held_here(run):
+        return  # taken away (or claimed by another worker) before it started
+    # The token of this worker's claim, read in the same row as the owner: if recovery
+    # took the run since, the first fenced commit fails and nothing runs.
     token = run.lease_token
     try:
         with holding(
