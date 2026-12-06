@@ -12,6 +12,9 @@ import { UpdatePrompt } from "./offline/UpdatePrompt";
 import { MembersPage } from "./pages/MembersPage";
 import { PageView } from "./pages/PageView";
 import { PublicPage } from "./pages/PublicPage";
+import { IntakePage } from "./portal/IntakePage";
+import { PortalPage } from "./portal/PortalPage";
+import { PortalSettingsPage } from "./portal/PortalSettingsPage";
 import { Home, NewWorkspace, WorkspaceHome, WorkspaceLayout } from "./pages/workspace";
 
 const queryClient = new QueryClient({
@@ -40,6 +43,8 @@ export function AppRoutes() {
   return (
     <Routes>
       <Route path="/public/:token" element={<PublicPage />} />
+      <Route path="/intake/:token" element={<IntakePage />} />
+      <Route path="/portal/:token" element={<PortalPage />} />
       <Route path="/login" element={<AuthPage mode="login" />} />
       <Route path="/register" element={<AuthPage mode="register" />} />
       <Route path="/" element={<RequireAuth><Home /></RequireAuth>} />
@@ -50,6 +55,7 @@ export function AppRoutes() {
         <Route path="settings" element={<AiSettingsPage />} />
         <Route path="members" element={<MembersPage />} />
         <Route path="activity" element={<AuditPage />} />
+        <Route path="portal" element={<PortalSettingsPage />} />
         <Route path="ask" element={<AskPage />} />
         <Route path="ask/:conversationId" element={<AskPage />} />
       </Route>

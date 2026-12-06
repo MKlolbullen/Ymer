@@ -33,6 +33,13 @@ from ymer.models.factory import (
 )
 from ymer.models.file import File
 from ymer.models.page import LIVE_PAGE_TYPES, Page, PageLink, PagePermission, PageType, PersonalPage
+from ymer.models.portal import (
+    CustomerEvent,
+    CustomerEventKind,
+    CustomerProject,
+    CustomerStatus,
+    IntakePortal,
+)
 from ymer.models.role import Role
 from ymer.models.user import User
 from ymer.models.workspace import Workspace, WorkspaceMember
@@ -45,6 +52,10 @@ __all__ = [
     "AiMessage",
     "AuditEvent",
     "Comment",
+    "CustomerEvent",
+    "CustomerEventKind",
+    "CustomerProject",
+    "CustomerStatus",
     "DatabaseProperty",
     "DatabaseRelation",
     "DatabaseRow",
@@ -67,6 +78,7 @@ __all__ = [
     "FactorySource",
     "FactoryStage",
     "File",
+    "IntakePortal",
     "Page",
     "PageLink",
     "PagePermission",

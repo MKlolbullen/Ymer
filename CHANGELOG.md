@@ -6,6 +6,10 @@ release (see [Releasing](DEVELOPMENT.md#releasing)). The release workflow takes
 its notes from the section below whose heading names that version, so add one
 before tagging. If the section is missing or empty, GitHub generates the notes.
 
+## Unreleased
+
+- **Customer portal:** a public intake form per workspace turns customers' ideas into factories, and each customer follows their project on a private page without a Ymer account: answer the brief's questions, sign the brief off, try and download releases, accept them or ask for changes, and talk to the team. See the README's "Customer portal".
+
 ## [0.1.0] - 2026-11-28
 
 - **Production on one Linux VM** ([guide](docs/production.md)):

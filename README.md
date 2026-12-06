@@ -325,6 +325,44 @@ same build and review into the next release.
 > rather than run (the checks screenshots ran in the real Docker sandbox). With `YMER_AI_PROVIDER=anthropic` and `YMER_FACTORY_SANDBOX=docker` (or `modal`) the agent
 > writes real code and the tests really run.
 
+### Customer portal
+
+Customers bring an idea without becoming workspace members. An owner opens the intake form under
+**Customer portal** in the sidebar and shares its link. Each idea that comes in becomes a factory under
+"Customer requests", with the customer's own words as its spec page, and the customer gets a private
+project page (a link only they hold, shown once; the team can replace or turn it off):
+
+- **Follow along:** Received, Brief, Design, Build, Your review, Delivered, in plain words.
+- **Shape the brief:** read it, answer the Factory's questions, and sign it off. By default the team cannot
+  approve a brief until the customer has signed off that exact version (a rewritten brief needs a new sign-off).
+- **Review releases:** try web apps in the sandboxed preview, download any release, accept it or ask for
+  changes. A change request lands in the factory's change list like any other, ready to plan and build.
+- **Talk to the team:** one conversation per project, with sign-offs, answers and decisions in it.
+
+The team sees who asked, their email and the conversation in a **Customer** panel on the factory, and takes
+the request on or declines it with a reason the customer reads. Customers never see the workspace's other pages,
+the architecture, the build log or the code outside a release. The form has a hidden bot trap and rate limits
+per address and per day; customer links are stored only as hashes.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/screenshots/portal-intake-form.png" alt="The public intake form: name, email, company, the idea, goals, users, platforms, timeline and budget"></td>
+    <td width="50%"><img src="docs/assets/screenshots/portal-project.png" alt="The customer's project page: progress steps, release 1 with Try it, Download, Accept and Ask for changes, the signed-off brief with answered questions, and the conversation"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Anyone with the link sends in an idea.</sub></td>
+    <td align="center"><sub>The customer's own page: the brief, questions, releases and the conversation.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/assets/screenshots/portal-team-panel.png" alt="The Customer panel on a factory: who asked, status, link controls, the sign-off setting and the conversation"></td>
+    <td width="50%"><img src="docs/assets/screenshots/portal-settings.png" alt="The Customer portal page: the intake form's settings and link, and the list of requests"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The team's side, on the factory.</sub></td>
+    <td align="center"><sub>Form settings and every request that came in.</sub></td>
+  </tr>
+</table>
+
 ### Appearance
 
 Choose System, Light, Dark, Darcula, Midnight Blue/Teal or GitHub Dark from the Theme picker at the bottom of the
