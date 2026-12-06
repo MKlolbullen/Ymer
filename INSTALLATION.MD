@@ -213,3 +213,5 @@ Open **http://localhost:5173** after the installer prints its ready message. The
 | Release port 8080 is busy | Run `ymerctl init` if needed, change the port and public URL together, then restart. |
 | Bundle stops during setup | Inspect `ymerctl status` and `ymerctl compose logs setup postgres minio`. If volumes already exist, verify that their original settings file is in use. |
 | Development UI never becomes ready | Check the installer output. The API uses port 5000, collaboration defaults to 1234, and Vite needs 5173. Run `docker compose ps --all` in the checkout to inspect the backing services. |
+
+For a staged release candidate, follow the [1.0 release acceptance checklist](docs/engineering/release-candidate.md) before upgrading an existing deployment. Run destructive restore tests only on a disposable instance.

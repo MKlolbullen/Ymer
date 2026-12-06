@@ -33,6 +33,7 @@ from ymer.databases import create_default_schema
 from ymer.db import db_session
 from ymer.files import delete_stored_objects
 from ymer.models import (
+    DatabaseRow,
     FactoryProject,
     File,
     Page,
@@ -88,6 +89,12 @@ def page_json(page: Page, role: Role) -> dict:
         "created_at": page.created_at.isoformat() if page.created_at else None,
         "updated_at": page.updated_at.isoformat() if page.updated_at else None,
     }
+
+
+def _require_movable(page: Page) -> None:
+    linked = db_session.scalar(select(DatabaseRow.id).where(DatabaseRow.body_page_id == page.id))
+    if linked is not None:
+        raise BadRequest("A row document must stay inside its database.")
 
 
 def _require_can_create_under(scope: WorkspaceScope, parent_id: uuid.UUID | None) -> None:
@@ -167,6 +174,7 @@ def update_page(workspace_id: uuid.UUID, page_id: uuid.UUID):
         )
     if "parent_id" in body.model_fields_set and body.parent_id != page.parent_id:
         new_parent = body.parent_id
+        _require_movable(page)
         if new_parent is not None and scope.is_descendant(new_parent, page.id):
             raise BadRequest("A page cannot be moved under itself or its own children.")
         _require_can_create_under(scope, new_parent)
@@ -209,6 +217,7 @@ def move_page(workspace_id: uuid.UUID, page_id: uuid.UUID):
     body = parse_body(MoveBody)
     new_parent = body.parent_id
     if new_parent != page.parent_id:
+        _require_movable(page)
         if new_parent is not None and scope.is_descendant(new_parent, page.id):
             raise BadRequest("A page cannot be moved under itself or its own children.")
         _require_can_create_under(scope, new_parent)

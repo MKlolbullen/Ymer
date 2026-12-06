@@ -15,6 +15,7 @@ import {
   readyForReview,
   releaseBlocked,
   runActive,
+  runProgress,
   stepStates,
   tokens,
   type ChangeRequest,
@@ -263,5 +264,16 @@ describe("checks", () => {
     expect(releaseBlocked(factory({ checks: blocked }))).toBe(true);
     expect(releaseBlocked(factory({ checks: { ...blocked, gate: false } }))).toBe(false);
     expect(releaseBlocked(f)).toBe(false);
+  });
+});
+
+
+describe("runProgress", () => {
+  it("bounds progress and handles empty plans", () => {
+    const run = (tasks_done: number, tasks_total: number) => ({ tasks_done, tasks_total }) as import("./api").FactoryRun;
+    expect(runProgress(run(1, 4))).toBe(25);
+    expect(runProgress(run(5, 4))).toBe(100);
+    expect(runProgress(run(0, 0))).toBe(0);
+    expect(runProgress(run(-1, 4))).toBe(0);
   });
 });

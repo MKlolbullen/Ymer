@@ -69,6 +69,15 @@ def authorize():
         user = load_user_from_token(body.token, "collab")
     except Unauthorized:
         user = load_user_from_token(body.token, "access")  # API clients
+    if body.document.startswith("workspace-events:"):
+        workspace_id = parse_document_name(body.document.removeprefix("workspace-events:"))
+        scope = WorkspaceScope.load(db_session, user, workspace_id)
+        scope.require_workspace_role(Role.VIEWER)
+        return jsonify(
+            user={"id": str(user.id), "display_name": user.display_name},
+            role=scope.role.value,
+            read_only=True,
+        )
     page_id = parse_document_name(body.document)
     page = db_session.get(Page, page_id)
     if page is None:

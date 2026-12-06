@@ -11,6 +11,7 @@ import { AuditPage } from "./pages/AuditPage";
 import { UpdatePrompt } from "./offline/UpdatePrompt";
 import { MembersPage } from "./pages/MembersPage";
 import { PageView } from "./pages/PageView";
+import { PublicPage } from "./pages/PublicPage";
 import { Home, NewWorkspace, WorkspaceHome, WorkspaceLayout } from "./pages/workspace";
 
 const queryClient = new QueryClient({
@@ -38,6 +39,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
 export function AppRoutes() {
   return (
     <Routes>
+      <Route path="/public/:token" element={<PublicPage />} />
       <Route path="/login" element={<AuthPage mode="login" />} />
       <Route path="/register" element={<AuthPage mode="register" />} />
       <Route path="/" element={<RequireAuth><Home /></RequireAuth>} />

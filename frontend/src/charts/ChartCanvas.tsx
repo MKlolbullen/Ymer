@@ -18,6 +18,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { usePalette } from "@/lib/appearance";
+import { saveCanvas } from "@/exports/files";
 import type { ChartConfig, ChartData } from "@/lib/types";
 
 import { isPie } from "./config";
@@ -189,8 +190,22 @@ export function ChartCanvas({ data, config, height = 320, label }: { data: Chart
   );
 
   return (
-    <div style={{ height }} className="relative">
-      {supported ? <canvas ref={canvasRef} role="img" aria-label={label} /> : <p className="text-sm text-zinc-500">Charts need a browser with canvas support.</p>}
+    <div>
+      {supported && <button type="button" className="mb-1 text-xs text-zinc-500" onClick={() => {
+        const source = canvasRef.current;
+        if (!source || !chartRef.current) return;
+        const output = document.createElement("canvas");
+        output.width = source.width; output.height = source.height;
+        const ctx = output.getContext("2d");
+        if (!ctx) return;
+        ctx.fillStyle = palette === "light" ? "#ffffff" : "#18181b";
+        ctx.fillRect(0, 0, output.width, output.height);
+        ctx.drawImage(source, 0, 0);
+        saveCanvas(label, output);
+      }}>Export chart PNG</button>}
+      <div style={{ height }} className="relative">
+        {supported ? <canvas ref={canvasRef} role="img" aria-label={label} /> : <p className="text-sm text-zinc-500">Charts need a browser with canvas support.</p>}
+      </div>
     </div>
   );
 }

@@ -7,6 +7,7 @@ import { useGrantMutations, useGrants } from "@/lib/queries";
 import { atLeast, type Page, type Role } from "@/lib/types";
 
 import { fieldClass } from "./Popover";
+import { PublicShare } from "./PublicShare";
 
 const GRANTABLE: Role[] = ["viewer", "commenter", "editor"];
 
@@ -87,6 +88,7 @@ export function ShareDialog({ page }: { page: Page }) {
         {grants.data?.length === 0 && <li className="text-xs text-zinc-500">No one has been given access to this page directly.</li>}
       </ul>
       {(update.error || remove.error) && <p className="text-xs text-rose-600">{message(update.error ?? remove.error)}</p>}
+      {page.my_role === "owner" && page.type === "document" && <PublicShare page={page} />}
     </div>
   );
 }

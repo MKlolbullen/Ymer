@@ -16,7 +16,7 @@ export function errorText(error: unknown, fallback: string) {
 export function Section({ n, title, hint, children }: { n: number; title: string; hint?: ReactNode; children: ReactNode }) {
   return (
     <section className="mb-10" aria-labelledby={`factory-step-${n}`}>
-      <h2 id={`factory-step-${n}`} className="flex items-center gap-2 text-lg font-semibold tracking-tight">
+      <h2 id={`factory-step-${n}`} className="scroll-mt-4 flex items-center gap-2 text-lg font-semibold tracking-tight">
         <span className="flex h-6 w-6 items-center justify-center rounded-full bg-zinc-100 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
           {n}
         </span>

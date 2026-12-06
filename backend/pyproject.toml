@@ -48,6 +48,7 @@ include = ["ymer*"]
 
 [tool.setuptools.package-data]
 "ymer.templates" = ["files/**/*"]
+"ymer.factory.evals" = ["ideas/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

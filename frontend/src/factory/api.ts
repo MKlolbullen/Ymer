@@ -268,7 +268,7 @@ export function useFactory(workspaceId: string, pageId: string) {
     queryKey: factoryKey(workspaceId, pageId),
     queryFn: () => api<{ factory: Factory }>(base(workspaceId, pageId)).then((r) => r.factory),
     // Checks run after a build in the background: follow them until they finish.
-    refetchInterval: (q) => (checksActive(q.state.data?.checks) ? POLL_MS : false),
+    refetchInterval: (q) => (checksActive(q.state.data?.checks) || runActive(q.state.data?.build.latest_run) ? POLL_MS : 15_000),
   });
 }
 
@@ -411,6 +411,10 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
 }
 
 /** Add newly fetched log lines, skipping any already shown. */
+export function runProgress(run: FactoryRun): number {
+  return run.tasks_total > 0 ? Math.max(0, Math.min(100, Math.round(100 * run.tasks_done / run.tasks_total))) : 0;
+}
+
 export function mergeEvents(previous: RunEvent[], next: RunEvent[]): RunEvent[] {
   const last = previous.at(-1)?.seq ?? 0;
   const fresh = next.filter((e) => e.seq > last);
@@ -422,15 +426,26 @@ export function mergeEvents(previous: RunEvent[], next: RunEvent[]): RunEvent[] 
  * fetched every 1.5 s, asking only for lines after the last one shown. When it ends,
  * the factory (stage, file count) and the Tasks database are refreshed.
  */
+export function useFactoryRuns(workspaceId: string, pageId: string) {
+  return useQuery({
+    queryKey: ["factory-runs", workspaceId, pageId],
+    queryFn: () => api<{ runs: FactoryRun[] }>(`${base(workspaceId, pageId)}/runs`).then((r) => r.runs),
+    refetchInterval: 5_000,
+  });
+}
+
 export function useRunLog(workspaceId: string, pageId: string, runId: string | null) {
   const qc = useQueryClient();
   const [run, setRun] = useState<FactoryRun | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const lastSeq = useRef(0);
+  const [disconnected, setDisconnected] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     setRun(null);
     setEvents([]);
+    setDisconnected(false);
     lastSeq.current = 0;
     if (!runId) return;
     let stopped = false;
@@ -441,6 +456,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
           `${base(workspaceId, pageId)}/runs/${runId}?after=${lastSeq.current}`,
         );
         if (stopped) return;
+        setDisconnected(false);
         setRun(r.run);
         const latest = r.events.at(-1);
         if (latest) {
@@ -459,7 +475,10 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
           void qc.invalidateQueries({ queryKey: ["rows", workspaceId] });
         }
       } catch {
-        if (!stopped) timer = setTimeout(poll, POLL_MS * 2);
+        if (!stopped) {
+          setDisconnected(true);
+          timer = setTimeout(poll, POLL_MS * 2);
+        }
       }
     };
     void poll();
@@ -467,9 +486,9 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [workspaceId, pageId, runId, qc]);
+  }, [workspaceId, pageId, runId, qc, attempt]);
 
-  return { run, events };
+  return { run: run?.id === runId ? run : null, events: run?.id === runId ? events : [], disconnected, retry: () => setAttempt((n) => n + 1) };
 }
 
 export function useFactoryFiles(workspaceId: string, pageId: string, enabled: boolean, version: string) {
