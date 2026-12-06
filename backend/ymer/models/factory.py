@@ -109,6 +109,9 @@ class FactoryProject(TimestampMixin, Base):
     ci_fix_streak: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # The AI models this factory uses, by catalog id (ymer.ai.catalog), per role:
+    # {"plan": ..., "build": ...}. A role left out uses the person's model or the default.
+    ai_models: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class FactorySource(Base):

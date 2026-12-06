@@ -323,7 +323,8 @@ same build and review into the next release.
 
 > These screenshots use the demo model and the demo sandbox, so the code is placeholder and the tests were checked
 > rather than run (the checks screenshots ran in the real Docker sandbox). With `YMER_AI_PROVIDER=anthropic` and `YMER_FACTORY_SANDBOX=docker` (or `modal`) the agent
-> writes real code and the tests really run.
+> writes real code and the tests really run. A factory can also plan and build with OpenAI, xAI, Gemini, Venice or a
+> self-hosted model listed in `YMER_AI_MODELS` ([Other AI models](DEVELOPMENT.md#other-ai-models)).
 
 ### Customer portal
 
