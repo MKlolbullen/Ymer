@@ -75,12 +75,13 @@ from ymer.factory.brief import (
     fit_sources,
 )
 from ymer.factory.budget import budget_json, remaining
-from ymer.factory.build import queue_run
+from ymer.factory.build import IN_PROGRESS, TO_DO, queue_run, read_tasks, set_task_status
 from ymer.factory.changes import MAX_SEEN_CHARS, change_json, changes_of, text_hash
 from ymer.factory.ci import checks_json
 from ymer.factory.document import document_state
+from ymer.factory.lease import give_up_lease
 from ymer.factory.releases import delivery_json
-from ymer.factory.runner import sandbox_for, start_inline
+from ymer.factory.runner import recover, sandbox_for, start_inline
 from ymer.factory.stacks import STACKS, stacks_json
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
@@ -125,11 +126,15 @@ def ensure_project(page: Page) -> FactoryProject:
 
 
 def _factory(
-    scope: WorkspaceScope, page_id: uuid.UUID, minimum: Role
+    scope: WorkspaceScope, page_id: uuid.UUID, minimum: Role, *, recover_runs: bool = True
 ) -> tuple[Page, FactoryProject]:
     page = scope.get_page(page_id, minimum)
     if page.type is not PageType.FACTORY:
         raise NotFound()
+    # A build or check whose worker crashed is given up (and queued again) here, so the
+    # page never shows it running forever and a new build is never blocked by it.
+    if recover_runs:
+        recover(current_app._get_current_object(), page.id)
     return page, ensure_project(page)
 
 
@@ -761,6 +766,9 @@ def run_json(run: FactoryRun) -> dict:
         "error": run.error,
         "sandbox": run.context.get("sandbox"),
         "model": run.context.get("model"),
+        "attempt": run.attempt,
+        "retry_of": str(run.retry_of_id) if run.retry_of_id else None,
+        "heartbeat_at": _iso(run.heartbeat_at),
     }
 
 
@@ -897,7 +905,9 @@ def get_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
 @login_required
 def stop_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
     scope = scope_for(workspace_id)
-    _page, project = _factory(scope, page_id, Role.EDITOR)
+    # No recovery first: a stop on a build whose worker died must count as a stop, so
+    # recovery then ends it as stopped instead of failing it and starting it again.
+    _page, project = _factory(scope, page_id, Role.EDITOR, recover_runs=False)
     run = db_session.scalars(
         select(FactoryRun).where(FactoryRun.id == _run(project, run_id).id).with_for_update()
     ).one()
@@ -906,10 +916,18 @@ def stop_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
         run.summary = "Stopped before it started."
         run.finished_at = datetime.now(UTC)
     elif run.status == RunStatus.STOPPING.value:
-        # Asked twice: the worker is gone or stuck, so mark the run stopped now.
+        # Asked twice: the worker is gone or stuck, so mark the run stopped now, and take
+        # its lease so a stuck worker that wakes up cannot write over it.
+        give_up_lease(run)
         run.status = RunStatus.STOPPED.value
         run.summary = "Stopped by a person (the build did not answer)."
         run.finished_at = datetime.now(UTC)
+        # The fenced worker cannot put its task back any more, so do it here (one build
+        # at a time, so what is In progress was this build's).
+        if project.tasks_page_id is not None:
+            for task in read_tasks(db_session, project.tasks_page_id):
+                if task["status"] == IN_PROGRESS:
+                    set_task_status(db_session, project.tasks_page_id, task["row_id"], TO_DO)
     elif run.status == RunStatus.RUNNING.value:
         run.status = RunStatus.STOPPING.value
     db_session.commit()
