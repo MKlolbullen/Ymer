@@ -180,7 +180,7 @@ def _run_idea(
 ) -> IdeaResult:
     from ymer.app import settings_for
     from ymer.db import db_session
-    from ymer.factory.runner import _claim_run, run_now
+    from ymer.factory.runner import _claim_run, _lease, run_now
     from ymer.importing.markdown import markdown_to_state, prepare
 
     result = IdeaResult(id=idea.id, title=idea.title, expected_stack=idea.stack)
@@ -232,7 +232,7 @@ def _run_idea(
         run = c.call("build", "POST", f"{url}/runs", (202,))["run"]
         started = time.monotonic()
         with app.app_context():
-            claimed = _claim_run(db_session, uuid.UUID(run["id"]))
+            claimed = _claim_run(db_session, uuid.UUID(run["id"]), _lease(app))
             db_session.remove()
         if not claimed:
             raise _Stop("build", "Another worker took the build; stop factory workers first.")
