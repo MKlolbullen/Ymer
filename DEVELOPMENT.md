@@ -877,7 +877,9 @@ means per stack) and `workflows.py` (the delivered CI files).
   | dotnet-api | `dotnet format whitespace --verify-no-changes` | `dotnet build -c Release -warnaserror` | the API starts and `GET /health` says ok |
   | nextjs-web | `tsc --noEmit` | `next build` (webpack in the sandbox, since its node_modules is a link) | `next start` serves `/` as HTML and `GET /api/health` says ok |
 
-  Tests are the stack's `sandbox_test`. Lint selects errors only (syntax, undefined
+  Tests are the stack's `sandbox_test`. Stacks with a designed UI then get a **Design**
+  check (see "Design quality of built apps" below), and stacks that ship a container the
+  container check. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
   built before that, lint falls back to compiling every file and says so. The demo
   sandbox recognises the scripts: lint, build and smoke pass when every Python file parses.
@@ -922,6 +924,47 @@ Assumptions for checks, open to change:
   released. A release made with the gate off is not checked afterwards.
 - Auto-fix is off by default, because each fix build spends tokens.
 
+
+### Design quality of built apps
+
+Apps the Factory builds for customers should look designed, not like a default page.
+Packs with a user interface (`static-web`@2, `flask-react`@3, `nextjs-web`@2,
+`electron-desktop`@2, `expo-mobile`@2) carry a `design` section (see
+[stack packs](docs/engineering/stack-packs.md#design)), which does three things.
+Code: `ymer/factory/design.py` (the check), the packs' `design/` folders.
+
+- **A starter design system.** Before the first task, the build adds the pack's starter
+  to the app (`Workbench.add_design_system`, logged as "Added the design system"): for
+  web and desktop a `theme.css` with colour, type, space, radius, shadow and motion
+  tokens, light and dark palettes (system setting, or `data-theme`), styles for the
+  base elements, and a small set of classes (app header, page header, card, list, field,
+  button variants, badge, alert, empty state, skeleton); for mobile a `src/theme.ts`
+  with light and dark palettes, spacing, radius, a type scale, the touch target size and
+  `useTheme()`. A file the app already has is never replaced, so a palette the build
+  tuned survives rebuilds.
+- **A design guide for the build agent.** The pack's `design/GUIDE.md` goes into every
+  task's context in `<design_guide>` tags: use the tokens, layout and hierarchy, the
+  loading, empty, error and success states of every view, accessibility, copy written
+  for the product, no outside fonts or images. The architecture stage also writes a
+  **Design direction** for UI stacks (personality, accent colour, greys, corners,
+  density, key screens and their states), shown in the Architecture document; the first
+  UI task tunes the starter palette to it.
+- **A design check.** After the four sandbox steps, `check_design` reads the app's UI
+  files (no sandbox; tests, `node_modules`, a Flask `backend/` and Electron's `main/`
+  are skipped) and fails on: the design system deleted or not loaded; text tokens below
+  4.5:1 contrast in the light or dark palette (`text`, `text-muted`, `accent`, `danger`,
+  `success` on `bg`/`surface`, `on-accent` on `accent`); an HTML page without `lang` or
+  a viewport; an `img`/`Image` without alt; an input, select, textarea or `TextInput`
+  without a label; a button or `Pressable` without a name; a `:focus` rule that removes
+  the outline with nothing in its place; lorem ipsum; more than 12 different literal
+  colours outside the design system. It warns about a few literal colours, pixel font
+  sizes, many inline styles, no top-level heading, `alert()` dialogs and "Hello world".
+  A failure blocks the release and becomes a fix task with the report, like any check.
+
+Factories pinned to the earlier pack versions keep their old checks until their
+architecture is designed again. The check reads source text, so it catches the usual
+signs of a generic UI, not every visual problem: the live preview is still where a
+person judges the result.
 
 ### Factory eval: the success rate on sample ideas (YM-01-06)
 

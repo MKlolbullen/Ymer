@@ -2,8 +2,10 @@
 
 After every passed build, and whenever an editor asks, the app's current files are
 checked in the build sandbox: lint, build, tests and a smoke run, each one shell script
-from ``ymer.factory.ci_scripts`` run in a fresh sandbox (``execute_ci``). Every step
-runs even when an earlier one fails, so a failure report is complete.
+from ``ymer.factory.ci_scripts`` run in a fresh sandbox (``execute_ci``), then the design
+check for stacks with a designed UI (``ymer.factory.design``) and the container check for
+stacks that ship one. Every step runs even when an earlier one fails, so a failure report
+is complete.
 
 What happens with the result:
 
@@ -39,6 +41,8 @@ from ymer.factory.changes import append_tasks, next_number
 from ymer.factory.ci_scripts import STEPS, ci_files, step_command
 from ymer.factory.container import STEP as CONTAINER_STEP
 from ymer.factory.container import check_container
+from ymer.factory.design import STEP as DESIGN_STEP
+from ymer.factory.design import check_design
 from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
 from ymer.factory.packs import PackError, pack_for
 from ymer.factory.releases import current_files, recorded_pack
@@ -257,6 +261,12 @@ def _execute_ci(
             )
             ci.steps = list(steps)  # a new list, so the JSON column is saved
             session.commit()  # the page follows along step by step
+        # Stacks with a designed UI: read the UI against the design rules.
+        design = check_design(files, stack)
+        if design is not None:
+            steps.append(design)
+            ci.steps = list(steps)
+            session.commit()
         # Stacks delivered as a container: build the image they ship, and try it.
         container = check_container(apphost, ci.factory_id, files, stack, settings)
         if container is not None:
@@ -482,8 +492,8 @@ def auto_fix(
 # --- history database ------------------------------------------------------------------
 
 STEP_OPTIONS = ["Passed", "Failed", "Skipped", "Not run"]
-# The columns of the history: the sandbox steps, then the container check.
-HISTORY_STEPS = (*STEPS, CONTAINER_STEP)
+# The columns of the history: the sandbox steps, then the design and container checks.
+HISTORY_STEPS = (*STEPS, DESIGN_STEP, CONTAINER_STEP)
 COLORS = {
     "Passed": "green",
     "Failed": "red",
@@ -559,19 +569,21 @@ def _history_page(session: Session, project: FactoryProject, user_id: uuid.UUID 
 
 
 def _add_missing_columns(session: Session, page: Page) -> None:
-    """Checks pages made before the container check get its column."""
+    """Checks pages made before the design or container check get their columns."""
     props = list(properties_of(session, page.id))
     names = {p.name for p in props}
+    position = max((p.position for p in props), default=0)
     for _key, name in HISTORY_STEPS:
         if name in names:
             continue
+        position += 1
         session.add(
             DatabaseProperty(
                 workspace_id=page.workspace_id,
                 database_id=page.id,
                 name=name,
                 type=PropertyType.SELECT,
-                position=max((p.position for p in props), default=0) + 1,
+                position=position,
                 config={
                     "options": [
                         {**o, "color": COLORS.get(o["name"], o.get("color"))}

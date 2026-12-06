@@ -1,0 +1,74 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "electron-desktop",
+  "version": 2,
+  "status": "experimental",
+  "name": "Desktop app (Electron)",
+  "summary": "A desktop app for Linux, Windows and macOS: an Electron window with HTML, CSS and JavaScript.",
+  "good_for": "Desktop tools that work offline, with local files, menus and a window of their own.",
+  "languages": "JavaScript (ES modules, Node 22), HTML and CSS, Electron 45",
+  "kind": "desktop",
+  "platforms": [
+    "linux",
+    "windows",
+    "macos"
+  ],
+  "test_command": "node --test",
+  "delivers": "An Electron project, with CI that builds installers for Linux (AppImage, .deb), Windows (.exe) and macOS (.dmg)",
+  "layout": "package.json (type module, main main/main.mjs, electron and electron-builder as devDependencies, a build section for electron-builder). The main process in main/main.mjs opens a BrowserWindow with contextIsolation, sandbox and no nodeIntegration, loading renderer/index.html, with paths built from import.meta.url. main/preload.cjs (CommonJS) exposes a small API with contextBridge, and the main process answers it with ipcMain.handle. The page is renderer/index.html, renderer/styles.css and renderer/*.mjs; it reaches the computer only through window.api. App logic lives in src/*.mjs as plain ES modules without Electron imports, shared by both processes; tests in tests/*.test.mjs use node:test and node:assert and import from ../src/. No npm packages besides electron and electron-builder. renderer/theme.css is the design system (tokens and base styles); renderer/index.html links it before renderer/styles.css.",
+  "sandbox": {
+    "image": "ymer-factory/electron-desktop:1",
+    "test": "node --test 'tests/**/*.test.mjs'"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "design": {
+    "system": "web",
+    "guide": "design/GUIDE.md",
+    "starter": {
+      "renderer/theme.css": "design/theme.css"
+    },
+    "tokens": "renderer/theme.css"
+  },
+  "reference": "reference",
+  "feature": {
+    "src/{{name}}.mjs": "feature/feature.mjs",
+    "tests/{{name}}.test.mjs": "feature/feature.test.mjs"
+  },
+  "components": [
+    {
+      "name": "Window",
+      "kind": "ui",
+      "detail": "The app's pages in renderer/, reaching the computer only through the preload API."
+    },
+    {
+      "name": "Main process",
+      "kind": "service",
+      "detail": "Opens the window, owns files and menus, and answers the page over IPC."
+    },
+    {
+      "name": "Core logic",
+      "kind": "library",
+      "detail": "The rules of the app as plain ES modules, shared by both processes."
+    }
+  ],
+  "keywords": [
+    "desktop app",
+    "desktop application",
+    "electron",
+    "windows app",
+    "mac app",
+    "macos app",
+    "linux app",
+    "native desktop"
+  ]
+}
