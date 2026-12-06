@@ -51,6 +51,10 @@ STATUSES = ("supported", "experimental")
 # is started and served at its own address (see ymer.factory.previews).
 PREVIEWS = ("static", "container")
 CONTAINER_KEYS = {"dockerfile", "port", "path", "args", "ready_seconds"}
+# The design section of a pack with a user interface (see ymer.factory.design).
+DESIGN_SYSTEMS = ("web", "native")
+DESIGN_KEYS = {"system", "guide", "starter", "tokens"}
+MAX_GUIDE_CHARS = 8000
 # The programs a pack's test command may start. The sandbox has no network and runs as
 # nobody, so this is about keeping manifests reviewable, not about containment.
 PROGRAMS = frozenset(
@@ -96,6 +100,8 @@ class Pack:
     # How the delivered container is built and tried (None when the stack ships none):
     # {dockerfile, port, path, ready_seconds} for a server, {dockerfile, args} for a tool.
     container: Mapping[str, Any] | None
+    # {system, guide, starter, tokens} for stacks with a designed UI, else None.
+    design: Mapping[str, Any] | None
     builtin: bool
     components: tuple[tuple[str, str, str], ...]
     keywords: tuple[str, ...]
@@ -137,6 +143,16 @@ class Pack:
         src = self.manifest["deliver"].get("ci", {}).get(provider)
         return self.files[src] if src else None
 
+    def design_guide(self) -> str:
+        """The design rules the build agent follows (empty for stacks without a UI)."""
+        return self.files[self.design["guide"]] if self.design else ""
+
+    def design_files(self) -> dict[str, str]:
+        """The starter design system added to the app before its first task."""
+        if not self.design:
+            return {}
+        return {dest: self.files[src] for dest, src in self.design["starter"].items()}
+
     def reference_files(self, app: str = "App") -> dict[str, str]:
         """The reference app, with ``{{app}}`` filled in (empty when the pack has none)."""
         folder = self.manifest.get("reference")
@@ -145,9 +161,12 @@ class Pack:
         folder = folder.rstrip("/") + "/"
         values = app_values(app)
         return {
-            path[len(folder) :]: fill(text, **values)
-            for path, text in sorted(self.files.items())
-            if path.startswith(folder)
+            **self.design_files(),  # the reference app is built on the starter design system
+            **{
+                path[len(folder) :]: fill(text, **values)
+                for path, text in sorted(self.files.items())
+                if path.startswith(folder)
+            },
         }
 
     def feature_files(self, *, name: str, title: str, detail: str, app: str) -> dict[str, str]:
@@ -184,6 +203,7 @@ class Pack:
             "status": self.status,
             "preview": self.preview,
             "container": dict(self.container) if self.container else None,
+            "design": self.design["system"] if self.design else None,
             "builtin": self.builtin,
         }
 
@@ -323,6 +343,33 @@ def check_container(container: Any, deliver: Any) -> dict | None:
     return out
 
 
+def check_design(design: Any, need: Any) -> dict | None:
+    """The ``design`` section: the design ``guide`` the build agent follows, the
+    ``starter`` files (app path -> pack file) added before the first task, which of them
+    holds the colour ``tokens`` the design check measures, and the ``system`` (``web``
+    for CSS custom properties, ``native`` for a theme module with light and dark
+    palettes)."""
+    if design is None:
+        return None
+    if not isinstance(design, dict) or set(design) - DESIGN_KEYS:
+        raise PackError(f"design may hold {', '.join(sorted(DESIGN_KEYS))}.")
+    system = design.get("system")
+    if system not in DESIGN_SYSTEMS:
+        raise PackError(f"design.system must be one of {', '.join(DESIGN_SYSTEMS)}.")
+    guide = need(design.get("guide"), "design.guide")
+    starter = design.get("starter")
+    if not isinstance(starter, dict) or not starter:
+        raise PackError("design.starter must map app paths to pack files.")
+    out_starter = {}
+    for dest, src in starter.items():
+        dest = safe_dest(dest, "A design starter file")
+        out_starter[dest] = need(src, f"design.starter[{dest!r}]")
+    tokens = design.get("tokens")
+    if tokens not in out_starter:
+        raise PackError("design.tokens must be one of the design.starter files.")
+    return {"system": system, "guide": guide, "starter": out_starter, "tokens": tokens}
+
+
 def _text(m: Mapping, key: str) -> str:
     value = m.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -433,6 +480,9 @@ def load_pack(folder: Path, *, builtin: bool = False) -> Pack:
         for c in components
     ):
         raise PackError("components must be a list of {name, kind, detail}.")
+    design = check_design(m.get("design"), need)
+    if design and len(tree[design["guide"]]) > MAX_GUIDE_CHARS:
+        raise PackError(f"design.guide is longer than {MAX_GUIDE_CHARS} characters.")
     keywords = m.get("keywords", [])
     if not isinstance(keywords, list) or not all(isinstance(k, str) for k in keywords):
         raise PackError("keywords must be a list of words.")
@@ -448,6 +498,7 @@ def load_pack(folder: Path, *, builtin: bool = False) -> Pack:
         status=status,
         preview=preview,
         container=container,
+        design=design,
         builtin=builtin,
         components=tuple((c["name"], c["kind"], c["detail"]) for c in components),
         keywords=tuple(k.lower() for k in keywords),

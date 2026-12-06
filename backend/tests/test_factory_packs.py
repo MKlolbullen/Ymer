@@ -87,9 +87,10 @@ def test_the_built_in_catalog_keeps_the_stack_order_and_fields():
     assert cat.keys()[: len(FIVE)] == FIVE
     for key in FIVE:
         pack = STACKS[key]
-        # Stacks delivered as a container are at version 2 (they gained a container check).
+        # Stacks delivered as a container gained a container check in version 2; stacks
+        # with a UI gained a design system and check (static-web 2, flask-react 3).
         assert pack.builtin and pack.status == "supported"
-        assert pack.version == (1 if key == "static-web" else 2)
+        assert pack.version == {"static-web": 2, "flask-react": 3}.get(key, 2)
         assert pack.digest == digest_of(read_tree(BUILTIN / key / str(pack.version)))
         assert set(pack.ci_files()) >= {f".ymer-ci/{s}.sh" for s in packs.STEP_KEYS}
     listed = {s["key"]: s for s in stacks_json()}
