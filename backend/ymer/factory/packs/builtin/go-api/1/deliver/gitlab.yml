@@ -1,0 +1,14 @@
+# Written by Ymer Factory: the checks Ymer runs before every release (lint, build,
+# tests and a smoke run), using the scripts in .ymer-ci/. Edit freely.
+stages:
+  - checks
+
+ymer-checks:
+  stage: checks
+  image: golang:1.27-bookworm
+  timeout: 20 minutes
+  script:
+    - sh .ymer-ci/lint.sh
+    - sh .ymer-ci/build.sh
+    - sh .ymer-ci/test.sh
+    - sh .ymer-ci/smoke.sh
