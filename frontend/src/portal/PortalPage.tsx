@@ -319,7 +319,12 @@ export function PortalPage() {
         {p.live && (
           <section className={card} aria-labelledby="live">
             <h2 id="live" className="text-lg font-semibold">Your app</h2>
-            {p.live.url ? (
+            {p.live.url && p.live.simulated ? (
+              <p className="mt-1 text-sm text-zinc-500">
+                Release {p.live.release_number} is deployed on a demo server, so nothing runs at
+                its address yet. The team will share the real address.
+              </p>
+            ) : p.live.url ? (
               <p className="mt-1 flex flex-wrap items-center gap-2 text-sm">
                 <span>
                   Release {p.live.release_number} is live

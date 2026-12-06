@@ -419,6 +419,11 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
                   </li>
                 ))}
               </ul>
+              {deployActions.deploy.isError && (
+                <p role="alert" className="mt-1 text-sm text-rose-600">
+                  {errorText(deployActions.deploy.error, "The deploy could not start.")}
+                </p>
+              )}
             </div>
           )}
         </>

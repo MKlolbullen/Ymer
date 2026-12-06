@@ -79,7 +79,7 @@ function TargetForm({
     saveTarget.mutate(body, {
       onSuccess: () => {
         setPrivateKey("");
-        if (kind === "hosted" || t?.kind === "ssh") onDone();
+        onDone();
       },
     });
   };
@@ -349,6 +349,11 @@ function SshSetup({ page, state }: { page: Page; state: DeployState }) {
           {errorText(check.error, "The check failed.")}
         </p>
       )}
+      {saveTarget.isError && (
+        <p role="alert" className="text-rose-600">
+          {errorText(saveTarget.error, "The pinned host key could not be cleared.")}
+        </p>
+      )}
     </div>
   );
 }
@@ -411,7 +416,21 @@ export function DeployPanel({
   const actions = useDeployActions(page.workspace_id, page.id);
   const [editing, setEditing] = useState(false);
   const state = deploy.data;
-  if (!release.deployable || !state) return null;
+  if (!release.deployable) return null;
+  if (!state) {
+    if (!deploy.isError) return null; // still loading
+    return (
+      <div className="mt-5">
+        <h3 className="mb-1 text-sm font-medium">Deploy</h3>
+        <p role="alert" className="text-sm text-rose-600">
+          {errorText(deploy.error, "The deploy settings could not be loaded.")}{" "}
+          <button onClick={() => deploy.refetch()} className={quiet}>
+            Try again
+          </button>
+        </p>
+      </div>
+    );
+  }
   const t = state.target;
   const live = state.live;
   const going = state.deploying;

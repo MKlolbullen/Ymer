@@ -282,6 +282,8 @@ def _live(session: Session, project: FactoryProject) -> dict | None:
         "url": live.url if live else None,
         "release_number": number(live),
         "live_at": _iso(live.live_at) if live else None,
+        # A demo server (no app containers) records deploys but runs nothing.
+        "simulated": bool(live and live.simulated),
         "deploying_release": number(going),
     }
 

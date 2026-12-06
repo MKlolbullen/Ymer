@@ -81,6 +81,8 @@ export type PortalProject = {
     url: string | null;
     release_number: number | null;
     live_at: string | null;
+    /** A demo server recorded the deploy, but nothing runs at the address. */
+    simulated?: boolean;
     deploying_release: number | null;
   } | null;
   events: CustomerEvent[];
