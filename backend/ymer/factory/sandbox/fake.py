@@ -2,8 +2,8 @@
 
 It cannot tell whether code works, so it only does what is safe in-process: it parses
 Python files (``ast.parse``, which never executes them), counts test functions, and
-reports a pass when there are tests and every Python file parses. JavaScript tests are
-counted, not checked. The result is marked ``simulated`` so the UI can say so.
+reports a pass when there are tests and every Python file parses. JavaScript, Go, Rust
+and C# tests are counted, not checked. The result is marked ``simulated`` so the UI can say so.
 
 Check scripts (``sh .ymer-ci/<step>.sh``) are recognised: the test step works as above,
 and lint, build and smoke pass when every Python file parses.
@@ -16,6 +16,9 @@ from ymer.factory.sandbox import ExecResult
 
 JS_TEST = re.compile(r"\btest\s*\(|\bit\s*\(")
 CI_STEP = re.compile(r"^sh \.ymer-ci/(\w+)\.sh$")
+GO_TEST = re.compile(r"^func Test\w*\(\w+ \*testing\.T\)", re.M)
+RUST_TEST = re.compile(r"#\[(?:tokio::)?test\]")
+CS_TEST = re.compile(r"\[(?:Fact|Theory)\b")
 
 
 class FakeSandbox:
@@ -44,8 +47,13 @@ class FakeSandbox:
                     )
                     tests += found
                     lines.append(f"{path}: {found} test(s)")
-            elif ".test." in name:
-                found = len(JS_TEST.findall(content))
+            elif ".test." in name or name.endswith(("_test.go", ".rs", ".cs")):
+                pattern = {"go": GO_TEST, "rs": RUST_TEST, "cs": CS_TEST}.get(
+                    name.rsplit(".", 1)[-1], JS_TEST
+                )
+                found = len(pattern.findall(content))
+                if not found and ".test." not in name:
+                    continue  # Rust and C# files without tests
                 tests += found
                 lines.append(f"{path}: {found} test(s)")
         if errors:

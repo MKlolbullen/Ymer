@@ -8,16 +8,26 @@ and the files written so far, and works with these tools until it calls ``finish
   in the sandbox, never in Ymer's own process.
 
 The conversation is provider specific (:class:`AgentSession`): Claude uses tool use over
-the Messages API (``AnthropicAgent``), and the fake provider follows a script
+the Messages API (``AnthropicAgent``), every other provider uses function calling over
+OpenAI-style Chat Completions (``ChatCompletionsAgent``: OpenAI, xAI, Gemini, Venice and
+self-hosted servers such as Ollama or vLLM), and the fake provider follows a script
 (``ymer.factory.fake_agent``). Everything a model sends back is untrusted: tool inputs are
 checked against their schema here before anything runs.
 """
 
+import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ymer.ai.providers import AiError, AiRefused, ChatProvider
+from ymer.ai.providers import (
+    AiError,
+    AiRefused,
+    ChatProvider,
+    OpenAICompatibleProvider,
+    capped,
+)
 
 log = logging.getLogger(__name__)
 
@@ -178,7 +188,7 @@ class AnthropicAgent:
         errors = p._anthropic
         kwargs: dict[str, Any] = {
             "model": p.model,
-            "max_tokens": 32_000,
+            "max_tokens": capped(p, 32_000),
             "system": self.system,
             "messages": self.messages,
             "tools": self.tools,
@@ -246,17 +256,205 @@ class AnthropicAgent:
         self.messages.append({"role": "user", "content": text})
 
 
+# --- OpenAI-style Chat Completions (every other provider) -------------------------------
+
+# Cached prompt tokens are billed at a fraction of fresh ones by every provider that
+# reports them; count them like Claude's cache reads, at a tenth.
+CACHED_TOKEN_WEIGHT = 10
+DEFAULT_COMPATIBLE_OUTPUT = 16_000
+
+
+def function_tools() -> list[dict]:
+    """The build tools in the Chat Completions ``tools`` format."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["input_schema"],
+            },
+        }
+        for t in TOOLS
+    ]
+
+
+def _estimate_tokens(*parts: Any) -> int:
+    """About four characters a token: used only when a server reports no usage, so an
+    unknown count is never taken as free."""
+    return sum(len(json.dumps(p, default=str)) for p in parts) // 4
+
+
+class ChatCompletionsAgent:
+    """Function calling over ``/chat/completions``, one request per step.
+
+    Servers differ in small ways, so the reply is read defensively: a missing call id is
+    made up, arguments that are not a JSON object go back to the model as an error, and
+    a reply without usage counts by its size.
+    """
+
+    def __init__(
+        self, provider: OpenAICompatibleProvider, *, system: str, context: str, first: str
+    ) -> None:
+        self.provider = provider
+        # The context sits at the start of the system message, which stays the same for
+        # every step, so servers with prompt caching reuse it.
+        self.messages: list[dict] = [
+            {"role": "system", "content": f"{system}\n\n{context}"},
+            {"role": "user", "content": first},
+        ]
+        self.tools = function_tools()
+        self.max_tokens = getattr(provider, "max_output_tokens", None) or (
+            32_000 if provider.hosted else DEFAULT_COMPATIBLE_OUTPUT
+        )
+
+    def step(self) -> AgentTurn:
+        body = {"messages": self.messages, "tools": self.tools, "tool_choice": "auto"}
+        data = self.provider.chat(body, self.max_tokens, retries=2)
+        try:
+            choice = data["choices"][0]
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AiError("The AI provider sent an answer Ymer could not read.") from exc
+        if not isinstance(message, dict):
+            raise AiError("The AI provider sent an answer Ymer could not read.")
+        finish = choice.get("finish_reason") or "stop"
+        if finish == "content_filter" or message.get("refusal"):
+            raise AiRefused("The model declined to continue this build.")
+
+        text = message.get("content") if isinstance(message.get("content"), str) else ""
+        raw_calls = message.get("tool_calls") or []
+        if not isinstance(raw_calls, list):
+            raw_calls = []
+        calls: list[ToolCall] = []
+        echoed: list[dict] = []
+        for raw in raw_calls:
+            fn = raw.get("function") if isinstance(raw, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            call_id = str(raw.get("id") or f"call_{uuid.uuid4().hex[:24]}")
+            name = str(fn.get("name") or "")
+            arguments = fn.get("arguments")
+            try:
+                data_in = json.loads(arguments or "{}") if isinstance(arguments, str) else arguments
+            except json.JSONDecodeError:
+                data_in = None
+            error = (
+                validate_input(name, data_in)
+                if isinstance(data_in, dict)
+                else "The arguments were not a JSON object."
+            )
+            if finish == "length":
+                error = "Your reply was cut off. Write smaller files, or one file per call."
+            calls.append(
+                ToolCall(call_id, name, data_in if isinstance(data_in, dict) else {}, error)
+            )
+            echoed.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": arguments
+                        if isinstance(arguments, str)
+                        else json.dumps(arguments or {}),
+                    },
+                }
+            )
+        reply: dict[str, Any] = {"role": "assistant", "content": text or None}
+        if echoed:
+            reply["tool_calls"] = echoed
+        else:
+            reply["content"] = text or ""
+        self.messages.append(reply)
+
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+        if usage and isinstance(usage.get("prompt_tokens"), int):
+            prompt = usage.get("prompt_tokens") or 0
+            details = usage.get("prompt_tokens_details") or {}
+            cached = details.get("cached_tokens") or 0 if isinstance(details, dict) else 0
+            cached = min(cached, prompt) if isinstance(cached, int) else 0
+            tokens = (
+                prompt
+                - cached
+                + cached // CACHED_TOKEN_WEIGHT
+                + (usage.get("completion_tokens") or 0)
+            )
+        else:
+            tokens = _estimate_tokens(self.messages, self.tools)
+        stop = {"length": "max_tokens", "tool_calls": "tool_use"}.get(finish, "end_turn")
+        return AgentTurn(text or "", calls, stop, tokens)
+
+    def add_results(self, results: list[ToolResult]) -> None:
+        for r in results:
+            content = f"Error: {r.content}" if r.is_error else r.content
+            self.messages.append(
+                {"role": "tool", "tool_call_id": r.call_id, "content": content or "(no output)"}
+            )
+
+    def nudge(self, text: str) -> None:
+        self.messages.append({"role": "user", "content": text})
+
+
 def start_session(
     chat: ChatProvider, *, context: str, first: str, script: dict[str, Any]
 ) -> AgentSession:
     """A conversation for one task. ``script`` drives the fake provider only."""
     if chat.name == "anthropic":
         return AnthropicAgent(chat, system=AGENT_SYSTEM, context=context, first=first)
+    if isinstance(chat, OpenAICompatibleProvider):
+        return ChatCompletionsAgent(chat, system=AGENT_SYSTEM, context=context, first=first)
     if chat.name == "fake":
         from ymer.factory.fake_agent import FakeAgent
 
         return FakeAgent(script)
-    raise AiError(
-        "Builds need a model that can use tools. Set YMER_AI_PROVIDER=anthropic "
-        "(or fake for a demo)."
+    raise AiError(f"Builds cannot use the {chat.name} provider: it has no tool calling here.")
+
+
+def can_build(chat: ChatProvider) -> bool:
+    """Whether :func:`start_session` has a build agent for this provider."""
+    return chat.name in {"anthropic", "fake"} or isinstance(chat, OpenAICompatibleProvider)
+
+
+CHECK_SYSTEM = "You are checking that tool calling works. Answer only with a tool call."
+
+
+def check_tools(chat: ChatProvider) -> dict[str, Any]:
+    """Ask the model for one ``finish_task`` call: the smallest proof a build can run.
+
+    Returns ``{"ok", "message", "tokens"}``; provider errors are raised as :class:`AiError`.
+    """
+    if not can_build(chat):
+        return {"ok": False, "message": "This provider has no build agent.", "tokens": 0}
+    agent = start_session(
+        chat,
+        context="This is a connection check, not a build.",
+        first=(
+            'Call the finish_task tool now with outcome "blocked" and the summary '
+            '"connection check". Do not call any other tool.'
+        ),
+        script={},
     )
+    if isinstance(agent, AnthropicAgent):
+        agent.system[0]["text"] = CHECK_SYSTEM
+    elif isinstance(agent, ChatCompletionsAgent):
+        agent.messages[0]["content"] = CHECK_SYSTEM
+        agent.max_tokens = min(agent.max_tokens, 2_000)
+    else:
+        return {"ok": True, "message": "The demo model always works.", "tokens": 0}
+    turn = agent.step()
+    finished = [c for c in turn.calls if c.name == "finish_task"]
+    if finished and not finished[0].error:
+        return {"ok": True, "message": "The model called a tool correctly.", "tokens": turn.tokens}
+    if turn.calls:
+        problem = turn.calls[0].error or f"it called {turn.calls[0].name!r} instead"
+        return {
+            "ok": False,
+            "message": f"The model's tool call was wrong: {problem}",
+            "tokens": turn.tokens,
+        }
+    return {
+        "ok": False,
+        "message": "The model answered in text instead of calling a tool, so it cannot build.",
+        "tokens": turn.tokens,
+    }

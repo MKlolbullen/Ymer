@@ -385,6 +385,11 @@ def test_expo_app_ids_are_valid_bundle_ids():
         ("An Android and iOS app to track tips.", "expo-mobile"),
         ("A phone app for the team.", "expo-mobile"),
         ("A desktop app for Windows and Linux.", "electron-desktop"),
+        ("A small service written in Go for our platform team.", "go-api"),
+        ("A fast command-line tool in Rust.", "rust-cli"),
+        ("An ASP.NET Core API, since our team runs .NET.", "dotnet-api"),
+        ("A C# backend for the tills.", "dotnet-api"),
+        ("A Next.js app for our meetups.", "nextjs-web"),
         ("A command-line tool.", "python-cli"),
     ],
 )
@@ -392,6 +397,49 @@ def test_the_demo_planner_picks_packs_by_their_keywords(brief, key):
     from ymer.factory.fake import _pick_stack
 
     assert _pick_stack(brief)[0] == key
+
+
+LANGUAGE_PACKS = ["go-api", "rust-cli", "dotnet-api", "nextjs-web"]
+
+
+@pytest.mark.parametrize("key", LANGUAGE_PACKS)
+def test_language_packs_bring_a_reference_app_a_feature_template_and_a_container(key):
+    pack = STACKS[key]
+    assert pack.status == "experimental"
+    files = pack.reference_files('Tip "Jar" */')
+    assert files and not any("{{" in text for text in files.values())
+    feature = pack.feature_files(
+        name="addTip", title='Add a "tip" */ {x}', detail="a\nb $y", app="X"
+    )
+    assert len(feature) >= 1 and not any("{{" in t for t in feature.values())
+    assert all("addTip" in path for path in feature)
+    # Every new pack ships a Dockerfile, so its releases can run as a container.
+    assert "Dockerfile" in pack.manifest["deliver"]["files"]
+    for provider in ("github", "gitlab"):
+        workflow = pack.ci_workflow(provider)
+        assert all(f".ymer-ci/{step}.sh" in workflow for step in ("lint", "build", "test", "smoke"))
+
+
+def test_language_pack_reference_apps_are_named_after_the_app():
+    cargo = STACKS["rust-cli"].reference_files("Log Scanner 2")
+    assert 'name = "log-scanner-2"' in cargo["Cargo.toml"]
+    assert "CARGO_BIN_EXE_log-scanner-2" in cargo["tests/cli.rs"]
+    assert json.loads(STACKS["nextjs-web"].reference_files("2 Fast")["package.json"])["name"] == (
+        "2-fast"
+    )
+
+
+def test_the_demo_sandbox_counts_go_rust_and_csharp_tests():
+    from ymer.factory.sandbox.fake import FakeSandbox
+
+    for key in LANGUAGE_PACKS:
+        pack = STACKS[key]
+        files = pack.reference_files("X")
+        files |= pack.feature_files(name="addTip", title="Add", detail="", app="X")
+        result = FakeSandbox().run(files, pack.sandbox_test, image=pack.image, timeout=5)
+        assert result.ok and result.simulated, (key, result.output)
+    only_code = {"src/main.rs": "fn main() {}\n", "Program.cs": "return;\n"}
+    assert FakeSandbox().run(only_code, "cargo test", image="x", timeout=5).exit_code == 5
 
 
 # --- checks, fixes, releases and delivery keep the build's pack ----------------------------------

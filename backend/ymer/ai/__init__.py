@@ -107,6 +107,12 @@ def build_services(settings: Settings) -> AiServices:
 
 
 def init_ai(app: Flask, settings: Settings) -> None:
+    from ymer.ai.catalog import CatalogError, parse_catalog
+
+    try:
+        parse_catalog(settings.ai_models)  # a bad list stops the server now, not a build
+    except CatalogError as exc:
+        raise RuntimeError(str(exc)) from exc
     app.extensions["ymer_ai"] = build_services(settings)
 
 

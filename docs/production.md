@@ -72,6 +72,9 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   `ymerctl compose exec api flask --app wsgi create-user`.
 - `YMER_AI_PROVIDER=anthropic` and `ANTHROPIC_API_KEY=...` for Claude. Workspace owners
   can also bring their own key in the app.
+- `YMER_AI_MODELS` to let factories plan and build with other models (OpenAI, xAI,
+  Gemini, Venice or a self-hosted OpenAI-compatible server). Keys go in their own
+  variables; see [Other AI models](../DEVELOPMENT.md#other-ai-models).
 - `YMER_FACTORY_SANDBOX=modal` with `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` to run
   Factory builds for real. The apps' own containers (the container check and live
   previews) then run on Modal too.

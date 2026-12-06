@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Page } from "@/lib/types";
 
 import { passRateText, stepRows } from "./Checks";
+import { modelText } from "./Models";
 import {
   briefApproved,
   budgetShare,
@@ -284,5 +285,17 @@ describe("platformLabel", () => {
   it("names known platforms and keeps the rest", () => {
     expect(["android", "ios", "macos", "web"].map(platformLabel)).toEqual(["Android", "iOS", "macOS", "Web"]);
     expect(platformLabel("haiku-os")).toBe("haiku-os");
+  });
+});
+
+describe("model choice", () => {
+  it("names a model with its provider once", () => {
+    expect(modelText({ id: "gpt", label: "gpt-5.5 (OpenAI)", provider: "openai", provider_label: "OpenAI" })).toBe(
+      "gpt-5.5 (OpenAI)",
+    );
+    expect(modelText({ id: "local", label: "Our GPU box", provider: "openai-compatible", provider_label: "OpenAI-compatible" })).toBe(
+      "Our GPU box · OpenAI-compatible",
+    );
+    expect(modelText(null)).toBe("no model");
   });
 });

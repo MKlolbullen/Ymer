@@ -23,6 +23,7 @@ import {
   type FactoryQuestion,
 } from "./api";
 import { Build } from "./Build";
+import { ModelLine } from "./Models";
 import { Deliver, Review } from "./Deliver";
 import { Iterate } from "./Changes";
 import { CustomerPanel } from "@/portal/CustomerPanel";
@@ -258,7 +259,11 @@ export function FactoryPage({ page }: { page: Page }) {
           ["Checks", f.checks.latest?.status ?? "Not run"],
         ].map(([label, value]) => <div key={label} className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800"><p className="text-xs text-zinc-500">{label}</p><p className="mt-1 text-sm font-medium capitalize">{value}</p></div>)}
       </div>
-      <p className="mb-3 text-xs text-zinc-500">AI for new work: {status.data?.provider ?? "—"} / {status.data?.model ?? "—"} · <Link to={`/w/${page.workspace_id}/settings`} className="underline">Configure provider</Link></p>
+      {f.ai ? (
+        <ModelLine page={page} factory={f} />
+      ) : (
+        <p className="mb-3 text-xs text-zinc-500">AI for new work: {status.data?.provider ?? "—"} / {status.data?.model ?? "—"} · <Link to={`/w/${page.workspace_id}/settings`} className="underline">Configure provider</Link></p>
+      )}
       <Stepper factory={f} />
       {f.customer && <CustomerPanel page={page} factory={f} />}
 

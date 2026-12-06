@@ -127,6 +127,9 @@ class Settings(BaseSettings):
     ai_api_key: str | None = None
     ai_base_url: str | None = None
     ai_timeout: float = 120.0
+    # More chat models a Factory project can pick, besides the default above: a JSON list
+    # (see ymer/ai/catalog.py). Keys are named by environment variable, never written here.
+    ai_models: str | None = None
     # Embeddings for semantic search and Q&A. Claude has no embeddings API, so this is
     # separate: "fake" (hashed bag of words, no network) or "openai" (an OpenAI-compatible
     # /embeddings endpoint, e.g. Ollama with nomic-embed-text).

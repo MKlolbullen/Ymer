@@ -163,6 +163,12 @@ def register_cli(app: Flask) -> None:
     @click.option(
         "--usd-per-mtok", type=float, help="Blended price per million build tokens, for cost."
     )
+    @click.option(
+        "--model",
+        "model_id",
+        help="Plan and build with this model from YMER_AI_MODELS (default: the server's).",
+    )
+    @click.option("--plan-model", help="Write the brief and architecture with this model.")
     def factory_eval(
         only: str | None,
         out: str | None,
@@ -172,6 +178,8 @@ def register_cli(app: Flask) -> None:
         auto_fix: bool,
         keep: bool,
         usd_per_mtok: float | None,
+        model_id: str | None,
+        plan_model: str | None,
     ) -> None:
         """Build the sample ideas end to end and report the Factory's success rate.
 
@@ -193,13 +201,24 @@ def register_cli(app: Flask) -> None:
             ideas = load_ideas(only=[i.strip() for i in only.split(",")] if only else None)
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
+        from ymer.ai.catalog import DEFAULT_ID, find
+
+        models = {
+            role: value
+            for role, value in (("plan", plan_model or model_id), ("build", model_id))
+            if value
+        }
+        for value in models.values():
+            if value != DEFAULT_ID and find(settings, value) is None:
+                raise click.ClickException(f"YMER_AI_MODELS has no model called {value!r}.")
         # The eval is one client making many calls: rate limits would only get in the way,
         # and builds run here, not in a background thread.
         eval_app = create_app(
             {"rate_limit_enabled": False, "ai_rate_limit": 0, "factory_run_inline": False}
         )
         click.echo(
-            f"Factory eval: {len(ideas)} idea(s), AI {settings.ai_provider}, "
+            f"Factory eval: {len(ideas)} idea(s), AI "
+            f"{', '.join(f'{k} {v}' for k, v in models.items()) or settings.ai_provider}, "
             f"sandbox {settings.factory_sandbox}."
         )
 
@@ -214,6 +233,7 @@ def register_cli(app: Flask) -> None:
             keep=keep,
             usd_per_mtok=usd_per_mtok,
             progress=progress,
+            models=models or None,
         )
         base = json.loads(Path(baseline).read_text("utf-8")) if baseline else None
         text = markdown_report(report, base, tolerance=tolerance)
@@ -226,3 +246,14 @@ def register_cli(app: Flask) -> None:
         click.echo(text)
         if base is not None and fail_on_regression and compare(report, base, tolerance=tolerance):
             raise SystemExit(1)
+
+    @app.cli.command("factory-eval-compare")
+    @click.argument("reports", nargs=-1, required=True, type=click.Path(exists=True))
+    def factory_eval_compare(reports: tuple[str, ...]) -> None:
+        """Put eval reports (JSON from --out) side by side, for example one per model."""
+        import json
+        from pathlib import Path
+
+        from ymer.factory.evals import comparison_markdown
+
+        click.echo(comparison_markdown([json.loads(Path(p).read_text("utf-8")) for p in reports]))

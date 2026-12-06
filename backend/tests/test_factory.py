@@ -384,6 +384,10 @@ def test_architecture_map_tasks_and_plan_approval(app, client, team):
         "python-api",
         "expo-mobile",
         "electron-desktop",
+        "go-api",
+        "rust-cli",
+        "dotnet-api",
+        "nextjs-web",
     }
     assert first["architecture"]["type"] == "document"
     assert first["system_map"]["type"] == "mindmap"
