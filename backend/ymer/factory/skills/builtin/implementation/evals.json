@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"task": "Add a search box to the notes list", "detail": "Filter notes by title as the person types.", "use": true},
+    {"task": "Export the report as CSV", "detail": "One row per order with date, customer and total.", "use": true},
+    {"task": "Write the release notes", "detail": "Describe what changed for the people using the app.", "use": false}
+  ]
+}

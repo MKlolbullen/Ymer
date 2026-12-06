@@ -57,6 +57,9 @@ from ymer.content import index_document
 from ymer.db import db_session
 from ymer.documents import save_state
 from ymer.factory.agent import can_build
+from ymer.factory.agent_tools import clean as clean_agent_tools
+from ymer.factory.agent_tools import for_run as agent_tools_for_run
+from ymer.factory.agent_tools import tools_json
 from ymer.factory.ai_choice import ai_json, chosen, clean_choice, factory_ai
 from ymer.factory.architecture import (
     ARCHITECTURE_SYSTEM,
@@ -256,6 +259,7 @@ def factory_json(scope: WorkspaceScope, page: Page, project: FactoryProject) -> 
         "checks": checks_json(db_session, project, settings_for(current_app)),
         "customer": _customer_summary(project),
         "ai": ai_json(project),
+        "agent_tools": tools_json(project, settings_for(current_app)),
     }
 
 
@@ -301,6 +305,34 @@ def set_ai_models(workspace_id: uuid.UUID, page_id: uuid.UUID):
     project.ai_models = choice or None
     audit.record(
         "factory.ai_models",
+        actor=current_user(),
+        workspace_id=workspace_id,
+        target=("page", page.id),
+        details=choice,
+    )
+    db_session.flush()
+    data = factory_json(scope, page, project)
+    db_session.commit()
+    return jsonify(factory=data)
+
+
+# --- agent tools: skills and connectors -------------------------------------------------
+
+
+@factory_bp.put("/agent-tools")
+@login_required
+def set_agent_tools(workspace_id: uuid.UUID, page_id: uuid.UUID):
+    """Pick the skills and MCP connectors this factory's builds may use
+    (``{"skills": [names] | null, "connectors": [ids]}``; null skills: the defaults)."""
+    scope = scope_for(workspace_id)
+    page, project = _factory(scope, page_id, Role.EDITOR)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadRequest("Send the skills and connectors as a JSON object.")
+    choice = clean_agent_tools(body, settings_for(current_app))
+    project.agent_tools = choice or None
+    audit.record(
+        "factory.agent_tools",
         actor=current_user(),
         workspace_id=workspace_id,
         target=("page", page.id),
@@ -806,6 +838,21 @@ def run_json(run: FactoryRun) -> dict:
         "attempt": run.attempt,
         "retry_of": str(run.retry_of_id) if run.retry_of_id else None,
         "heartbeat_at": _iso(run.heartbeat_at),
+        "agent": run_agent_json(run),
+    }
+
+
+def run_agent_json(run: FactoryRun) -> dict:
+    """The skills and connectors a build was given, and which it used."""
+    pinned = run.context.get("agent_tools") or {}
+    used = run.context.get("agent_usage") or {}
+    return {
+        "skills": [
+            {"name": s["name"], "version": s.get("version")} for s in pinned.get("skills") or []
+        ],
+        "connectors": list(pinned.get("connectors") or []),
+        "skills_used": list(used.get("skills") or []),
+        "connector_calls": int(used.get("connector_calls") or 0),
     }
 
 
@@ -885,6 +932,11 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         "model": chat.model,
         "provider": chat.name,
     }
+    # The skills' text and the connectors are pinned now, so a retry builds the same way.
+    run.context = {
+        **run.context,
+        "agent_tools": agent_tools_for_run(project, settings_for(current_app)),
+    }
     if left is not None:
         run.context = {**run.context, "max_tokens": left}
     if choice is not None:
@@ -902,6 +954,8 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
             "sandbox": sandbox.name,
             "provider": chat.name,
             "model": chat.model,
+            "skills": [sk["name"] for sk in run.context["agent_tools"]["skills"]],
+            "connectors": run.context["agent_tools"]["connectors"],
         },
     )
     db_session.commit()

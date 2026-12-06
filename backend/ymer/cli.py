@@ -169,6 +169,11 @@ def register_cli(app: Flask) -> None:
         help="Plan and build with this model from YMER_AI_MODELS (default: the server's).",
     )
     @click.option("--plan-model", help="Write the brief and architecture with this model.")
+    @click.option(
+        "--skills",
+        "skills_opt",
+        help='Skills the builds get, comma separated, or "none" (default: the server\'s).',
+    )
     def factory_eval(
         only: str | None,
         out: str | None,
@@ -180,6 +185,7 @@ def register_cli(app: Flask) -> None:
         usd_per_mtok: float | None,
         model_id: str | None,
         plan_model: str | None,
+        skills_opt: str | None,
     ) -> None:
         """Build the sample ideas end to end and report the Factory's success rate.
 
@@ -211,6 +217,13 @@ def register_cli(app: Flask) -> None:
         for value in models.values():
             if value != DEFAULT_ID and find(settings, value) is None:
                 raise click.ClickException(f"YMER_AI_MODELS has no model called {value!r}.")
+        skills = None
+        if skills_opt is not None:
+            skills = (
+                []
+                if skills_opt.strip() == "none"
+                else [s.strip() for s in skills_opt.split(",") if s.strip()]
+            )
         # The eval is one client making many calls: rate limits would only get in the way,
         # and builds run here, not in a background thread.
         eval_app = create_app(
@@ -234,6 +247,7 @@ def register_cli(app: Flask) -> None:
             usd_per_mtok=usd_per_mtok,
             progress=progress,
             models=models or None,
+            skills=skills,
         )
         base = json.loads(Path(baseline).read_text("utf-8")) if baseline else None
         text = markdown_report(report, base, tolerance=tolerance)
@@ -246,6 +260,49 @@ def register_cli(app: Flask) -> None:
         click.echo(text)
         if base is not None and fail_on_regression and compare(report, base, tolerance=tolerance):
             raise SystemExit(1)
+
+    @app.cli.command("factory-skill-eval")
+    @click.option(
+        "--model", "model_id", help="A model from YMER_AI_MODELS (default: the server's)."
+    )
+    @click.option("--only", help="Skill names, comma separated (default: every skill).")
+    @click.option("--out", type=click.Path(dir_okay=False), help="Write the JSON report here.")
+    def factory_skill_eval(model_id: str | None, only: str | None, out: str | None) -> None:
+        """Ask a model which skill it would load for each skill's evals.json cases."""
+        import json
+        from pathlib import Path
+
+        from ymer.ai import get_ai
+        from ymer.ai.catalog import DEFAULT_ID, chat_for_entry, find
+        from ymer.factory.skills import skills_for
+        from ymer.factory.skills.evaluate import run_trigger_eval
+
+        settings = settings_for(current_app)
+        chat = get_ai().chat
+        if model_id and model_id != DEFAULT_ID:
+            entry = find(settings, model_id)
+            if entry is None:
+                raise click.ClickException(f"YMER_AI_MODELS has no model called {model_id!r}.")
+            chat = chat_for_entry(entry, settings)
+        if chat is None or chat.name == "fake":
+            raise click.ClickException("The skill eval needs a real model (not the demo model).")
+        skills = list(skills_for(settings))
+        if only:
+            wanted = {n.strip() for n in only.split(",")}
+            skills = [s for s in skills if s.name in wanted]
+        if not skills:
+            raise click.ClickException("No skills to evaluate.")
+        report = run_trigger_eval(chat, skills)
+        for r in report["results"]:
+            mark = "ok  " if r["passed"] else "MISS"
+            want = "load" if r["expected"] else "skip"
+            click.echo(f"{mark} {r['skill']:<16} {want}  {r['task'][:60]}  -> {r['loaded']}")
+        click.echo(
+            f"\n{report['passed']}/{report['cases']} cases passed on {chat.model}, "
+            f"{report['tokens']:,} tokens."
+        )
+        if out:
+            Path(out).write_text(json.dumps(report, indent=2) + "\n", "utf-8")
 
     @app.cli.command("factory-eval-compare")
     @click.argument("reports", nargs=-1, required=True, type=click.Path(exists=True))

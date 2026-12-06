@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"task": "Write the README and run instructions", "detail": "", "use": true},
+    {"task": "Final polish and documentation", "detail": "Last task of the build.", "use": true},
+    {"task": "Add pagination to the orders API", "detail": "20 per page.", "use": false}
+  ]
+}

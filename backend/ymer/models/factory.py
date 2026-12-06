@@ -112,6 +112,9 @@ class FactoryProject(TimestampMixin, Base):
     # The AI models this factory uses, by catalog id (ymer.ai.catalog), per role:
     # {"plan": ..., "build": ...}. A role left out uses the person's model or the default.
     ai_models: Mapped[dict | None] = mapped_column(JSONB)
+    # Skills and MCP connectors its builds may use: {"skills": [names] (absent: the
+    # server's defaults), "connectors": [ids]} (ymer.factory.agent_tools).
+    agent_tools: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class FactorySource(Base):

@@ -35,6 +35,8 @@ from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
 from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
+from ymer.factory.runtime.protocol import Outcome
+from ymer.factory.runtime.run_tools import RunTools
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
 from ymer.models import (
@@ -234,11 +236,25 @@ def claim_next_run(
 
 
 class RunStopped(Exception):
-    pass
+    outcome = Outcome.STOPPED
 
 
 class RunFailed(Exception):
-    pass
+    def __init__(self, message: str, outcome: Outcome = Outcome.ERROR) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+
+
+@dataclass
+class TaskEnd:
+    """How one task's conversation ended (when the run itself goes on to decide)."""
+
+    outcome: Outcome
+    summary: str
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is Outcome.DONE
 
 
 @dataclass
@@ -448,21 +464,46 @@ def _work_on_task(
     agent: AgentSession,
     task: dict,
     budgets: Budgets,
+    toolbox: Any = None,
 ) -> tuple[bool, str]:
     """Drive one conversation to finish_task. Returns (done, summary)."""
+    end = work_on_task(session, run, bench, agent, task, budgets, toolbox)
+    return end.done, end.summary
+
+
+def work_on_task(
+    session: Session,
+    run: FactoryRun,
+    bench: Workbench,
+    agent: AgentSession,
+    task: dict,
+    budgets: Budgets,
+    toolbox: Any = None,
+) -> TaskEnd:
+    """Drive one conversation to a terminal state (:class:`Outcome`).
+
+    Tool calls go through ``toolbox`` (the run's tools and policy) when given, else
+    straight to the workbench (the built-in tools only). A stop, or a run budget running
+    out, ends the whole run: those raise :class:`RunStopped` / :class:`RunFailed`.
+    """
+    run_tool = toolbox.call if toolbox is not None else bench.call
     nudged = False
     for _ in range(budgets.task_steps):
         if _stop_requested(session, run):
             raise RunStopped
         if run.steps >= budgets.max_steps:
-            raise RunFailed(f"The build used its {budgets.max_steps} steps.")
+            raise RunFailed(f"The build used its {budgets.max_steps} steps.", Outcome.OUT_OF_STEPS)
         if run.tokens >= budgets.max_tokens:
             if budgets.workspace_capped:
                 raise RunFailed(
                     "The workspace's monthly Factory budget ran out "
-                    f"({budgets.max_tokens:,} tokens were left when this build started)."
+                    f"({budgets.max_tokens:,} tokens were left when this build started).",
+                    Outcome.OUT_OF_BUDGET,
                 )
-            raise RunFailed(f"The build used its budget of {budgets.max_tokens:,} tokens.")
+            raise RunFailed(
+                f"The build used its budget of {budgets.max_tokens:,} tokens.",
+                Outcome.OUT_OF_BUDGET,
+            )
         turn = agent.step()
         run.steps += 1
         run.tokens += turn.tokens
@@ -474,7 +515,7 @@ def _work_on_task(
             continue
         if not turn.calls:
             if nudged:
-                return False, "The agent stopped without finishing the task."
+                return TaskEnd(Outcome.NO_PROGRESS, "The agent stopped without finishing the task.")
             nudged = True
             agent.nudge("Continue with the task, and call finish_task when the tests pass.")
             continue
@@ -494,12 +535,15 @@ def _work_on_task(
                 finished = call.input
                 results.append(ToolResult(call.id, "Noted."))
                 continue
-            results.append(bench.call(call))
+            results.append(run_tool(call))
         session.commit()
         if finished:
-            return finished["outcome"] == "done", finished["summary"].strip()[:1000]
+            outcome = Outcome.DONE if finished["outcome"] == "done" else Outcome.BLOCKED
+            return TaskEnd(outcome, finished["summary"].strip()[:1000])
         agent.add_results(results)
-    return False, f"The task was not finished within {budgets.task_steps} steps."
+    return TaskEnd(
+        Outcome.OUT_OF_STEPS, f"The task was not finished within {budgets.task_steps} steps."
+    )
 
 
 def execute_run(
@@ -603,6 +647,7 @@ def _execute_run(
     tasks: list[dict] = [dict(t) for t in run.context.get("tasks", [])]
     notes: list[str] = []
     current: dict | None = None
+    run_tools: RunTools | None = None
     final, summary, error = RunStatus.FAILED, None, None
     try:
         if chat is None:
@@ -628,7 +673,18 @@ def _execute_run(
         if not tasks:
             raise RunFailed("There are no tasks to build. Design the architecture first.")
         bench = Workbench(session, run, sandbox, budgets)
+        run_tools = RunTools(
+            session,
+            run,
+            bench.call,
+            settings,
+            lambda kind, title, detail: log_event(session, run, kind, title, detail),
+        )
+        toolbox = run_tools.toolbox
         context = run_context(run.context, bench.stack)
+        extra = run_tools.context_text()
+        if extra:
+            context = f"{context}\n\n{extra}"
         if added := bench.add_design_system():
             log_event(
                 session,
@@ -643,7 +699,7 @@ def _execute_run(
             run,
             "start",
             f"Building {run.tasks_total - run.tasks_done} task(s) with {bench.stack.name}",
-            f"Sandbox: {sandbox.name}. Model: {chat.model} ({chat.name}).",
+            f"Sandbox: {sandbox.name}. Model: {chat.model} ({chat.name}). " + run_tools.summary(),
         )
         while True:
             task = _next_task(tasks)
@@ -667,10 +723,13 @@ def _execute_run(
                     "app": run.context.get("app"),
                     "setup": _is_setup(task, index, len(set(bench.files) - starter)),
                 },
+                tools=toolbox.definitions(),
+                validate=toolbox.validate,
             )
             bench.tests_passed = False
-            done, task_summary = _work_on_task(session, run, bench, agent, task, budgets)
-            if not done:
+            end = work_on_task(session, run, bench, agent, task, budgets, toolbox)
+            task_summary = end.summary
+            if not end.done:
                 set_task_status(
                     session, project.tasks_page_id if project else None, task["row_id"], TO_DO
                 )
@@ -688,6 +747,8 @@ def _execute_run(
         if bench.simulated:
             summary += " (Demo sandbox: the tests were checked, not run.)"
     except LeaseLost:
+        if run_tools is not None:
+            run_tools.close()
         raise
     except RunStopped:
         final, summary = RunStatus.STOPPED, "Stopped by a person."
@@ -698,6 +759,11 @@ def _execute_run(
     except Exception:
         log.exception("Factory run %s crashed", run_id)
         error = "The build crashed. The server log has the details."
+    used = None
+    if run_tools is not None:
+        run_tools.close()
+        # Which skills the agent loaded and how often it called connectors (for the eval).
+        used = {"skills": run_tools.skills_used, "connector_calls": run_tools.connector_calls}
     session.rollback()
     run = session.get(FactoryRun, run_id)
     if current is not None and current["status"] != DONE and project is not None:
@@ -706,6 +772,8 @@ def _execute_run(
     run.status = final.value
     run.summary, run.error = summary, error
     run.finished_at = now()
+    if used is not None:
+        run.context = {**run.context, "agent_usage": used}
     if final is RunStatus.PASSED and project is not None:
         if project.stage == FactoryStage.PLANNED:
             project.stage = FactoryStage.BUILT.value

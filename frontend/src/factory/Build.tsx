@@ -3,6 +3,7 @@
  * the agent works task by task, stop it, and browse the files it wrote.
  */
 import {
+  BookOpen,
   CircleCheck,
   Copy,
   Download,
@@ -14,6 +15,7 @@ import {
   MessageSquare,
   OctagonX,
   Play,
+  Plug,
   ShieldCheck,
   Terminal,
 } from "lucide-react";
@@ -78,6 +80,8 @@ const EVENT_ICON: Record<string, LucideIcon> = {
   checks: ShieldCheck,
   done: CircleCheck,
   blocked: OctagonX,
+  skill: BookOpen,
+  connector: Plug,
   finish: Flag,
 };
 
@@ -136,6 +140,7 @@ function RunLog({ events, active }: { events: RunEvent[]; active: boolean }) {
             e.kind === "command" ||
             e.kind === "blocked" ||
             e.kind === "finish" ||
+            e.kind === "connector" ||
             e.kind === "start") ? (
             <details>
               <summary className={`cursor-pointer ${eventTone(e)}`}>
