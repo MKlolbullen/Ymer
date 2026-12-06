@@ -440,3 +440,39 @@ def test_lease_settings_must_be_positive():
 
     with pytest.raises(ValidationError):
         Settings(factory_lease_seconds=0)
+
+
+def test_stopping_a_dead_build_stops_it_instead_of_starting_it_again(app, client, team):
+    planned = _planned(client, team)
+    _start(client, team)
+    crashed = _crash_while_building(app, uuid.UUID(planned["tasks"]["id"]))  # lease expired
+    stop = client.post(f"{team.url}/runs/{crashed}/stop", headers=team.editor.headers)
+    assert stop.get_json()["run"]["status"] == "stopping"
+    client.get(team.url, headers=team.viewer.headers)  # recovery runs
+    assert _run(app, crashed).status == "stopped"
+    with app.app_context():
+        assert (
+            db_session.scalars(select(FactoryRun).where(FactoryRun.retry_of_id == crashed)).first()
+            is None
+        )
+        db_session.remove()
+
+
+def test_forcing_a_stop_puts_the_task_back(app, client, team):
+    from ymer.factory.build import IN_PROGRESS, set_task_status
+
+    planned = _planned(client, team)
+    tasks_page = uuid.UUID(planned["tasks"]["id"])
+    run_id = _start(client, team)
+    with app.app_context():
+        claim_next_run(db_session)
+        first = read_tasks(db_session, tasks_page)[0]
+        set_task_status(db_session, tasks_page, first["row_id"], IN_PROGRESS)
+        db_session.commit()
+        db_session.remove()
+    url = f"{team.url}/runs/{run_id}/stop"
+    client.post(url, headers=team.editor.headers)
+    assert client.post(url, headers=team.editor.headers).get_json()["run"]["status"] == "stopped"
+    with app.app_context():
+        assert {t["status"] for t in read_tasks(db_session, tasks_page)} == {"To do"}
+        db_session.remove()
