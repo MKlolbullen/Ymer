@@ -178,8 +178,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Test audit summary parser
-        run: python -m unittest discover -s scripts/tests -p 'test_security_audit_summary.py'
+      - name: Test audit summary and private triage projections
+        run: python -m unittest discover -s scripts/tests -p 'test_security_*.py'
       - name: Run verified actionlint
         shell: bash
         run: |
