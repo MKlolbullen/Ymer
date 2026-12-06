@@ -178,7 +178,12 @@ class _Client:
 
 
 def _run_idea(
-    app: Flask, idea: Idea, workspace_id: uuid.UUID, user_id: uuid.UUID, auto_fix: bool
+    app: Flask,
+    idea: Idea,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID,
+    auto_fix: bool,
+    models: dict[str, str] | None = None,
 ) -> IdeaResult:
     from ymer.app import settings_for
     from ymer.db import db_session
@@ -207,6 +212,8 @@ def _run_idea(
         )["page"]
         url = f"{base}/factories/{factory['id']}"
         c.call("setup", "PUT", f"{url}/sources", (200,), json={"page_ids": [spec["id"]]})
+        if models:
+            c.call("setup", "PUT", f"{url}/ai-models", (200,), json=models)
 
         # F1: the brief. Every question is dismissed, as someone in a hurry would.
         data = c.call("brief", "POST", f"{url}/brief", (200, 201))["factory"]
@@ -346,8 +353,13 @@ def run_eval(
     keep: bool = False,
     usd_per_mtok: float | None = None,
     progress: Callable[[dict], None] | None = None,
+    models: dict[str, str] | None = None,
 ) -> dict:
-    """Run every idea and return the report (see :func:`summarize` for the totals)."""
+    """Run every idea and return the report (see :func:`summarize` for the totals).
+
+    ``models`` picks catalog models per role (``{"plan": id, "build": id}``, see
+    ``ymer.ai.catalog``), so the same ideas can be run on several providers and the
+    reports compared with :func:`comparison_markdown`."""
     from ymer.app import settings_for
     from ymer.auth import hash_password
     from ymer.db import db_session
@@ -378,7 +390,7 @@ def run_eval(
     results: list[dict] = []
     try:
         for idea in ideas:
-            one = _run_idea(app, idea, workspace_id, user_id, auto_fix).to_json()
+            one = _run_idea(app, idea, workspace_id, user_id, auto_fix, models).to_json()
             results.append(one)
             if progress:
                 progress(one)
@@ -404,8 +416,7 @@ def run_eval(
         "commit": _git_commit(),
         "ideas_digest": ideas_digest(ideas),
         "config": {
-            "ai_provider": settings.ai_provider,
-            "ai_model": settings.ai_model if settings.ai_provider != "fake" else "fake",
+            **_model_config(settings, models or {}),
             "sandbox": settings.factory_sandbox,
             "auto_fix": auto_fix,
             "max_auto_fixes": settings.factory_ci_max_auto_fixes if auto_fix else 0,
@@ -416,7 +427,86 @@ def run_eval(
     }
 
 
+def _model_config(settings, models: dict[str, str]) -> dict:
+    """Which provider and model planned and built: the catalog entry, or the default."""
+    from ymer.ai.catalog import DEFAULT_ID, find
+
+    default = {
+        "provider": settings.ai_provider,
+        "model": settings.ai_model if settings.ai_provider != "fake" else "fake",
+    }
+
+    def describe(role: str) -> dict:
+        choice = models.get(role)
+        entry = find(settings, choice) if choice and choice != DEFAULT_ID else None
+        if entry is None:
+            return {"id": DEFAULT_ID, **default}
+        return {"id": entry.id, "provider": entry.provider, "model": entry.model}
+
+    build, plan = describe("build"), describe("plan")
+    return {
+        # Kept for older reports and tools: the build model, which uses most tokens.
+        "ai_provider": build["provider"],
+        "ai_model": build["model"],
+        "models": {"plan": plan, "build": build},
+    }
+
+
 # --- comparing and reporting ------------------------------------------------------------
+
+
+def model_label(report: dict) -> str:
+    cfg = report["config"]
+    models = cfg.get("models")
+    if not models:
+        return f"{cfg['ai_provider']} / {cfg['ai_model']}"
+    build = f"{models['build']['provider']} / {models['build']['model']}"
+    plan = f"{models['plan']['provider']} / {models['plan']['model']}"
+    return build if plan == build else f"{build} (planned by {plan})"
+
+
+def comparison_markdown(reports: list[dict]) -> str:
+    """Reports of the same ideas on different models, side by side.
+
+    Each idea is a single try, so a difference of one or two ideas out of ten is within
+    run-to-run noise; the table says how many ideas each rate rests on."""
+    digests = {r.get("ideas_digest") for r in reports}
+    lines = ["# Factory eval: models compared", ""]
+    if len(digests) > 1:
+        lines += ["Warning: these reports ran different idea sets, so they do not compare.", ""]
+    lines += [
+        "| Model | Sandbox | Success | Stack picked | Median s | Build tokens | "
+        "Tokens per success | Cost | When |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in reports:
+        s = r["summary"]
+        cost = f"${s['usd_estimate']}" if s.get("usd_estimate") is not None else "-"
+        per = f"{s['tokens_per_success']:,}" if s.get("tokens_per_success") else "-"
+        lines.append(
+            f"| {model_label(r)} | {r['config']['sandbox']} | "
+            f"{s['passed']}/{s['ideas']} ({_pct(s['success_rate'])}) | "
+            f"{_pct(s['stack_accuracy'])} | {s['seconds_median']} | {s['tokens']:,} | "
+            f"{per} | {cost} | {r['started_at'][:10]} |"
+        )
+    ids = [res["id"] for res in reports[0]["results"]] if reports else []
+    if ids and len(digests) == 1:
+        lines += [
+            "",
+            "| Idea | " + " | ".join(model_label(r) for r in reports) + " |",
+            "|---|" + "---|" * len(reports),
+        ]
+        for idea in ids:
+            cells = []
+            for r in reports:
+                res = next((x for x in r["results"] if x["id"] == idea), None)
+                cells.append(
+                    "-"
+                    if res is None
+                    else ("passed" if res["passed"] else f"failed at {res['outcome']}")
+                )
+            lines.append(f"| {idea} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
 
 
 def newly_failing(report: dict, baseline: dict) -> list[str]:
@@ -462,7 +552,7 @@ def markdown_report(report: dict, baseline: dict | None = None, *, tolerance: fl
         "# Factory eval",
         "",
         f"- When: {report['started_at']} (commit {(report.get('commit') or 'unknown')[:12]})",
-        f"- Model: {cfg['ai_provider']} / {cfg['ai_model']}; sandbox: {cfg['sandbox']}; "
+        f"- Model: {model_label(report)}; sandbox: {cfg['sandbox']}; "
         f"auto-fix: {'on' if cfg['auto_fix'] else 'off'}",
         f"- Ideas: {s['ideas']} (set {report['ideas_digest'][:12]})",
         "",

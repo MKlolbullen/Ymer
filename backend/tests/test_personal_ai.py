@@ -64,7 +64,7 @@ def test_personal_route_and_isolation(app, client, accounts, provider, monkeypat
         assert chat.client.api_key == key
     else:
 
-        def send(url, body, api_key, timeout):
+        def send(url, body, api_key, timeout, retries=0):
             assert url == ENDPOINTS[provider] + "/chat/completions"
             assert body["model"] == model and api_key == key
             return {"choices": [{"message": {"content": "ok"}}]}

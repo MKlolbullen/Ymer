@@ -26,6 +26,8 @@ export type FactoryRun = {
   error: string | null;
   sandbox: string | null;
   model: string | null;
+  /** Which provider ran the model (anthropic, openai, xai, gemini, venice, fake). */
+  provider?: string | null;
 };
 
 export type RunEvent = {
@@ -222,6 +224,39 @@ export type Factory = {
   checks: Checks;
   /** Set when the factory came in through the customer portal. */
   customer: CustomerSummary | null;
+  /** Missing on servers from before model choice. */
+  ai?: FactoryAi;
+};
+
+/** A model this server offers factories (no key or URL is ever sent). */
+export type AiModelOption = {
+  /** null for the person's own model from their AI settings. */
+  id: string | null;
+  label: string;
+  provider: string;
+  provider_label?: string;
+  model?: string;
+  /** The factory picked a model the server no longer offers. */
+  missing?: boolean;
+};
+
+export type AiRole = "plan" | "build";
+
+export type FactoryAi = {
+  /** Catalog ids per role; null follows the person's model or the server default. */
+  models: Record<AiRole, string | null>;
+  options: AiModelOption[];
+  /** The model each role would use now, for the person looking. */
+  effective: Record<AiRole, AiModelOption | null>;
+};
+
+export type ModelCheck = {
+  ok: boolean;
+  message: string;
+  tokens: number;
+  seconds: number;
+  provider: string;
+  model: string;
 };
 
 /** Brief approved, so the architecture step is open (or already done). */
@@ -399,6 +434,15 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
     runChecks: useMutation({
       mutationFn: () => api<{ run: CiRun }>(`${url}/checks`, { method: "POST" }),
       onSuccess: () => void qc.invalidateQueries({ queryKey: factoryKey(workspaceId, pageId) }),
+    }),
+    setAiModels: useMutation({
+      mutationFn: (models: Record<AiRole, string | null>) =>
+        api<{ factory: Factory }>(`${url}/ai-models`, { method: "PUT", json: models }),
+      ...opts,
+    }),
+    checkModel: useMutation({
+      mutationFn: (modelId: string) =>
+        api<ModelCheck>(`/ai/models/${encodeURIComponent(modelId)}/check`, { method: "POST" }),
     }),
     setAutoFix: useMutation({
       mutationFn: (autoFix: boolean) =>

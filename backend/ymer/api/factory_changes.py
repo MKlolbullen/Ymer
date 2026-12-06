@@ -28,7 +28,6 @@ from werkzeug.exceptions import Conflict, NotFound
 from ymer import audit
 from ymer.ai import AiError, ChatRequest
 from ymer.ai.indexing import mark_dirty
-from ymer.ai.personal import user_ai
 from ymer.api.ai import ai_endpoint, page_text
 from ymer.api.factory import (
     ITERABLE,
@@ -43,6 +42,7 @@ from ymer.api.workspaces import scope_for
 from ymer.app import settings_for
 from ymer.auth import current_user, login_required
 from ymer.db import db_session
+from ymer.factory.ai_choice import factory_ai
 from ymer.factory.budget import MAX_MONTHLY_TOKENS, budget_json
 from ymer.factory.build import read_tasks
 from ymer.factory.changes import (
@@ -178,7 +178,8 @@ def changes_from_spec(workspace_id: uuid.UUID, page_id: uuid.UUID):
     changed = changed_sources(scope, project)
     if not changed:
         raise Conflict("The source pages have not changed since the factory last read them.")
-    chat = user_ai().require_chat()
+    ai = factory_ai(project, "plan")
+    chat = ai.require_chat()
     diffs = [
         (p.title or "Untitled", spec_diff(source.seen_text or "", text))
         for source, p, text in changed
@@ -207,7 +208,7 @@ def changes_from_spec(workspace_id: uuid.UUID, page_id: uuid.UUID):
     db_session.flush()
     data = factory_json(scope, page, project)
     db_session.commit()
-    return jsonify(factory=data, created=min(len(found), room), demo=user_ai().demo), 201
+    return jsonify(factory=data, created=min(len(found), room), demo=ai.demo), 201
 
 
 @changes_bp.post("/changes/plan")
@@ -231,7 +232,8 @@ def plan_changes(workspace_id: uuid.UUID, page_id: uuid.UUID):
         pack = for_project(project)
     except PackError as exc:
         raise Conflict(str(exc)) from exc
-    chat = user_ai().require_chat()
+    ai = factory_ai(project, "plan")
+    chat = ai.require_chat()
 
     tasks = read_tasks(db_session, project.tasks_page_id)
     paths = list(
@@ -278,7 +280,7 @@ def plan_changes(workspace_id: uuid.UUID, page_id: uuid.UUID):
     db_session.flush()
     data = factory_json(scope, page, project)
     db_session.commit()
-    return jsonify(factory=data, planned=len(planned), demo=user_ai().demo), 201
+    return jsonify(factory=data, planned=len(planned), demo=ai.demo), 201
 
 
 # --- the workspace's monthly budget ----------------------------------------------------
