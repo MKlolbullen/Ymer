@@ -573,9 +573,21 @@ stage after a passing build is `built`.
   on each tool, and every tool input checked against its schema before it runs; a reply
   cut off at `max_tokens` is sent back as an error rather than run. `finish_task` with
   outcome `done` is refused until the tests pass after the last change. Paths must stay
-  inside the app (no absolute paths, `..` or `.git`). The OpenAI-compatible provider
-  does not do builds yet. The demo model (`fake_agent.py`) writes a placeholder module
-  and test per task.
+  inside the app (no absolute paths, `..` or `.git`). Every other provider (OpenAI,
+  xAI, Gemini, Venice and self-hosted OpenAI-compatible servers such as Ollama or vLLM)
+  builds through `ChatCompletionsAgent`: function calling over `/chat/completions`, the
+  same tools and checks, retries on 429 and 5xx, cached prompt tokens counted at a tenth,
+  and a reply without usage counted by its size so it is never free against the budget.
+  The demo model (`fake_agent.py`) writes a placeholder module and test per task.
+- **Model choice** (`ymer/ai/catalog.py`, `ymer/factory/ai_choice.py`, migration 0023):
+  `YMER_AI_MODELS` lists extra models by id (see below). Each factory can pick one for
+  planning (brief, architecture, change requests) and one for building, stored in
+  `factory_projects.ai_models` and used for everyone working on that factory. A role left
+  unset uses the person's own model from their AI settings, else the server default;
+  `default` pins the server default. A build stores the catalog id in its context and the
+  worker builds the provider again (key from the environment), so retries, auto-fix
+  builds and crash recovery use the same model. A model removed from the list fails the
+  build with a clear message instead of falling back to another one.
 - **Sandbox** (`ymer/factory/sandbox/`): one method, `run(files, command, image,
   timeout)`, stateless. `docker` copies the files into a temporary directory and runs a
   new container per command with `--network none`, `--read-only`, `--cap-drop ALL`,
@@ -899,6 +911,54 @@ To set or move a baseline, commit the JSON report of a run you trust as
 Rollback: the eval only adds a command, its ideas and a CI step; it changes no table and
 no build behaviour. To turn it off in CI, remove the "Factory eval" step from
 `.github/workflows/ci.yml`.
+
+### Other AI models
+
+The server's own model (`YMER_AI_PROVIDER`, Claude in production) is always offered as
+`default`. To offer more, list them in `YMER_AI_MODELS` as JSON. Keys stay in their own
+environment variables, named by `api_key_env`; the list, the database and the browser
+never hold one:
+
+```bash
+export OPENAI_API_KEY=... GEMINI_API_KEY=...
+export YMER_AI_MODELS='[
+  {"id": "gpt", "provider": "openai", "model": "gpt-5.5", "api_key_env": "OPENAI_API_KEY"},
+  {"id": "gemini", "provider": "gemini", "model": "gemini-3-pro", "api_key_env": "GEMINI_API_KEY"},
+  {"id": "local", "label": "Qwen on the GPU box", "provider": "openai-compatible",
+   "model": "qwen3-coder", "base_url": "http://gpu.internal:11434/v1", "max_output_tokens": 8000}
+]'
+```
+
+`provider` is `anthropic`, `openai`, `xai`, `gemini`, `venice` or `openai-compatible`
+(which needs `base_url`). `effort` (Claude only) and `max_output_tokens` are optional. A
+mistake in the list, or a key variable that is not set, stops the server at start.
+
+- `GET /api/ai/models` lists the models (id, label, provider, model name only).
+- `POST /api/ai/models/<id>/check` asks the model for one tool call and says whether it
+  can build, with the time it took. Run it once for each new model: a model that answers
+  in text instead of calling tools cannot build.
+- `PUT /api/workspaces/<ws>/factories/<id>/ai-models` `{"plan": id|null, "build": id|null}`
+  (editor) picks a factory's models. The factory page shows them under the stepper, with
+  **Change models** and **Check it can build**.
+
+To compare models, run the eval once per model on the same ideas and put the reports side
+by side:
+
+```bash
+flask --app wsgi factory-eval --out /tmp/claude.json
+flask --app wsgi factory-eval --model gpt --out /tmp/gpt.json          # plans and builds
+flask --app wsgi factory-eval --model local --plan-model default --out /tmp/local.json
+flask --app wsgi factory-eval-compare /tmp/claude.json /tmp/gpt.json /tmp/local.json
+```
+
+Each idea is tried once, so with 10 ideas a difference of one or two is within run-to-run
+noise. On GitHub, the Factory eval workflow takes a `build_model` (and `plan_model`) from
+the repository variable `YMER_AI_MODELS`, with keys in the secrets `OPENAI_API_KEY`,
+`GEMINI_API_KEY`, `XAI_API_KEY` or `VENICE_API_KEY`.
+
+Rollback: clear `YMER_AI_MODELS` and builds go back to the default model; factories that
+picked a removed model get a clear error until someone picks another. Migration 0023
+only adds a nullable column.
 
 ## Releasing
 

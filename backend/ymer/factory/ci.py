@@ -446,6 +446,8 @@ def auto_fix(
         "architecture",
         "sandbox",
         "model",
+        "provider",
+        "model_choice",
         "personal_provider",
     )
     context = {k: template.context[k] for k in keep if k in template.context}

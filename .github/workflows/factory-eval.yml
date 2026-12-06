@@ -5,13 +5,24 @@ name: Factory eval
 # tokens): Actions > Factory eval > Run workflow. Needs the repository secret
 # YMER_AI_API_KEY (an Anthropic API key). PR CI runs the free version (fake model and
 # sandbox) in ci.yml.
+#
+# To measure another model, set build_model (and plan_model) to an id from the
+# repository variable YMER_AI_MODELS (JSON, see DEVELOPMENT.md "Other AI models"),
+# whose keys come from the secrets OPENAI_API_KEY, GEMINI_API_KEY, XAI_API_KEY or
+# VENICE_API_KEY. Such a run compares with evals/baselines/<build_model>.json if present.
 
 on:
   workflow_dispatch:
     inputs:
       model:
-        description: Model the Factory builds with
+        description: Claude model for the default runs
         default: claude-opus-5-5
+      build_model:
+        description: Build with this model from YMER_AI_MODELS (blank for Claude)
+        default: ""
+      plan_model:
+        description: Plan with this model from YMER_AI_MODELS (blank to follow build_model; "default" for Claude)
+        default: ""
       ideas:
         description: Comma-separated idea ids (blank for all)
         default: ""
@@ -43,6 +54,10 @@ jobs:
       YMER_AI_PROVIDER: anthropic
       YMER_AI_MODEL: ${{ inputs.model }}
       YMER_AI_API_KEY: ${{ secrets.YMER_AI_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+      VENICE_API_KEY: ${{ secrets.VENICE_API_KEY }}
       YMER_AI_EMBEDDING_PROVIDER: fake
       YMER_FACTORY_SANDBOX: docker
     services:
@@ -71,8 +86,14 @@ jobs:
           version: "0.13.12"
           enable-cache: false
       - name: Check the API key is set
+        env:
+          BUILD_MODEL: ${{ inputs.build_model }}
+          PLAN_MODEL: ${{ inputs.plan_model }}
         run: |
-          if [ -z "$YMER_AI_API_KEY" ]; then
+          # Claude's key is needed only when a role uses the server default (Claude).
+          plan="${PLAN_MODEL:-$BUILD_MODEL}"
+          if { [ -z "$BUILD_MODEL" ] || [ "$BUILD_MODEL" = default ] || [ -z "$plan" ] || [ "$plan" = default ]; } \
+            && [ -z "$YMER_AI_API_KEY" ]; then
             echo "::error::Add the repository secret YMER_AI_API_KEY first."
             exit 1
           fi
@@ -93,13 +114,31 @@ jobs:
           IDEAS: ${{ inputs.ideas }}
           AUTO_FIX: ${{ inputs.auto_fix }}
           PRICE: ${{ inputs.usd_per_mtok }}
+          BUILD_MODEL: ${{ inputs.build_model }}
+          PLAN_MODEL: ${{ inputs.plan_model }}
+          MODELS: ${{ vars.YMER_AI_MODELS }}
         run: |
           .venv/bin/alembic upgrade head
           set -- --out "$RUNNER_TEMP/factory-eval.json"
           [ -n "$IDEAS" ] && set -- "$@" --ideas "$IDEAS"
           [ "$AUTO_FIX" = "true" ] && set -- "$@" --auto-fix
           [ -n "$PRICE" ] && set -- "$@" --usd-per-mtok "$PRICE"
-          [ -f evals/baselines/real.json ] && set -- "$@" --baseline evals/baselines/real.json
+          baseline=evals/baselines/real.json
+          if [ -n "$BUILD_MODEL" ] || [ -n "$PLAN_MODEL" ]; then
+            # Only these runs read the model list, so a list naming a missing key
+            # cannot break the default Claude runs.
+            export YMER_AI_MODELS="$MODELS"
+            plan="${PLAN_MODEL:-$BUILD_MODEL}"
+            if [ -n "$BUILD_MODEL" ] && [ "$BUILD_MODEL" != default ] && [ "$plan" != default ]; then
+              # Neither role uses Claude: start the server on the demo default, so it
+              # needs no Anthropic key. The demo model answers nothing in this run.
+              export YMER_AI_PROVIDER=fake
+            fi
+            [ -n "$BUILD_MODEL" ] && set -- "$@" --model "$BUILD_MODEL"
+            [ -n "$PLAN_MODEL" ] && set -- "$@" --plan-model "$PLAN_MODEL"
+            baseline="evals/baselines/${BUILD_MODEL:-default}.json"
+          fi
+          [ -f "$baseline" ] && set -- "$@" --baseline "$baseline"
           .venv/bin/flask --app wsgi factory-eval "$@"
           cat "$RUNNER_TEMP/factory-eval.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the report
