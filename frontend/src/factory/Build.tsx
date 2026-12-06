@@ -321,7 +321,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
             <>
               <RunCard run={run} />
               <progress aria-label="Build task progress" value={runProgress(run)} max={100} className="mb-2 h-2 w-full accent-brand-600" />
-              {run.model && <p className="mb-2 text-xs text-zinc-500">Model: {run.model} · Sandbox: {run.sandbox ?? "unknown"}</p>}
+              {run.model && <p className="mb-2 text-xs text-zinc-500">Model: {run.model}{run.provider && run.provider !== "fake" ? ` (${run.provider})` : ""} · Sandbox: {run.sandbox ?? "unknown"}</p>}
               {run.status === "passed" && run.summary && (
                 <p className="mb-3 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
                   <Icon icon={CircleCheck} className="mr-1 inline-block align-[-3px]" />{run.summary} Review it below and approve it as a release.

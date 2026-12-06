@@ -6,6 +6,7 @@ from flask import Blueprint, current_app, request
 
 from ymer import ratelimit
 from ymer.api.ai import ai_bp, ai_status_bp
+from ymer.api.ai_models import bp as ai_models_bp
 from ymer.api.ai_settings import bp as ai_settings_bp
 from ymer.api.auth import auth_bp
 from ymer.api.dashboard import dashboard_bp
@@ -75,6 +76,7 @@ api_bp.register_blueprint(dashboard_bp)
 api_bp.register_blueprint(search_bp)
 api_bp.register_blueprint(ai_status_bp)
 api_bp.register_blueprint(ai_settings_bp)
+api_bp.register_blueprint(ai_models_bp)
 api_bp.register_blueprint(ai_bp)
 api_bp.register_blueprint(templates_bp)
 api_bp.register_blueprint(factory_bp)

@@ -12,6 +12,7 @@ from flask import current_app, g
 from werkzeug.exceptions import ServiceUnavailable
 
 from ymer.ai import AiError, AiServices, get_ai
+from ymer.ai.providers import ENDPOINTS as HOSTED_ENDPOINTS
 from ymer.ai.providers import AnthropicProvider, ChatProvider, OpenAICompatibleProvider
 from ymer.app import settings_for
 from ymer.auth import current_user
@@ -28,13 +29,7 @@ class Provider(StrEnum):
     VENICE = "venice"
 
 
-ENDPOINTS = {
-    Provider.ANTHROPIC: "https://api.anthropic.com",
-    Provider.OPENAI: "https://api.openai.com/v1",
-    Provider.XAI: "https://api.x.ai/v1",
-    Provider.GEMINI: "https://generativelanguage.googleapis.com/v1beta/openai",
-    Provider.VENICE: "https://api.venice.ai/api/v1",
-}
+ENDPOINTS = {provider: HOSTED_ENDPOINTS[provider.value] for provider in Provider}
 
 
 def _cipher(settings: Settings) -> AESGCM:

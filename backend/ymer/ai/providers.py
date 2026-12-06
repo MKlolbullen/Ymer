@@ -15,6 +15,7 @@ without touching the features that use it.
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -136,27 +137,56 @@ class AnthropicProvider:
 
 # --- OpenAI-compatible (local models and gateways) -------------------------------------
 
+# Hosted providers that speak the OpenAI Chat Completions protocol (or, for Anthropic,
+# its own), by the names people pick them with.
+ENDPOINTS = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com/v1",
+    "xai": "https://api.x.ai/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "venice": "https://api.venice.ai/api/v1",
+}
+
 
 class _NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-def _post_json(url: str, body: dict, api_key: str | None, timeout: float) -> dict:
+# Answers worth one more try: rate limits and overloaded or restarting servers.
+RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _post_json(url: str, body: dict, api_key: str | None, timeout: float, retries: int = 0) -> dict:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
-    try:
-        opener = urllib.request.build_opener(_NoCredentialRedirect) if api_key else None
-        send = opener.open if opener else urllib.request.urlopen
-        with send(req, timeout=timeout) as response:  # noqa: S310
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        log.warning("AI endpoint %s answered %s", url, exc.code)
-        raise AiError(f"The AI provider answered with an error ({exc.code}).") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise AiError("Could not reach the AI provider.") from exc
+    data = json.dumps(body).encode()
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            opener = urllib.request.build_opener(_NoCredentialRedirect) if api_key else None
+            send = opener.open if opener else urllib.request.urlopen
+            with send(req, timeout=timeout) as response:  # noqa: S310
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            log.warning("AI endpoint %s answered %s", url, exc.code)
+            if exc.code in RETRY_STATUS and attempt < retries:
+                time.sleep(min(2**attempt, 8))
+                continue
+            if exc.code in (401, 403):
+                raise AiError("The AI provider rejected the API key.") from exc
+            if exc.code == 429:
+                raise AiError("The AI provider is rate limiting requests.") from exc
+            raise AiError(f"The AI provider answered with an error ({exc.code}).") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < retries:
+                time.sleep(min(2**attempt, 8))
+                continue
+            raise AiError("Could not reach the AI provider.") from exc
+        except json.JSONDecodeError as exc:
+            raise AiError("The AI provider sent an answer Ymer could not read.") from exc
+    raise AssertionError("unreachable")
 
 
 class OpenAICompatibleProvider:
@@ -179,12 +209,20 @@ class OpenAICompatibleProvider:
         self.api_key = api_key
         self.timeout = timeout
 
+    def chat(self, body: dict[str, Any], max_tokens: int, retries: int = 0) -> dict:
+        """POST one ``/chat/completions`` request (``model`` and the token limit added)."""
+        # OpenAI's own API renamed the limit; other servers still read max_tokens.
+        limit = "max_completion_tokens" if self.hosted and self.name == "openai" else "max_tokens"
+        return _post_json(
+            f"{self.base_url}/chat/completions",
+            {"model": self.model, limit: max_tokens, **body},
+            self.api_key,
+            self.timeout,
+            retries,
+        )
+
     def complete(self, request: ChatRequest) -> str:
         body: dict[str, Any] = {
-            "model": self.model,
-            (
-                "max_completion_tokens" if self.hosted and self.name == "openai" else "max_tokens"
-            ): request.max_tokens,
             "messages": [{"role": "system", "content": request.system}, *request.messages],
         }
         if request.schema is not None:
@@ -192,7 +230,7 @@ class OpenAICompatibleProvider:
                 "type": "json_schema",
                 "json_schema": {"name": "answer", "schema": request.schema, "strict": True},
             }
-        data = _post_json(f"{self.base_url}/chat/completions", body, self.api_key, self.timeout)
+        data = self.chat(body, request.max_tokens)
         try:
             return data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as exc:

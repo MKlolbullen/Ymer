@@ -8,6 +8,7 @@ before tagging. If the section is missing or empty, GitHub generates the notes.
 
 ## Unreleased
 
+- **Other AI models for Factory builds:** builds run on OpenAI, xAI, Gemini, Venice and self-hosted OpenAI-compatible models (Ollama, vLLM), not only Claude. The server lists the models it offers in `YMER_AI_MODELS`, each factory picks one for planning and one for building, **Check it can build** tests a model's tool calling, and `factory-eval --model` with `factory-eval-compare` measures models side by side. Claude stays the default. See [Other AI models](DEVELOPMENT.md#other-ai-models).
 - **Customer portal:** a public intake form per workspace turns customers' ideas into factories, and each customer follows their project on a private page without a Ymer account: answer the brief's questions, sign the brief off, try and download releases, accept them or ask for changes, and talk to the team. See the README's "Customer portal".
 
 ## [0.1.0] - 2026-11-28

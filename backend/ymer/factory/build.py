@@ -536,6 +536,21 @@ def execute_run(
         log.warning("Factory run %s lost its lease; another worker or recovery took over", run_id)
 
 
+def _catalog_chat(settings: Settings, choice: str) -> ChatProvider:
+    """The model a factory picked, built again in the worker (its key read here)."""
+    from ymer.ai.catalog import chat_for_entry, find
+
+    entry = find(settings, choice)
+    if entry is None:
+        raise RunFailed(
+            f"The model {choice!r} picked for this factory is no longer offered on this server."
+        )
+    try:
+        return chat_for_entry(entry, settings)
+    except AiError as exc:
+        raise RunFailed(str(exc)) from exc
+
+
 def _execute_run(
     session: Session,
     run: FactoryRun,
@@ -563,7 +578,12 @@ def _execute_run(
     try:
         if chat is None:
             raise RunFailed("AI features are turned off on this server.")
-        if provider := run.context.get("personal_provider"):
+        choice = run.context.get("model_choice")
+        if choice and choice != "default":
+            chat = _catalog_chat(settings, choice)
+        elif choice:
+            pass  # the server default, which this worker was given
+        elif provider := run.context.get("personal_provider"):
             from ymer.ai.personal import profile_chat
             from ymer.models.user import UserAiProfile
 
@@ -584,7 +604,7 @@ def _execute_run(
             run,
             "start",
             f"Building {run.tasks_total - run.tasks_done} task(s) with {bench.stack.name}",
-            f"Sandbox: {sandbox.name}. Model: {chat.model}.",
+            f"Sandbox: {sandbox.name}. Model: {chat.model} ({chat.name}).",
         )
         while True:
             task = _next_task(tasks)

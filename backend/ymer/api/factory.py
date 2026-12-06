@@ -46,7 +46,6 @@ from ymer import audit
 from ymer.ai import AiError, ChatRequest
 from ymer.ai.generate import create_database, mindmap_state
 from ymer.ai.indexing import mark_dirty
-from ymer.ai.personal import user_ai
 from ymer.api.ai import ai_endpoint, page_text
 from ymer.api.documents import _person
 from ymer.api.pages import page_json
@@ -57,6 +56,8 @@ from ymer.auth import current_user, login_required
 from ymer.content import index_document
 from ymer.db import db_session
 from ymer.documents import save_state
+from ymer.factory.agent import can_build
+from ymer.factory.ai_choice import ai_json, chosen, clean_choice, factory_ai
 from ymer.factory.architecture import (
     ARCHITECTURE_SYSTEM,
     architecture_blocks,
@@ -254,6 +255,7 @@ def factory_json(scope: WorkspaceScope, page: Page, project: FactoryProject) -> 
         ),
         "checks": checks_json(db_session, project, settings_for(current_app)),
         "customer": _customer_summary(project),
+        "ai": ai_json(project),
     }
 
 
@@ -279,6 +281,34 @@ def get_factory(workspace_id: uuid.UUID, page_id: uuid.UUID):
     page, project = _factory(scope, page_id, Role.VIEWER)
     data = factory_json(scope, page, project)
     db_session.commit()  # ensure_project may have created the row
+    return jsonify(factory=data)
+
+
+# --- AI models --------------------------------------------------------------------------
+
+
+@factory_bp.put("/ai-models")
+@login_required
+def set_ai_models(workspace_id: uuid.UUID, page_id: uuid.UUID):
+    """Pick the models this factory plans and builds with (``{"plan": id, "build": id}``,
+    null for the person's own model or the server default)."""
+    scope = scope_for(workspace_id)
+    page, project = _factory(scope, page_id, Role.EDITOR)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadRequest("Send the models as a JSON object.")
+    choice = clean_choice(body)
+    project.ai_models = choice or None
+    audit.record(
+        "factory.ai_models",
+        actor=current_user(),
+        workspace_id=workspace_id,
+        target=("page", page.id),
+        details=choice,
+    )
+    db_session.flush()
+    data = factory_json(scope, page, project)
+    db_session.commit()
     return jsonify(factory=data)
 
 
@@ -431,7 +461,8 @@ def write_brief(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
     _require_open(project)
-    chat = user_ai().require_chat()
+    ai = factory_ai(project, "plan")
+    chat = ai.require_chat()
 
     sources = _source_texts(scope, project)
     if not sources:
@@ -495,7 +526,7 @@ def write_brief(workspace_id: uuid.UUID, page_id: uuid.UUID):
     db_session.flush()
     data = factory_json(scope, page, project)
     db_session.commit()
-    return jsonify(factory=data, demo=user_ai().demo), 201
+    return jsonify(factory=data, demo=ai.demo), 201
 
 
 # --- questions ------------------------------------------------------------------------
@@ -653,7 +684,8 @@ def design_architecture(workspace_id: uuid.UUID, page_id: uuid.UUID):
     body = parse_body(ArchitectureBody)
     if body.stack is not None and body.stack not in STACKS:
         raise BadRequest(f"Unknown stack. Choose one of: {', '.join(STACKS)}.")
-    chat = user_ai().require_chat()
+    ai = factory_ai(project, "plan")
+    chat = ai.require_chat()
 
     # The brief as it reads now: people may have edited it after it was written.
     brief_page = _visible(scope, project.brief_page_id) if project.brief_page_id else None
@@ -705,7 +737,7 @@ def design_architecture(workspace_id: uuid.UUID, page_id: uuid.UUID):
     db_session.flush()
     data = factory_json(scope, page, project)
     db_session.commit()
-    return jsonify(factory=data, demo=user_ai().demo), 201
+    return jsonify(factory=data, demo=ai.demo), 201
 
 
 @factory_bp.post("/approve-plan")
@@ -770,6 +802,7 @@ def run_json(run: FactoryRun) -> dict:
         "error": run.error,
         "sandbox": run.context.get("sandbox"),
         "model": run.context.get("model"),
+        "provider": run.context.get("provider"),
         "attempt": run.attempt,
         "retry_of": str(run.retry_of_id) if run.retry_of_id else None,
         "heartbeat_at": _iso(run.heartbeat_at),
@@ -809,16 +842,15 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         raise Conflict("Approve the architecture and its tasks before building.")
     if _active_run(project) is not None:
         raise Conflict("A build is already running.")
-    chat = user_ai().chat
+    chat = factory_ai(project, "build").chat
     if chat is None:
         raise ServiceUnavailable("AI features are turned off on this server.")
     sandbox = sandbox_for(current_app)
     if sandbox is None:
         raise ServiceUnavailable("Builds are turned off on this server.")
-    if chat.name not in {"anthropic", "fake"}:
-        raise UnprocessableEntity(
-            "Factory builds currently require Anthropic or the demo provider."
-        )
+    if not can_build(chat):
+        raise UnprocessableEntity(f"Builds cannot use the {chat.name} provider.")
+    choice = chosen(project, "build")
     left = remaining(db_session, scope.workspace, settings_for(current_app))
     if left is not None and left <= 0:
         raise Conflict(
@@ -847,17 +879,30 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         )
     except PackError as exc:
         raise Conflict(str(exc)) from exc
-    run.context = {**run.context, "sandbox": sandbox.name, "model": chat.model}
+    run.context = {
+        **run.context,
+        "sandbox": sandbox.name,
+        "model": chat.model,
+        "provider": chat.name,
+    }
     if left is not None:
         run.context = {**run.context, "max_tokens": left}
-    if current_user().ai_provider:
+    if choice is not None:
+        # The worker builds the provider again from the catalog, key and all.
+        run.context = {**run.context, "model_choice": choice}
+    elif current_user().ai_provider:
         run.context = {**run.context, "personal_provider": current_user().ai_provider}
     audit.record(
         "factory.build",
         actor=current_user(),
         workspace_id=workspace_id,
         target=("page", page.id),
-        details={"run_id": str(run.id), "sandbox": sandbox.name, "model": chat.model},
+        details={
+            "run_id": str(run.id),
+            "sandbox": sandbox.name,
+            "provider": chat.name,
+            "model": chat.model,
+        },
     )
     db_session.commit()
     if settings_for(current_app).factory_run_inline:
