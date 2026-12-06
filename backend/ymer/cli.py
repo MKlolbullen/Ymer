@@ -116,3 +116,93 @@ def register_cli(app: Flask) -> None:
 
         keep = days if days is not None else settings_for(current_app).audit_retention_days
         click.echo(f"Deleted {prune(keep)} audit event(s) older than {keep} days.")
+
+    @app.cli.command("factory-eval")
+    @click.option("--ideas", "only", help="Comma-separated idea ids (default: all of them).")
+    @click.option(
+        "--out",
+        type=click.Path(dir_okay=False),
+        help="Write the JSON report here, and the Markdown report next to it (.md).",
+    )
+    @click.option(
+        "--baseline",
+        type=click.Path(exists=True, dir_okay=False),
+        help="A JSON report to compare with; regressions are listed.",
+    )
+    @click.option(
+        "--fail-on-regression", is_flag=True, help="Exit 1 when the baseline comparison fails."
+    )
+    @click.option(
+        "--tolerance",
+        default=0.0,
+        show_default=True,
+        help="How far (0-1) the success rate may fall below the baseline before it counts.",
+    )
+    @click.option("--auto-fix", is_flag=True, help="Let failed checks start fix builds.")
+    @click.option("--keep", is_flag=True, help="Keep the eval workspace to look at afterwards.")
+    @click.option(
+        "--usd-per-mtok", type=float, help="Blended price per million build tokens, for cost."
+    )
+    def factory_eval(
+        only: str | None,
+        out: str | None,
+        baseline: str | None,
+        fail_on_regression: bool,
+        tolerance: float,
+        auto_fix: bool,
+        keep: bool,
+        usd_per_mtok: float | None,
+    ) -> None:
+        """Build the sample ideas end to end and report the Factory's success rate.
+
+        Uses the configured AI provider and sandbox. With YMER_AI_PROVIDER=fake and
+        YMER_FACTORY_SANDBOX=fake it costs nothing. Stop factory workers first, or they
+        may take the eval's builds."""
+        import json
+        from pathlib import Path
+
+        from ymer import create_app
+        from ymer.factory.evals import compare, load_ideas, markdown_report, run_eval
+
+        settings = settings_for(current_app)
+        if settings.factory_sandbox == "off":
+            raise click.ClickException("Builds are off (YMER_FACTORY_SANDBOX=off).")
+        if settings.ai_provider == "off":
+            raise click.ClickException("AI is off (YMER_AI_PROVIDER=off).")
+        try:
+            ideas = load_ideas(only=[i.strip() for i in only.split(",")] if only else None)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        # The eval is one client making many calls: rate limits would only get in the way,
+        # and builds run here, not in a background thread.
+        eval_app = create_app(
+            {"rate_limit_enabled": False, "ai_rate_limit": 0, "factory_run_inline": False}
+        )
+        click.echo(
+            f"Factory eval: {len(ideas)} idea(s), AI {settings.ai_provider}, "
+            f"sandbox {settings.factory_sandbox}."
+        )
+
+        def progress(r: dict) -> None:
+            mark = "passed" if r["passed"] else f"FAILED at {r['outcome']}: {r['reason']}"
+            click.echo(f"  {r['id']:<16} {r['seconds']['total']:>8}s  {mark}")
+
+        report = run_eval(
+            eval_app,
+            ideas,
+            auto_fix=auto_fix,
+            keep=keep,
+            usd_per_mtok=usd_per_mtok,
+            progress=progress,
+        )
+        base = json.loads(Path(baseline).read_text("utf-8")) if baseline else None
+        text = markdown_report(report, base, tolerance=tolerance)
+        if out:
+            path = Path(out)
+            path.write_text(json.dumps(report, indent=2) + "\n", "utf-8")
+            path.with_suffix(".md").write_text(text, "utf-8")
+            click.echo(f"Wrote {path} and {path.with_suffix('.md')}.")
+        click.echo("")
+        click.echo(text)
+        if base is not None and fail_on_regression and compare(report, base, tolerance=tolerance):
+            raise SystemExit(1)
