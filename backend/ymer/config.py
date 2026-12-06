@@ -75,6 +75,11 @@ class Settings(BaseSettings):
     rate_limit_git_push: int = 20
     # Imports and template uses per user per minute.
     rate_limit_imports: int = 10
+    # Customer portal: ideas sent in per address per hour and per form per day, and
+    # changes (messages, answers, sign-offs) per address per minute.
+    rate_limit_intake: int = 5
+    rate_limit_intake_daily: int = 100
+    rate_limit_portal: int = 30
 
     # Audit events older than this are removed by `flask --app wsgi prune-audit`.
     audit_retention_days: int = 365

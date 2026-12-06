@@ -105,6 +105,7 @@ from ymer.models import (
     ViewType,
 )
 from ymer.permissions import WorkspaceScope
+from ymer.portal import brief_signed, customer_of
 
 factory_bp = Blueprint(
     "factory", __name__, url_prefix="/workspaces/<uuid:workspace_id>/factories/<uuid:page_id>"
@@ -245,6 +246,22 @@ def factory_json(scope: WorkspaceScope, page: Page, project: FactoryProject) -> 
             db_session, scope.workspace, settings_for(current_app), can_edit=scope.is_owner
         ),
         "checks": checks_json(db_session, project, settings_for(current_app)),
+        "customer": _customer_summary(project),
+    }
+
+
+def _customer_summary(project: FactoryProject) -> dict | None:
+    """Whether the factory came from the customer portal, and where the customer is.
+    The conversation itself is at ``/customer``."""
+    customer = customer_of(db_session, project.page_id)
+    if customer is None:
+        return None
+    return {
+        "name": customer.name,
+        "company": customer.company,
+        "status": customer.status,
+        "require_signoff": customer.require_signoff,
+        "brief_signed": brief_signed(customer, project),
     }
 
 
@@ -527,6 +544,9 @@ def approve(workspace_id: uuid.UUID, page_id: uuid.UUID):
             f"{open_count} question{'s are' if open_count != 1 else ' is'} still open. "
             "Answer or dismiss them first, then rewrite the brief if the answers change it."
         )
+    from ymer.api.portal import require_signoff
+
+    require_signoff(project)
     user = current_user()
     content = db_session.get(DocumentContent, project.brief_page_id)
     if content is not None:

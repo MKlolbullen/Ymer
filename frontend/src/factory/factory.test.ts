@@ -86,6 +86,7 @@ const factory = (extra: Partial<Factory> = {}): Factory => ({
     gate: true,
     release_blocker: null,
   },
+  customer: null,
   ...extra,
 });
 

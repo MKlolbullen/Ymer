@@ -325,6 +325,7 @@ class ChangeOrigin(enum.StrEnum):
     REVIEW = "review"  # a person asked for it
     SPEC = "spec"  # found in edits to the source pages
     CI = "ci"  # the checks failed; the request carries what failed and its log
+    CUSTOMER = "customer"  # the customer sent a release back from the portal
 
 
 class FactoryChange(Base):

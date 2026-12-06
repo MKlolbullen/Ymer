@@ -24,6 +24,7 @@ import {
 import { Build } from "./Build";
 import { Deliver, Review } from "./Deliver";
 import { Iterate } from "./Changes";
+import { CustomerPanel } from "@/portal/CustomerPanel";
 import { errorText, primary, quiet, secondary, Section } from "./ui";
 
 const STEPS = [
@@ -258,6 +259,7 @@ export function FactoryPage({ page }: { page: Page }) {
       </div>
       <p className="mb-3 text-xs text-zinc-500">AI for new work: {status.data?.provider ?? "—"} / {status.data?.model ?? "—"} · <Link to={`/w/${page.workspace_id}/settings`} className="underline">Configure provider</Link></p>
       <Stepper factory={f} />
+      {f.customer && <CustomerPanel page={page} factory={f} />}
 
       <Section n={1} title="Sources" hint="The pages to build from: specs, notes, requirement tables, mind maps and sketches.">
         <Sources page={page} factory={f} locked={approved} />

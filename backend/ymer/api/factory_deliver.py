@@ -47,6 +47,8 @@ from ymer.factory.releases import (
 )
 from ymer.factory.workflows import PROVIDERS, providers_for
 from ymer.models import (
+    CustomerProject,
+    CustomerStatus,
     FactoryProject,
     FactoryPush,
     FactoryRelease,
@@ -218,6 +220,8 @@ def _preview_release(token: str) -> FactoryRelease:
     minutes = settings_for(current_app).factory_preview_minutes
     try:
         data = _serializer().loads(token, max_age=minutes * 60)
+        if "c" in data:
+            return _customer_preview_release(uuid.UUID(data["r"]), uuid.UUID(data["c"]), data["h"])
         release_id, user_id, workspace_id = (uuid.UUID(data[k]) for k in ("r", "u", "w"))
     except SignatureExpired as exc:
         raise NotFound("This preview link has expired. Open the preview again.") from exc
@@ -229,6 +233,37 @@ def _preview_release(token: str) -> FactoryRelease:
         raise NotFound("No such preview.")
     scope = WorkspaceScope.load(db_session, user, workspace_id)
     scope.get_page(rel.factory_id, Role.VIEWER)  # 404 when they lost access
+    return rel
+
+
+def customer_preview_link(rel: FactoryRelease, customer: CustomerProject) -> tuple[str, int]:
+    """A preview link for a customer in the portal. It works while the customer's private
+    link stays the one it was made with (a new or revoked link ends it)."""
+    if not can_preview(rel):
+        raise UnprocessableEntity(
+            "This release cannot be previewed in the browser. Download it to run it."
+        )
+    token = _serializer().dumps(
+        {"r": str(rel.id), "c": str(customer.id), "h": (customer.access_hash or "")[:16]}
+    )
+    minutes = settings_for(current_app).factory_preview_minutes
+    return url_for("api.factory_preview.serve", token=token, path="index.html"), minutes * 60
+
+
+def _customer_preview_release(
+    release_id: uuid.UUID, customer_id: uuid.UUID, link: str
+) -> FactoryRelease:
+    rel = db_session.get(FactoryRelease, release_id)
+    customer = db_session.get(CustomerProject, customer_id)
+    if (
+        rel is None
+        or customer is None
+        or customer.access_hash is None
+        or customer.access_hash[:16] != link
+        or customer.factory_id != rel.factory_id
+        or customer.status not in (CustomerStatus.ACTIVE.value, CustomerStatus.CLOSED.value)
+    ):
+        raise NotFound("No such preview.")
     return rel
 
 

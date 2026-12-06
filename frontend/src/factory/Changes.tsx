@@ -57,7 +57,9 @@ function ChangeItem({ page, change: c, editable }: { page: Page; change: ChangeR
             ? "From edits to the spec"
             : c.origin === "ci"
               ? "From failing checks"
-              : `Asked by ${c.created_by?.display_name ?? "someone"}`},{" "}
+              : c.origin === "customer"
+                ? "Asked by the customer"
+                : `Asked by ${c.created_by?.display_name ?? "someone"}`},{" "}
           {timeAgo(c.created_at)}
         </span>
         {editable && (c.status === "open" || c.status === "dismissed") && (
