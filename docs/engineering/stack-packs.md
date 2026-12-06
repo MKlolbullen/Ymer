@@ -89,8 +89,21 @@ it loses nothing but the pins.
 | `static-web`, `python-cli`, `flask-react`, `node-cli`, `python-api` | supported | web, server, terminal | see DEVELOPMENT.md | the same checks |
 | `expo-mobile` | experimental | Android, iOS | tsc, offline Android JS bundle (`expo export`), Jest, a smoke render of `App` | a debug APK on every push; an iOS simulator build when run by hand |
 | `electron-desktop` | experimental | Linux, Windows, macOS | syntax, package and page check, `node --test`, the app's window opening under Xvfb | unsigned AppImage and .deb, Setup .exe and .dmg |
+| `nextjs-web` | experimental | web | `tsc`, `next build`, Vitest, `next start` serving `/` and `/api/health` | the same checks; a Dockerfile |
+| `go-api` | experimental | server (one static binary) | gofmt and `go vet`, `go build`, `go test`, the server answering `/health` | the same checks; a distroless Dockerfile |
+| `rust-cli` | experimental | Linux, Windows, macOS | `cargo fmt` and clippy, `cargo build`, `cargo test`, `--help` and `--version` | the same checks, then release binaries for all three systems |
+| `dotnet-api` | experimental | server | `dotnet format`, `dotnet build -warnaserror`, `dotnet test` (xUnit), the API answering `/health` | the same checks; a Dockerfile |
 
 The two new packs are experimental because their native builds (Gradle, Xcode,
 electron-builder) only run in the delivered CI and have not run there yet, and because
 their sandbox has a fixed set of npm packages: an app that needs a navigation library or
 local storage cannot be built until the image carries it.
+
+The language packs (`nextjs-web`, `go-api`, `rust-cli`, `dotnet-api`) were chosen to
+cover what customers most often ask for beyond Python and plain JavaScript: a modern
+TypeScript web app, and back ends and tools in Go, Rust and C#. Their whole flow (build,
+checks, release and git push) passes with real Docker, but they stay experimental until
+a real-model eval run has built their sample ideas, and until their delivered CI has run
+on GitHub and GitLab. Like the mobile and desktop packs, each can only use the libraries
+its image carries (listed in its `layout` and in `infra/factory/README.md`): an app that
+needs another one needs a new image and pack version first.

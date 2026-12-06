@@ -807,6 +807,10 @@ means per stack) and `workflows.py` (the delivered CI files).
   | flask-react | ruff on `backend/` | backend compiles; `frontend/package.json` is valid | `create_app()` starts; `/` and a few `/api` routes do not 500 |
   | expo-mobile | `tsc --noEmit` | package.json and app.json (bundle ids) are complete; `expo export --platform android` bundles the app offline | Jest renders `App` with no console errors |
   | electron-desktop | `node --check` on .js/.mjs/.cjs | package.json main, electron and `build.appId` exist; every page in `renderer/` loads only files that exist | Electron starts the app under Xvfb and its first window loads with no errors in either process |
+  | go-api | `gofmt -l` finds nothing; `go vet ./...` | `go build ./...` and `cmd/server` builds | the server starts and `GET /health` says ok |
+  | rust-cli | `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings` | `cargo build --all-targets` | `--help` and `--version` print |
+  | dotnet-api | `dotnet format whitespace --verify-no-changes` | `dotnet build -c Release -warnaserror` | the API starts and `GET /health` says ok |
+  | nextjs-web | `tsc --noEmit` | `next build` (webpack in the sandbox, since its node_modules is a link) | `next start` serves `/` as HTML and `GET /api/health` says ok |
 
   Tests are the stack's `sandbox_test`. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
