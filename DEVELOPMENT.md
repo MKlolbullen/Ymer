@@ -587,6 +587,17 @@ stage after a passing build is `built`.
   `YMER_FACTORY_TASK_STEPS` steps on one task, or when it reaches
   `YMER_FACTORY_MAX_STEPS` or `YMER_FACTORY_MAX_TOKENS`. A task left In progress goes
   back to To do. Files written so far are kept, so the next build continues.
+- **Crash recovery (leases)**: a worker that claims a build or a check run takes a lease
+  on it (`ymer/factory/lease.py`): its name, an expiry in database time, and a fencing
+  token that goes up on every claim. A heartbeat thread renews the lease every third of
+  `YMER_FACTORY_LEASE_SECONDS`, and every commit the worker makes first checks its token
+  in the same transaction. When a worker crashes or hangs, the lease runs out and
+  `ymer/factory/recovery.py` marks the run failed (or stopped, if a stop was asked), puts
+  its In progress task back to To do, and queues it again as attempt 2 (at most
+  `YMER_FACTORY_RUN_RETRIES` retries in a row; checks are retried the same way). Every
+  worker poll and every Factory API request for that factory runs recovery, so it also
+  works with inline builds. A hung worker that wakes up later finds its token changed and
+  stops without writing anything. Stopping a run twice also takes its lease away.
 - **Routes**: `POST /runs` (editor; needs an approved plan, one run at a time), `GET
   /runs`, `GET /runs/<id>?after=<seq>` (the log after a line), `POST /runs/<id>/stop`,
   `GET /files`, `GET /files/content?path=` (viewer). `POST /reopen` on a built factory
@@ -597,6 +608,8 @@ stage after a passing build is `built`.
   |---|---|---|
   | `YMER_FACTORY_SANDBOX` | `fake` | `docker`, `modal` (hosted), `fake` (runs nothing) or `off` |
   | `YMER_FACTORY_RUN_INLINE` | `false` | Run builds in a thread of the API process (`.env.example` sets `true`) |
+  | `YMER_FACTORY_LEASE_SECONDS` | `90` | How long a build or check survives without a heartbeat before it is recovered |
+  | `YMER_FACTORY_RUN_RETRIES` | `1` | How many times a recovered build or check is queued again by itself |
   | `YMER_FACTORY_DOCKER_BIN` | `docker` | The Docker command |
   | `YMER_FACTORY_MEMORY` / `YMER_FACTORY_CPUS` | `1g` / `1` | Container limits (Docker and Modal) |
   | `YMER_FACTORY_MODAL_APP` | `ymer-factory` | Modal app the sandboxes are grouped under |

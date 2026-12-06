@@ -158,6 +158,11 @@ class Settings(BaseSettings):
     # Run builds in the request that starts them (development) instead of in
     # `flask --app wsgi factory-worker`.
     factory_run_inline: bool = False
+    # A worker renews its lease on a running build or check about every third of this many
+    # seconds. When a lease runs out (the worker crashed or hung), the run is marked failed
+    # and queued again, at most factory_run_retries times in a row.
+    factory_lease_seconds: int = 90
+    factory_run_retries: int = 1
     # Budgets per build run: model turns in total, turns per task, and tokens.
     factory_max_steps: int = 300
     factory_task_steps: int = 30

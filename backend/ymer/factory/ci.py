@@ -36,6 +36,7 @@ from ymer.factory.budget import remaining
 from ymer.factory.build import DONE, log_event, read_tasks
 from ymer.factory.changes import append_tasks, next_number
 from ymer.factory.ci_scripts import STEPS, ci_files, step_command
+from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
 from ymer.factory.releases import current_files
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.stacks import STACKS
@@ -113,7 +114,9 @@ def queue_ci(
     return ci
 
 
-def claim_ci(session: Session, ci_id: uuid.UUID) -> bool:
+def claim_ci(
+    session: Session, ci_id: uuid.UUID, lease_seconds: int = DEFAULT_LEASE_SECONDS
+) -> bool:
     """Move one queued check run to running. False when someone else already took it."""
     ci = session.scalars(
         select(FactoryCiRun)
@@ -124,11 +127,12 @@ def claim_ci(session: Session, ci_id: uuid.UUID) -> bool:
         session.rollback()
         return False
     ci.status, ci.started_at = CiStatus.RUNNING.value, now()
+    take_lease(ci, lease_seconds)
     session.commit()
     return True
 
 
-def claim_next_ci(session: Session) -> uuid.UUID | None:
+def claim_next_ci(session: Session, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> uuid.UUID | None:
     ci = session.scalars(
         select(FactoryCiRun)
         .where(FactoryCiRun.status == CiStatus.QUEUED.value)
@@ -140,6 +144,7 @@ def claim_next_ci(session: Session) -> uuid.UUID | None:
         session.rollback()
         return None
     ci.status, ci.started_at = CiStatus.RUNNING.value, now()
+    take_lease(ci, lease_seconds)
     session.commit()
     return ci.id
 
@@ -167,13 +172,28 @@ def execute_ci(
 ) -> uuid.UUID | None:
     """Run every step, record the result, and open a fix on failure.
 
-    Returns the id of a fix build it queued (auto-fix), or None."""
+    Returns the id of a fix build it queued (auto-fix), or None. Like a build, the checks
+    hold the run's lease, and stop quietly if it is taken away."""
     ci = session.get(FactoryCiRun, ci_id)
     if ci is None or ci.status not in ACTIVE_CI:
         return None
     if ci.status == CiStatus.QUEUED.value:
         ci.status, ci.started_at = CiStatus.RUNNING.value, now()
+        take_lease(ci, settings.factory_lease_seconds)
         session.commit()
+    try:
+        with holding(session, FactoryCiRun, ci_id, seconds=settings.factory_lease_seconds):
+            return _execute_ci(session, ci, sandbox=sandbox, settings=settings)
+    except LeaseLost:
+        session.rollback()
+        log.warning("Factory checks %s lost their lease; recovery took over", ci_id)
+        return None
+
+
+def _execute_ci(
+    session: Session, ci: FactoryCiRun, *, sandbox: Sandbox | None, settings: Settings
+) -> uuid.UUID | None:
+    ci_id = ci.id
     project = session.get(FactoryProject, ci.factory_id)
     files = current_files(session, ci.factory_id)
     ci.files_hash, ci.file_count = files_hash(files), len(files)
@@ -218,6 +238,8 @@ def execute_ci(
             summary += " (Demo sandbox: the files were checked, nothing ran.)"
     except SandboxError as exc:
         status, summary = CiStatus.ERROR, str(exc)
+    except LeaseLost:
+        raise
     except Exception:
         log.exception("Factory checks %s crashed", ci_id)
         status, summary = CiStatus.ERROR, "The checks crashed. The server log has the details."
@@ -579,6 +601,7 @@ def ci_json(session: Session, ci: FactoryCiRun, *, output: bool = False) -> dict
         "created_at": _iso(ci.created_at),
         "started_at": _iso(ci.started_at),
         "finished_at": _iso(ci.finished_at),
+        "attempt": ci.attempt,
     }
 
 

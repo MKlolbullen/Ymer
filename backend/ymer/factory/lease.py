@@ -1,0 +1,159 @@
+"""Leases on Factory build and check runs, so a crashed worker cannot block a project.
+
+A worker that claims a run takes a lease on it: its own name, an expiry in database time,
+and a fencing token that goes up by one each time the run is claimed or taken away.
+
+While the run executes, :func:`holding` keeps the lease alive in two ways:
+
+- a heartbeat thread renews it every third of the lease, on its own connection, so a
+  long sandbox command or model call does not let it run out;
+- every commit the worker makes first checks, in the same transaction, that its token is
+  still the current one (the fence). That check locks the run's row, so recovery cannot
+  take the run away between the check and the commit.
+
+When a worker crashes or hangs, its lease runs out and ``ymer.factory.recovery`` marks the
+run failed and bumps the token. If the worker comes back, its next commit finds the token
+changed and raises :class:`LeaseLost` instead of writing over what came after.
+
+All times come from the database clock (``clock_timestamp()``), so workers on other hosts
+with a skewed clock agree on when a lease ran out.
+"""
+
+import logging
+import os
+import socket
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import Engine, Table, and_, event, func, or_, select, update
+from sqlalchemy.orm import Session
+
+log = logging.getLogger(__name__)
+
+DEFAULT_LEASE_SECONDS = 90
+# Names this process in lease_owner, e.g. "worker-1:4242:5f2c9a1b".
+WORKER_ID = f"{socket.gethostname()[:80]}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+_FENCE = "ymer_factory_fence"
+_LOST = "ymer_factory_lease_lost"
+
+
+class LeaseLost(Exception):
+    """This worker no longer holds the run: it ran out and someone else took over."""
+
+
+def lease_until(seconds: int) -> Any:
+    return func.clock_timestamp() + timedelta(seconds=seconds)
+
+
+def take_lease(row: Any, seconds: int = DEFAULT_LEASE_SECONDS) -> None:
+    """Give the claiming worker the lease on a run or check run it has locked.
+
+    Call it on a row selected FOR UPDATE (or one only this worker can see), before the
+    commit that marks it running."""
+    model = type(row)
+    row.lease_owner = WORKER_ID
+    row.lease_token = model.lease_token + 1
+    row.lease_expires_at = lease_until(seconds)
+    row.heartbeat_at = func.clock_timestamp()
+
+
+def give_up_lease(row: Any) -> None:
+    """Take a run away from whoever holds it (recovery, or a forced stop): the holder's
+    next commit fails its fence."""
+    model = type(row)
+    row.lease_owner = None
+    row.lease_expires_at = None
+    row.lease_token = model.lease_token + 1
+
+
+def expired(model: Any, seconds: int = DEFAULT_LEASE_SECONDS) -> Any:
+    """SQL condition: the run's lease ran out. A run with no lease at all (marked running
+    some other way) counts as expired once it has gone a whole lease without a sign of
+    life."""
+    now = func.clock_timestamp()
+    last_seen = func.coalesce(model.heartbeat_at, model.started_at, model.created_at)
+    return or_(
+        model.lease_expires_at < now,
+        and_(model.lease_expires_at.is_(None), last_seen < now - timedelta(seconds=seconds)),
+    )
+
+
+def _renew(table: Table, row_id: uuid.UUID, token: int, seconds: int) -> Any:
+    return (
+        update(table)
+        .where(table.c.id == row_id, table.c.lease_token == token)
+        .values(lease_expires_at=lease_until(seconds), heartbeat_at=func.clock_timestamp())
+    )
+
+
+class Heartbeat(threading.Thread):
+    """Renews one lease every ``seconds / 3`` until stopped or the lease is gone."""
+
+    def __init__(self, engine: Engine, table: Table, row_id: uuid.UUID, token: int, seconds: int):
+        super().__init__(name=f"factory-heartbeat-{row_id}", daemon=True)
+        self.engine, self.table, self.row_id = engine, table, row_id
+        self.token, self.seconds = token, seconds
+        self.stopped = threading.Event()
+        self.lost = threading.Event()
+
+    def run(self) -> None:
+        interval = max(self.seconds / 3, 0.2)
+        while not self.stopped.wait(interval):
+            try:
+                with self.engine.begin() as conn:
+                    renewed = conn.execute(
+                        _renew(self.table, self.row_id, self.token, self.seconds)
+                    ).rowcount
+            except Exception:  # noqa: BLE001 - a database hiccup; try again next beat
+                log.warning("Heartbeat for %s %s failed", self.table.name, self.row_id)
+                continue
+            if renewed == 0:
+                log.warning("Lease on %s %s was taken away", self.table.name, self.row_id)
+                self.lost.set()
+                return
+
+    def stop(self) -> None:
+        self.stopped.set()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=5)
+
+
+@contextmanager
+def holding(
+    session: Session, model: Any, row_id: uuid.UUID, *, seconds: int = DEFAULT_LEASE_SECONDS
+) -> Iterator[Heartbeat]:
+    """Run a block as the holder of a run's current lease: heartbeat plus fenced commits."""
+    table = model.__table__
+    token = session.scalar(select(model.lease_token).where(model.id == row_id))
+    session.commit()
+    session.info[_FENCE] = (table, row_id, token, seconds)
+    session.info.pop(_LOST, None)
+    bind = session.get_bind()
+    # Its own connection from the pool, never the worker's (which may be mid-transaction).
+    engine = bind if isinstance(bind, Engine) else bind.engine
+    beat = Heartbeat(engine, table, row_id, token, seconds)
+    beat.start()
+    try:
+        yield beat
+    finally:
+        beat.stop()
+        session.info.pop(_FENCE, None)
+        session.info.pop(_LOST, None)
+
+
+@event.listens_for(Session, "before_commit")
+def _check_fence(session: Session) -> None:
+    fence = session.info.get(_FENCE)
+    if fence is None:
+        return
+    table, row_id, token, seconds = fence
+    if not session.info.get(_LOST):
+        if session.execute(_renew(table, row_id, token, seconds)).rowcount == 1:
+            return
+        session.info[_LOST] = True
+    raise LeaseLost(f"{table.name} {row_id}: lease {token} is no longer current")
