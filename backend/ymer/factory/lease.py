@@ -68,6 +68,16 @@ def take_lease(row: Any, seconds: int = DEFAULT_LEASE_SECONDS) -> None:
     row.heartbeat_at = func.clock_timestamp()
 
 
+def held_here(row: Any) -> bool:
+    """Whether this process holds the lease on a freshly loaded run row.
+
+    Recovery clears the owner and bumps the token in one commit, and a run row is
+    claimed once only, so a row read in one statement either still shows this worker's
+    claim (and its token, which the fence then checks) or shows it was taken away. A row
+    never claimed at all (token 0: a test, or a run marked running by hand) counts too."""
+    return row.lease_owner == WORKER_ID or (row.lease_owner is None and row.lease_token == 0)
+
+
 def give_up_lease(row: Any) -> None:
     """Take a run away from whoever holds it (recovery, or a forced stop): the holder's
     next commit fails its fence."""

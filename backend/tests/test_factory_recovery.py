@@ -476,3 +476,35 @@ def test_forcing_a_stop_puts_the_task_back(app, client, team):
     with app.app_context():
         assert {t["status"] for t in read_tasks(db_session, tasks_page)} == {"To do"}
         db_session.remove()
+
+
+def test_a_worker_never_runs_a_build_it_does_not_hold(app, client, team):
+    from ymer.factory.build import execute_run
+    from ymer.factory.lease import WORKER_ID
+
+    _planned(client, team)
+    run_id = _start(client, team)
+    with app.app_context():
+        claim_next_run(db_session)
+        db_session.remove()
+    # Recovery took the run between the claim and the start (owner cleared, token bumped)
+    # and the row was marked running again; or another worker holds it.
+    for owner in (None, "other-host:1:abcd"):
+        with SessionLocal() as session:
+            session.execute(
+                update(FactoryRun)
+                .where(FactoryRun.id == run_id)
+                .values(status="running", lease_owner=owner, lease_token=FactoryRun.lease_token + 1)
+            )
+            session.commit()
+        assert owner != WORKER_ID
+        with app.app_context():
+            execute_run(
+                db_session,
+                run_id,
+                chat=None,
+                sandbox=None,
+                settings=settings_for(app),
+            )
+            db_session.remove()
+        assert _events(app, run_id) == []  # it never started

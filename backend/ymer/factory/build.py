@@ -33,7 +33,13 @@ from ymer.ai.providers import AiError, ChatProvider
 from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
-from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
+from ymer.factory.lease import (
+    DEFAULT_LEASE_SECONDS,
+    LeaseLost,
+    held_here,
+    holding,
+    take_lease,
+)
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
 from ymer.factory.stacks import STACKS
@@ -511,8 +517,10 @@ def execute_run(
         session.refresh(run)
     elif run.status not in (RunStatus.RUNNING.value, RunStatus.STOPPING.value):
         return  # finished, or recovered and failed while it waited
-    # The token of the claim that led here: if recovery took the run since, the first
-    # fenced commit fails and nothing runs.
+    if not held_here(run):
+        return  # taken away (or claimed by another worker) before it started
+    # The token of this worker's claim, read in the same row as the owner: if recovery
+    # took the run since, the first fenced commit fails and nothing runs.
     token = run.lease_token
     try:
         with holding(

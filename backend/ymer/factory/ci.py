@@ -36,7 +36,13 @@ from ymer.factory.budget import remaining
 from ymer.factory.build import DONE, log_event, read_tasks
 from ymer.factory.changes import append_tasks, next_number
 from ymer.factory.ci_scripts import STEPS, ci_files, step_command
-from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
+from ymer.factory.lease import (
+    DEFAULT_LEASE_SECONDS,
+    LeaseLost,
+    held_here,
+    holding,
+    take_lease,
+)
 from ymer.factory.releases import current_files
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.stacks import STACKS
@@ -181,7 +187,9 @@ def execute_ci(
         if not claim_ci(session, ci_id, settings.factory_lease_seconds):
             return None
         session.refresh(ci)
-    token = ci.lease_token  # the claim's token; see execute_run
+    if not held_here(ci):
+        return None  # taken away before it started, or another worker's
+    token = ci.lease_token  # this worker's claim's token; see execute_run
     try:
         with holding(
             session,
