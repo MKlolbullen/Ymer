@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Page } from "@/lib/types";
 
 import { passRateText, stepRows } from "./Checks";
+import { connectorsText, skillsText } from "./AgentTools";
 import { modelText } from "./Models";
 import {
   briefApproved,
@@ -297,5 +298,25 @@ describe("model choice", () => {
       "Our GPU box · OpenAI-compatible",
     );
     expect(modelText(null)).toBe("no model");
+  });
+});
+
+describe("agent tools", () => {
+  const skill = (name: string, isDefault = true) => ({ name, version: 1, description: "d", when: "w", default: isDefault, builtin: true });
+  const tools = (effective: string[], chosen: string[] = []) => ({
+    skills_enabled: true,
+    skills: { chosen: null, effective, options: [skill("planning"), skill("handoff")] },
+    connectors: { chosen, options: [{ id: "docs", label: "Library docs", host: "mcp.example.com", tools: "read_only" as const }] },
+  });
+  it("names the skills a build gets", () => {
+    expect(skillsText(tools(["planning", "handoff"]))).toBe("all 2");
+    expect(skillsText(tools(["planning"]))).toBe("planning");
+    expect(skillsText(tools([]))).toBe("none");
+    expect(skillsText({ ...tools([]), skills_enabled: false })).toBe("off on this server");
+  });
+  it("names the connectors by label", () => {
+    expect(connectorsText(tools([], ["docs"]))).toBe("Library docs");
+    expect(connectorsText(tools([], ["gone"]))).toBe("gone");
+    expect(connectorsText(tools([]))).toBe("none");
   });
 });

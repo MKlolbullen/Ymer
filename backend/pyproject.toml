@@ -50,6 +50,7 @@ include = ["ymer*"]
 "ymer.templates" = ["files/**/*"]
 "ymer.factory.evals" = ["ideas/*.md"]
 "ymer.factory.packs" = ["schema.json", "builtin/**/*"]
+"ymer.factory.skills" = ["builtin/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

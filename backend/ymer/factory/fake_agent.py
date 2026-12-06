@@ -12,6 +12,7 @@ from typing import Any
 
 from ymer.factory.agent import AgentTurn, ToolCall, ToolResult
 from ymer.factory.packs import Pack, pack_for
+from ymer.factory.runtime.protocol import Capability, SessionSpec, Usage
 from ymer.factory.stacks import STACKS
 
 # Stacks the demo agent writes code for itself; other stacks bring their own templates.
@@ -229,11 +230,31 @@ def task_files(
     }
 
 
-class FakeAgent:
-    """Scripted turns: look, write, test, finish (or report blocked if tests fail)."""
+SKILL_HINT = re.compile(r"\bskill:([a-z0-9][a-z0-9-]*)")
 
-    def __init__(self, script: dict[str, Any]) -> None:
+
+class FakeAgent:
+    """Scripted turns: look, write, test, finish (or report blocked if tests fail).
+
+    A task whose detail says ``skill:<name>`` makes it load that skill first, when the run
+    offers it, so the skill path can be followed without a model.
+    """
+
+    capabilities = frozenset({Capability.TOOLS, Capability.PARALLEL_TOOLS, Capability.USAGE})
+
+    @classmethod
+    def from_spec(cls, chat: Any, spec: SessionSpec) -> "FakeAgent":
+        return cls(spec.script, spec)
+
+    def __init__(self, script: dict[str, Any], spec: SessionSpec | None = None) -> None:
         self.task = script.get("task") or {}
+        offered = {t["name"]: t for t in spec.tools} if spec else {}
+        skill_tool = offered.get("use_skill")
+        names = (
+            skill_tool["input_schema"]["properties"]["name"].get("enum", []) if skill_tool else []
+        )
+        wanted = SKILL_HINT.findall(self.task.get("detail") or "")
+        self.skills = [n for n in wanted if n in names]
         title = self.task.get("title") or "Task"
         stack = script.get("stack") or "flask-react"
         self.files = task_files(
@@ -253,6 +274,15 @@ class FakeAgent:
         return f"fake_{self.n}"
 
     def step(self) -> AgentTurn:
+        if self.skills:
+            name = self.skills.pop(0)
+            return AgentTurn(
+                f"Loading the {name} skill.",
+                [ToolCall(self._id(), "use_skill", {"name": name})],
+                "tool_use",
+                300,
+                usage=Usage(input=300),
+            )
         self.phase += 1
         tokens = 1200
         if self.phase == 1:

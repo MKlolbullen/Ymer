@@ -28,6 +28,15 @@ export type FactoryRun = {
   model: string | null;
   /** Which provider ran the model (anthropic, openai, xai, gemini, venice, fake). */
   provider?: string | null;
+  /** Skills and connectors the build was given, and what it used. Missing on older servers. */
+  agent?: RunAgent;
+};
+
+export type RunAgent = {
+  skills: { name: string; version: number | null }[];
+  connectors: string[];
+  skills_used: string[];
+  connector_calls: number;
 };
 
 export type RunEvent = {
@@ -228,6 +237,44 @@ export type Factory = {
   customer: CustomerSummary | null;
   /** Missing on servers from before model choice. */
   ai?: FactoryAi;
+  /** Skills and MCP connectors for builds. Missing on servers from before the agent runtime. */
+  agent_tools?: AgentTools;
+};
+
+/** A playbook the build agent can load (ymer.factory.skills). */
+export type SkillOption = {
+  name: string;
+  version: number;
+  description: string;
+  when: string;
+  default: boolean;
+  builtin: boolean;
+};
+
+/** An MCP server an admin approved for builds. No URL path or header is ever sent. */
+export type ConnectorOption = {
+  id: string;
+  label: string;
+  host: string;
+  /** Tool names builds may call, or "read_only" for the tools the server marks read-only. */
+  tools: string[] | "read_only";
+};
+
+export type AgentTools = {
+  skills_enabled: boolean;
+  /** chosen null: the server's default skills. */
+  skills: { chosen: string[] | null; effective: string[]; options: SkillOption[] };
+  connectors: { chosen: string[]; options: ConnectorOption[] };
+};
+
+export type ConnectorCheck = {
+  id: string;
+  label: string;
+  ok: boolean;
+  message: string;
+  tools: string[];
+  hidden: number;
+  seconds: number;
 };
 
 /** A model this server offers factories (no key or URL is ever sent). */
@@ -441,6 +488,15 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
       mutationFn: (models: Record<AiRole, string | null>) =>
         api<{ factory: Factory }>(`${url}/ai-models`, { method: "PUT", json: models }),
       ...opts,
+    }),
+    setAgentTools: useMutation({
+      mutationFn: (tools: { skills: string[] | null; connectors: string[] }) =>
+        api<{ factory: Factory }>(`${url}/agent-tools`, { method: "PUT", json: tools }),
+      ...opts,
+    }),
+    checkConnector: useMutation({
+      mutationFn: (connectorId: string) =>
+        api<ConnectorCheck>(`/ai/connectors/${encodeURIComponent(connectorId)}/check`, { method: "POST" }),
     }),
     checkModel: useMutation({
       mutationFn: (modelId: string) =>

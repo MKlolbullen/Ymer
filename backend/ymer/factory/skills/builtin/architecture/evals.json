@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"task": "Add the storage layer for invoices", "detail": "Component: Data. Invoices are kept as described in the architecture.", "use": true},
+    {"task": "Connect the dashboard to the reports API", "detail": "Component: Web UI.", "use": true},
+    {"task": "Fix the typo in the footer", "detail": "", "use": false}
+  ]
+}

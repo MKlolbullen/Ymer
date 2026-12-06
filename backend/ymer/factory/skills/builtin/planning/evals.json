@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"task": "Set up the project skeleton", "detail": "Create the app layout, the entry point and a first passing test.", "use": true},
+    {"task": "User accounts with sign-up, sign-in and password reset", "detail": "Covers the data model, the API and the pages.", "use": true},
+    {"task": "Rename the Save button to Save changes", "detail": "", "use": false}
+  ]
+}

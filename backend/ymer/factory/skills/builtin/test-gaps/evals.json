@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"task": "Fix: totals are wrong when an order has no items", "detail": "Reported in review.", "use": true},
+    {"task": "Add tests for the import parser", "detail": "Cover bad and empty files.", "use": true},
+    {"task": "Change the colour of the header", "detail": "Use the brand blue.", "use": false}
+  ]
+}

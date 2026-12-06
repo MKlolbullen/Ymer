@@ -23,6 +23,7 @@ import {
   type FactoryQuestion,
 } from "./api";
 import { Build } from "./Build";
+import { AgentToolsLine } from "./AgentTools";
 import { ModelLine } from "./Models";
 import { Deliver, Review } from "./Deliver";
 import { Iterate } from "./Changes";
@@ -264,6 +265,7 @@ export function FactoryPage({ page }: { page: Page }) {
       ) : (
         <p className="mb-3 text-xs text-zinc-500">AI for new work: {status.data?.provider ?? "—"} / {status.data?.model ?? "—"} · <Link to={`/w/${page.workspace_id}/settings`} className="underline">Configure provider</Link></p>
       )}
+      {f.agent_tools && <AgentToolsLine page={page} factory={f} />}
       <Stepper factory={f} />
       {f.customer && <CustomerPanel page={page} factory={f} />}
 

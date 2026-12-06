@@ -6,6 +6,10 @@ release (see [Releasing](DEVELOPMENT.md#releasing)). The release workflow takes
 its notes from the section below whose heading names that version, so add one
 before tagging. If the section is missing or empty, GitHub generates the notes.
 
+## [Unreleased]
+
+- **Agent runtime, skills and MCP connectors:** Factory build agents now run through one runtime: typed driver contracts with declared capabilities, a single toolbox that checks and allows every tool call, and named end states for each task. The build agent can load six versioned **skills** (planning, implementation, architecture, security review, test gaps, handoff) when a task calls for one, and `factory-skill-eval` measures whether a model loads the right ones. Admins can approve **MCP connectors** in `YMER_MCP_SERVERS` (tools allowlisted by name or read-only), editors turn them on per factory under **Change agent tools**, every call is logged on the build, connector output is treated as data, and turning a connector off stops a running build from calling it. `YMER_FACTORY_SKILLS=false` restores the previous behaviour. See [Agent runtime](docs/engineering/agent-runtime.md).
+
 ## [1.0.0-rc.1] - 2026-12-06
 
 - **Other AI models for Factory builds:** builds run on OpenAI, xAI, Gemini, Venice and self-hosted OpenAI-compatible models (Ollama, vLLM), not only Claude. The server lists the models it offers in `YMER_AI_MODELS`, each factory picks one for planning and one for building, **Check it can build** tests a model's tool calling, and `factory-eval --model` with `factory-eval-compare` measures models side by side. Claude stays the default. See [Other AI models](DEVELOPMENT.md#other-ai-models).

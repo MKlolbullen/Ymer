@@ -9,6 +9,7 @@ from ymer.api.ai import ai_bp, ai_status_bp
 from ymer.api.ai_models import bp as ai_models_bp
 from ymer.api.ai_settings import bp as ai_settings_bp
 from ymer.api.auth import auth_bp
+from ymer.api.connectors import bp as connectors_bp
 from ymer.api.dashboard import dashboard_bp
 from ymer.api.databases import databases_bp
 from ymer.api.documents import documents_bp
@@ -78,6 +79,7 @@ api_bp.register_blueprint(search_bp)
 api_bp.register_blueprint(ai_status_bp)
 api_bp.register_blueprint(ai_settings_bp)
 api_bp.register_blueprint(ai_models_bp)
+api_bp.register_blueprint(connectors_bp)
 api_bp.register_blueprint(ai_bp)
 api_bp.register_blueprint(templates_bp)
 api_bp.register_blueprint(factory_bp)
