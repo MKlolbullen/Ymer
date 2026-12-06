@@ -18,6 +18,7 @@ import { keys, usePages } from "@/lib/queries";
 import { atLeast, type Page } from "@/lib/types";
 
 import { branchHex, MindMapCanvas, type RemoteSelection } from "./MindMapCanvas";
+import { exportMindMap } from "@/exports/mindmap";
 import {
   addChild,
   addSibling,
@@ -356,6 +357,7 @@ function MindMapEditor({ page, session, synced, readOnly, panel, onPanel }: { pa
           ) : (
             <span className="px-2 py-1 text-sm text-zinc-500">{synced ? "View only" : "Loading mind map…"}</span>
           )}
+          <ToolButton label="Export mind map as PNG" disabled={!synced || !nodes.length} onClick={() => exportMindMap(page.title, nodes)}>PNG</ToolButton>
           <span className="ml-auto hidden px-2 text-xs text-zinc-400 md:inline">Tab child · Enter sibling · F2 rename · arrows move · drag onto an idea to re-parent</span>
         </div>
         <div

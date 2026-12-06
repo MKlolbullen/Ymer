@@ -6,16 +6,17 @@ import { useSearchParams } from "react-router";
 
 import { Icon, type LucideIcon } from "@/components/icons";
 import { inputClass, MenuItem, Popover } from "@/components/Popover";
-import { useDatabase, useDatabaseMutations, useRows } from "@/lib/queries";
+import { useDatabase, useDatabaseMutations, useRow, useRows } from "@/lib/queries";
 import { atLeast, type DatabaseView, type Page, type Property, type Row, type SelectOption, type ViewType } from "@/lib/types";
 
 const VIEW_ICON: Record<ViewType, LucideIcon> = { table: Table2, board: SquareKanban, chart: ChartColumn };
 const VIEW_LABEL: Record<ViewType, string> = { table: "Table", board: "Board", chart: "Chart" };
 
 import { BoardView } from "./BoardView";
+import { exportRows } from "@/exports/csv";
 import { ChartView } from "./ChartView";
 import { DatabaseContext, useDatabaseContext, type DatabaseContextValue } from "./context";
-import { normalizeConfig, OPTION_COLORS } from "./logic";
+import { normalizeConfig, OPTION_COLORS, visibleProperties } from "./logic";
 import { RowPanel } from "./RowPanel";
 import { TableView } from "./TableView";
 import { ViewToolbar } from "./ViewToolbar";
@@ -135,7 +136,8 @@ export function DatabasePage({ page }: { page: Page }) {
   const view = views.find((v) => v.id === params.get("view")) ?? views[0];
   const rows = useRows(workspaceId, page.id, view?.id ?? null, search.trim());
   const openRowId = params.get("row");
-  const openRow = rows.data?.find((r) => r.id === openRowId);
+  const rowDetail = useRow(workspaceId, page.id, openRowId);
+  const openRow = rowDetail.isError ? undefined : rows.data?.find((r) => r.id === openRowId) ?? rowDetail.data;
 
   const setParam = useCallback(
     (key: string, value: string | null) =>
@@ -155,7 +157,7 @@ export function DatabasePage({ page }: { page: Page }) {
     (row: Row, property: Property, value: unknown) => {
       if (OPTIMISTIC.has(property.type)) {
         qc.setQueriesData<Row[]>({ queryKey: ["rows", workspaceId, page.id] }, (old) =>
-          old?.map((r) => (r.id === row.id ? { ...r, values: { ...r.values, [property.id]: value } } : r)),
+          Array.isArray(old) ? old.map((r) => (r.id === row.id ? { ...r, values: { ...r.values, [property.id]: value } } : r)) : old,
         );
       }
       mutations.updateRow.mutate({ rowId: row.id, values: { [property.id]: value } });
@@ -192,6 +194,7 @@ export function DatabasePage({ page }: { page: Page }) {
 
   return (
     <DatabaseContext.Provider value={context}>
+      {mutations.updateRow.isError && <p role="alert" className="mb-2 rounded-md bg-rose-50 p-2 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">Could not save the last row edit. The latest stored values have been requested. <button type="button" className="underline" onClick={() => mutations.updateRow.reset()}>Dismiss</button></p>}
       <div className="mb-3 flex flex-wrap items-end justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800">
         <div role="tablist" aria-label="Views" className="flex flex-wrap items-center">
           {views.map((v) => (
@@ -199,7 +202,8 @@ export function DatabasePage({ page }: { page: Page }) {
           ))}
           {canEdit && <AddView properties={properties} onCreated={(id) => setParam("view", id)} />}
         </div>
-        <div className="pb-1">
+        <div className="flex items-center gap-2 pb-1">
+          <button type="button" disabled={!rows.data || rows.isFetching || rows.isError} onClick={() => exportRows(page.title, visibleProperties(properties, view), rows.data ?? [])} className="text-xs text-zinc-500 disabled:opacity-40">Export CSV</button>
           <ViewToolbar view={view} search={search} onSearch={setSearch} />
         </div>
       </div>
@@ -213,6 +217,10 @@ export function DatabasePage({ page }: { page: Page }) {
         <TableView view={view} rows={rows.data ?? []} />
       )}
       {openRow && <RowPanel key={openRow.id} row={openRow} onClose={() => setParam("row", null)} />}
+      {openRowId && !openRow && <aside aria-label="Row" className="fixed inset-y-0 right-0 z-40 w-full max-w-md border-l bg-white p-4 dark:bg-zinc-950">
+        <button type="button" className="mb-4 text-sm underline" onClick={() => setParam("row", null)}>Close</button>
+        <p role="status" className="text-sm text-zinc-500">{rowDetail.isError ? "This row is unavailable." : "Loading row…"}</p>
+      </aside>}
     </DatabaseContext.Provider>
   );
 }

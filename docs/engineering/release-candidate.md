@@ -1,0 +1,81 @@
+# Ymer 1.0 release candidate acceptance (YM-05-09)
+
+Status: **verification in progress; not a release approval**. The repository version remains
+unchanged until all mandatory gates are satisfied. Do not tag or publish 1.0 based only
+on passing unit tests or packaging jobs.
+
+## Automated gates
+
+| Gate | Required evidence |
+| --- | --- |
+| Locked builds | Backend, frontend, collab, native relay CI on exact candidate SHA |
+| Supply chain | All existing required checks, including history scan; no bypass |
+| Server | Release images, bundle, Debian package, private two-owner smoke |
+| Persistence | Encrypted backup, fresh volumes, restored account/file/row/notes/favourites/public link |
+| Collaboration | Two real WebSocket clients converge on row notes; stored snapshot contains both edits; fresh client reloads; committed database event observed within 5 seconds |
+| Installers | Windows setup and Linux/Windows/macOS desktop artifacts; Android APK/AAB |
+| Release integrity | Existing checksums, SBOM, signed provenance and verification contract |
+
+The release workflow runs `packaging/smoke.py` against disposable bundles. It exercises
+the public HTTP proxy and (with `--collab`) real Hocuspocus WebSockets, not a mocked API.
+It emits an observed mutation-to-notice time, not a performance percentile or a UI latency.
+A real browser/device acceptance run is still mandatory.
+
+## Staging deployment
+
+Use a fresh Debian/Ubuntu Vultr VM or isolated staging bundle; do not run the
+account-creating smoke or restore drill against a live workspace. See
+[installation](../../INSTALLATION.MD#private-vultr-vm-for-two-workspace-owners)
+and [production operations](../production.md).
+
+1. Deploy exact candidate images and record commit, version, digests and OS.
+2. Disable registration; provision exactly two accounts and make both owners.
+3. Restrict network access to intended users using the existing private deployment
+   instructions. Confirm readiness and verify no direct API/database/storage exposure.
+4. Configure off-site encrypted backups, monitor storage and run `ymerctl doctor`.
+5. On a disposable staging server, restart API/collab/web and verify data is retained.
+   Restore a backup on a separate instance. Record elapsed backup/restore time and
+   verify account, attachment, database row, notes, navigation and snapshot contents.
+6. Only after acceptance, back up the real instance and upgrade using the documented
+   versioned bundle. Preserve the old environment and backup for rollback.
+
+## Human acceptance matrix (record actual results, not assumed passes)
+
+Use two separately authenticated accounts. Test browser desktop, Linux and Windows
+native clients and physical Android; include macOS if distributing its installer.
+Test each theme (system, light, dark, Darcula, Midnight Blue/Teal, GitHub Dark)
+at desktop and narrow mobile widths.
+
+- Open the same document, type from both devices, check convergence and reload.
+- Add database rows and edit different cells concurrently; confirm board/chart update,
+  relation/rollup/formula refresh, row notes and stable return link.
+- Suspend/reconnect one client; verify refresh, offline document edits and sync.
+- Verify favourites order and recents survive another device login; history stays private.
+- Export Markdown, print PDF, CSV, mind-map/drawing/chart PNG; open the resulting files
+  and check Unicode, layout, data and clipping. Browser print/PDF and native download
+  behavior need separate verification.
+- Publish a snapshot, edit the private document, confirm unchanged public copy,
+  republish then revoke and verify old URL no longer works.
+- Ask AI with selected context, switch configured model, rename/search conversation,
+  recover failed request; use a real provider only with explicit consent and budget.
+- Create a Factory project, approve brief and plan, build/test, stop/retry, inspect
+  run history and file downloads, approve release, verify ZIP/preview. Fake sandbox
+  is not evidence that real application code ran.
+- Test touch navigation, keyboard focus, screen rotation, scrolling and account switch.
+- Verify Android signing identity and upgrade from prior installed version; test actual
+  APK rather than assuming compilation proves runtime compatibility.
+- Measure p50/p95 row mutation and visible update, document sync, initial load,
+  memory/CPU during two-user editing, and backup/restore duration. Record device,
+  network, dataset size and sample count. Do not substitute estimates for measurements.
+
+Record platform, exact SHA, result, evidence and issue link for each failed/skipped
+case. Any blocking failure prevents release. Unavailable hardware, live credentials
+or production access remains explicitly pending, not passed.
+
+## Release decision
+
+When all gates pass, use the existing version script to prepare a separate
+`1.0.0-rc.1` version commit and verify every manifest and locked install.
+Run the entire pipeline again on that SHA; publish only through the existing
+tagged-release process with approval. Final 1.0 requires the accepted RC and a
+documented rollback path.

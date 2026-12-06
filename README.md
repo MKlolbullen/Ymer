@@ -50,6 +50,8 @@ what is planned.
   <br><sub>Version history: named versions and automatic snapshots.</sub>
 </p>
 
+**Markdown export:** use **Markdown** in a document's toolbar to download its current content, including local edits on a previously synced offline page. The export includes the page title, headings, lists, task checkboxes, formatting, code and ordinary links. Page mentions retain their labels; uploaded images, attachments and live charts are represented by descriptive placeholders (no binary files or chart data are embedded). External HTTP(S) images retain their URLs. Use **PDF** to open the browser print dialog and save a paginated PDF. Mind maps, drawings and charts offer PNG export; database views export the current rows and visible columns as CSV. Workspace members see an active-member count and names refreshed every 15 seconds (45-second expiry). Workspace owners can explicitly publish or revoke a read-only text snapshot of a saved document; the link does not expose future edits, child pages, comments or attachments. Native-client print/download support requires device verification.
+
 ### Notebooks and databases
 
 | Feature | What you get |
@@ -59,6 +61,10 @@ what is planned.
 | **Relations and rollups** | One- or two-way relations between databases. Rollups count, sum, average, take the median, min or max, a weighted average, the highest option (worst severity) or the percent checked. They can filter the rows they reach (open findings: status is none of Closed, False Positive), follow a second relation (Students → Enrollments → Courses credits), compare with the row itself (this enrollment's student), and build on formulas and other rollups. |
 | **Formulas** | `prop("Score") / prop("Max Points") * 100`, `ifs(prop("Grade") >= 90, "A", …)`: arithmetic, comparisons, `if`/`ifs`, text, rounding and date functions over a row's properties. Renaming a property keeps formulas working. |
 | **Relational import** | A zip of CSV or JSON tables that point at each other by id (`engagement_id`) becomes linked databases: id columns become two-way relations, columns that repeat the related row's name are dropped, copied values (an assignment's max points on each grade) become lookups, `start_date`/`end_date` pairs become date ranges, and `s3://` paths become files. |
+| **AI and Factory workbench** | Search and rename private conversations, choose a saved provider/model for a question, restrict retrieval to selected pages, inspect build history and progress, filter/download logs, and search/copy/download generated files. |
+| **Workspace home** | Personal favourites with ordering, recent pages, recently modified documents and databases, quick creation for every page type, and workspace search. Navigation history follows the account across devices. |
+| **Live databases** | Server-originated workspace events refresh rows, boards, charts, relations and rollups without waiting for the polling interval. PostgreSQL remains authoritative, with reconnect refresh and polling fallback. |
+| **Row notes** | Open a database row and create its own collaborative notes document. Use the same rich-text editor, comments, files, history and offline editing as ordinary documents. The row panel links to the notes; database duplication preserves the relationship. |
 | **Search** | Ctrl/Cmd+K searches page titles, document text, mind map ideas, drawing text and database rows, with typo tolerance. Results only show what you may see. |
 | **Page tree and sharing** | Drag pages to nest and reorder them. Share a page by email and manage members and roles. |
 
@@ -503,7 +509,7 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 | **M. Mobile and offline** | Phone layout, installable app (manifest, service worker), offline editing with local Yjs copies and background resync, offline start-up | ✅ Done |
 | **R. Beta release** | One version for every package, Docker images on GHCR, a Compose bundle with `ymerctl`, a `.deb` with a systemd service, a Windows installer, a desktop client for Windows, macOS and Linux, all built and drafted as a GitHub release from a version tag | ✅ Done |
 | **N. Native phone apps** | iOS and Android apps (Tauri) that bundle the web app and reach the server through a local relay, so they start and edit offline; Android built and signed in CI, iOS opt-in on macOS | ✅ Done |
-| **5. Polish** | Presence everywhere, public sharing links, export (Markdown, PDF, PNG) | Planned |
+| **5. Polish** | Exports, presence, public snapshots, row notes, live databases, personal dashboard, AI and Factory workbench | Release acceptance in progress — see [1.0 release candidate checklist](docs/engineering/release-candidate.md) |
 
 ### Data model
 
@@ -516,7 +522,7 @@ re-embedded), `ai_conversations` and `ai_messages`, and for the Factory `factory
 `factory_pushes`, `factory_changes` and `factory_ci_runs`, and `audit_events` for the audit log. Mind maps and drawings need no
 tables of their own: they are Yjs documents like the rest ([DEVELOPMENT.md](DEVELOPMENT.md) describes their format).
 
-Phase 5 will add, roughly, tables for public links. This is a sketch and will change when the phase is designed.
+Phase 5 adds public document snapshots, workspace presence and exports. Stage 2 introduces optional collaborative row documents (migration 0018), live database invalidations, and private per-account navigation state (migration 0019).
 
 ## Design principles
 

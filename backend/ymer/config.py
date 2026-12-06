@@ -89,6 +89,8 @@ class Settings(BaseSettings):
 
     # Shared secret the collab service (collab/) sends on /internal/collab/* requests.
     collab_secret: str = "change-me-collab"
+    # Internal HTTP destination for database change notifications (not the browser URL).
+    collab_notify_url: str = "http://localhost:1234"
     # An automatic version snapshot is taken on save when the newest one is older than this.
     version_interval: int = 10 * 60
 
@@ -156,6 +158,15 @@ class Settings(BaseSettings):
     # Run builds in the request that starts them (development) instead of in
     # `flask --app wsgi factory-worker`.
     factory_run_inline: bool = False
+    # A worker renews its lease on a running build or check about every third of this many
+    # seconds. When a lease runs out (the worker crashed or hung), the run is marked failed
+    # and queued again, at most factory_run_retries times in a row. A run nobody claimed
+    # for that long in inline mode (the thread that should have run it died) is started.
+    factory_lease_seconds: int = Field(default=90, ge=3)
+    factory_run_retries: int = Field(default=1, ge=0)
+    # A worker that commits nothing for this long (a stuck thread in a live process)
+    # stops renewing its lease. Keep it above the longest command plus a model call.
+    factory_stall_seconds: int = Field(default=1200, ge=30)
     # Budgets per build run: model turns in total, turns per task, and tokens.
     factory_max_steps: int = 300
     factory_task_steps: int = 30

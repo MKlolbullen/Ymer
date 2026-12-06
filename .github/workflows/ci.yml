@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.12"
           enable-cache: false
@@ -111,12 +111,23 @@ jobs:
       - name: Backend tests (unit and database integration)
         working-directory: backend
         run: .venv/bin/pytest -m 'not live' --junitxml="$RUNNER_TEMP/backend-tests.xml" --durations=10
+      - name: Factory eval (sample ideas, fake model and sandbox)
+        working-directory: backend
+        run: |
+          .venv/bin/alembic upgrade head
+          .venv/bin/flask --app wsgi factory-eval \
+            --out "$RUNNER_TEMP/factory-eval.json" \
+            --baseline evals/baselines/fake.json --fail-on-regression
+          cat "$RUNNER_TEMP/factory-eval.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Publish test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: backend-test-results
-          path: ${{ runner.temp }}/backend-tests.xml
+          path: |
+            ${{ runner.temp }}/backend-tests.xml
+            ${{ runner.temp }}/factory-eval.json
+            ${{ runner.temp }}/factory-eval.md
           if-no-files-found: warn
           retention-days: 7
 

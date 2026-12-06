@@ -287,9 +287,15 @@ database, editors change its rows, properties and views.
 
 Assumptions made for this phase, open to change:
 
-- Database rows hold properties only; a page body per row (as in Notion) is not built yet.
-- Databases are not live over Yjs. The app refetches rows every 15 seconds and after each
-  change, so two people editing the same table see each other's edits with a short delay.
+- Rows optionally own a collaborative notes document, created on demand by editors from the row panel. Migration 0018 adds a unique nullable `body_page_id` FK. The document is a normal child page, inherits database access, and cannot be moved outside its database. Deleting a row deletes its linked notes subtree; directly deleting the notes detaches it. Duplicating the database remaps its document links. The initial notes title comes from the row title; later renames are independent. Imported legacy row subpages are not automatically linked.
+- Databases remain PostgreSQL-authoritative. Successful HTTP mutations send a best-effort,
+  server-originated invalidation to the read-only workspace WebSocket. Members refetch
+  visible rows, charts, schemas and related documents; no row values travel over the
+  event room. Guests and disconnected clients use 15-second polling. A reconnect
+  refetches current state. Configure YMER_COLLAB_NOTIFY_URL for custom deployments.
+  Database API writes take a transaction-level workspace advisory lock to merge
+  concurrent patches to different fields; conflicting writes to the same field are
+  last-committed-writer wins. Multi-instance collab fan-out is not implemented.
 - Search uses no stemming (`simple`), so it works the same for any language but "plans"
   does not find "plan" unless typed as a prefix.
 - Sharing by email needs the person to have an account already; there are no invitations.
@@ -581,6 +587,23 @@ stage after a passing build is `built`.
   `YMER_FACTORY_TASK_STEPS` steps on one task, or when it reaches
   `YMER_FACTORY_MAX_STEPS` or `YMER_FACTORY_MAX_TOKENS`. A task left In progress goes
   back to To do. Files written so far are kept, so the next build continues.
+- **Crash recovery (leases)**: a worker that claims a build or a check run takes a lease
+  on it (`ymer/factory/lease.py`): its name, an expiry in database time, and a fencing
+  token that goes up on every claim. A heartbeat thread renews the lease every third of
+  `YMER_FACTORY_LEASE_SECONDS`, and every commit the worker makes first checks its token
+  in the same transaction. When a worker crashes or hangs, the lease runs out and
+  `ymer/factory/recovery.py` marks the run failed (or stopped, if a stop was asked), puts
+  its In progress task back to To do, and queues it again as attempt 2 (at most
+  `YMER_FACTORY_RUN_RETRIES` retries in a row; checks are retried the same way). Every
+  worker poll and every Factory API request for that factory runs recovery, so it also
+  works with inline builds; in inline mode a run left queued for a whole lease (its thread
+  never started) is started again. Each run is recovered in one transaction. A worker
+  fences with the token of its own claim, so a hung worker that wakes up later finds it
+  changed and stops without writing anything. The heartbeat stops renewing when the
+  worker commits nothing for `YMER_FACTORY_STALL_SECONDS`, so a stuck thread in a live
+  process still loses the run. Stopping a run twice also takes its lease away.
+  Upgrading: stop old workers before migrating; runs they left running are recovered
+  5 minutes after the migration.
 - **Routes**: `POST /runs` (editor; needs an approved plan, one run at a time), `GET
   /runs`, `GET /runs/<id>?after=<seq>` (the log after a line), `POST /runs/<id>/stop`,
   `GET /files`, `GET /files/content?path=` (viewer). `POST /reopen` on a built factory
@@ -591,6 +614,9 @@ stage after a passing build is `built`.
   |---|---|---|
   | `YMER_FACTORY_SANDBOX` | `fake` | `docker`, `modal` (hosted), `fake` (runs nothing) or `off` |
   | `YMER_FACTORY_RUN_INLINE` | `false` | Run builds in a thread of the API process (`.env.example` sets `true`) |
+  | `YMER_FACTORY_LEASE_SECONDS` | `90` | How long a build or check survives without a heartbeat before it is recovered |
+  | `YMER_FACTORY_RUN_RETRIES` | `1` | How many times a recovered build or check is queued again by itself |
+  | `YMER_FACTORY_STALL_SECONDS` | `1200` | A worker that commits nothing for this long stops renewing its lease (a stuck thread) |
   | `YMER_FACTORY_DOCKER_BIN` | `docker` | The Docker command |
   | `YMER_FACTORY_MEMORY` / `YMER_FACTORY_CPUS` | `1g` / `1` | Container limits (Docker and Modal) |
   | `YMER_FACTORY_MODAL_APP` | `ymer-factory` | Modal app the sandboxes are grouped under |
@@ -813,6 +839,60 @@ Assumptions for checks, open to change:
 - Auto-fix is off by default, because each fix build spends tokens.
 
 
+### Factory eval: the success rate on sample ideas (YM-01-06)
+
+`flask --app wsgi factory-eval` builds a fixed set of sample customer ideas end to end and
+reports how many came out as a working app. Use it before and after any change to the
+Factory (a prompt, the model, a stack, the agent loop) to see whether it got better or
+worse.
+
+- **The ideas** are short, made-up specs in `backend/ymer/factory/evals/ideas/*.md`: two
+  per stack, each with the stack a good architect would pick (`stack:` in the front
+  matter). No real customer data. Add one by dropping in another file; that changes the
+  set, so record a new baseline afterwards.
+- **What a run does**, per idea, through the same API a person uses: a spec page, a
+  factory page, the brief (every question dismissed), approval, the architecture (stack
+  left to the Factory), plan approval, the build and its checks. All of it happens in a
+  throwaway workspace that is deleted at the end (`--keep` keeps it to look at).
+- **Success** means the build finished every task and the checks (lint, build, test,
+  smoke) passed on its files, so the release gate would allow a release. Anything else is
+  recorded as a failure at the stage it stopped (`brief`, `architecture`, `plan`, `build`
+  or `checks`) with the reason, and a crash counts as a failure rather than ending the run.
+- **The report** gives the success rate, failures by stage, success per stack, whether the
+  expected stack was picked, time per idea (median and p90), build tokens (`--usd-per-mtok`
+  turns them into a cost estimate) and one row per idea. `--out report.json` also writes
+  `report.md`.
+- **Comparing:** `--baseline old.json` lists regressions: a lower success rate, or an idea
+  that passed before and fails now. `--fail-on-regression` exits 1 on any. Real models
+  vary from run to run, so for them pass `--tolerance 0.1`: then only a success rate more
+  than 10 points below the baseline fails, and ideas that flipped are listed but do not
+  fail the run.
+
+It uses whatever model and sandbox the server is configured with. Stop factory workers
+first, or they may pick up the eval's builds.
+
+```bash
+# Free and deterministic: what PR CI runs, against evals/baselines/fake.json.
+YMER_AI_PROVIDER=fake YMER_FACTORY_SANDBOX=fake flask --app wsgi factory-eval \
+  --baseline evals/baselines/fake.json
+
+# The real thing: Claude writes the code, the checks run in Docker (make factory-images).
+YMER_AI_PROVIDER=anthropic YMER_AI_API_KEY=... YMER_FACTORY_SANDBOX=docker \
+  flask --app wsgi factory-eval --out evals/baselines/real.json --usd-per-mtok 10
+```
+
+The fake model writes placeholder code, so its 100% only shows the pipeline works from
+end to end; it says nothing about the quality of real builds. The real success rate comes
+from a run with a real model. On GitHub, **Actions > Factory eval > Run workflow** does
+that run with Docker (it needs the repository secret `YMER_AI_API_KEY`, spends model
+tokens and compares with `backend/evals/baselines/real.json` once that file is committed).
+To set or move a baseline, commit the JSON report of a run you trust as
+`evals/baselines/real.json` (or `fake.json` after changing the ideas).
+
+Rollback: the eval only adds a command, its ideas and a CI step; it changes no table and
+no build behaviour. To turn it off in CI, remove the "Factory eval" step from
+`.github/workflows/ci.yml`.
+
 ## Releasing
 
 The version lives in `VERSION` as SemVer (`0.1.0-beta.1`). `scripts/version.py` copies it into
@@ -832,16 +912,23 @@ To cut a release, add a `## [<version>]` section to `CHANGELOG.md`, commit, then
 git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
 ```
 
-To rerun a release manually, start **Release** from the current `main` branch in
-Actions and enter the existing version tag. The workflow checks out and builds
-that tag, then creates the draft release.
+Before a release, an administrator must protect `v*` tags from updates and deletion;
+see [release provenance](docs/engineering/release-provenance.md). To rerun a release
+manually, dispatch **Release** on the exact existing tagged commit and enter that tag:
+
+```sh
+gh workflow run release.yml --ref v0.1.0-beta.2 -f tag=v0.1.0-beta.2
+```
+
+Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
+failed signing or publication jobs cannot reuse evidence from an earlier attempt.
 
 `.github/workflows/release.yml` then checks that the tag matches `VERSION`, runs `make lint` and `make test`, and
 builds everything in parallel:
 
 | Job | Builds |
 |---|---|
-| Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64, pushed to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) |
+| Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64; staging images are promoted to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) after signing |
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
 | Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download) |
 | Windows Setup.exe | `packaging/windows/ymer.iss` with Inno Setup, then a silent install to check the files and shortcuts |
@@ -957,3 +1044,33 @@ with it. Create one with
 `APPLE_DEVELOPMENT_TEAM`, and the workflow exports a signed `.ipa` for TestFlight. Without them the `.ipa` is
 unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual run or set the repository variable
 `YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
+
+
+### Workspace dashboard (YM-05-07)
+
+Migration 0019 adds `personal_pages` with a composite page/workspace FK and cascading
+user/page deletion. Favourites (up to 100) and the latest 50 opens are private to the
+current account. The dashboard lists 12 recent opens and 12 recently modified pages.
+Every read applies current page visibility, including guest page grants; no content
+editor role is required to manage personal navigation state. A user-row lock serializes
+cross-device changes. Clearing history retains favourites. The dashboard is excluded
+from PWA/native disk caches; offline devices cannot change personal state, and
+cross-device changes refresh on focus or every 30 seconds. Modified activity reflects
+page metadata, saved CRDT state and existing database row timestamps, not all comments,
+schema edits or deletions. No telemetry or shared viewing history is introduced.
+
+
+### AI and Factory experience (YM-05-08)
+
+Ask supports optional per-request saved provider/model overrides, and explicit context
+page IDs (up to 20). Context selection filters indexed retrieval and omits previous
+turns from the model input; it does not erase the existing conversation. Settings
+remain account defaults for other AI and Factory requests. No credentials are sent
+to the browser. Conversations remain private, searchable by title/message and
+renameable. Factory build history shows stored logs, not snapshots of old working
+files; released ZIPs remain the immutable artifact. Live build recovery reuses the
+existing runner and does not change task, approval, budget or release policies.
+
+### Release acceptance (YM-05-09)
+
+The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.

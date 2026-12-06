@@ -15,6 +15,8 @@ import { CollabNotice } from "./CollabNotice";
 import { colorFor, notify, useCollabSession, type CollabSession, type Notice } from "./collab";
 import { CommentsPanel, type Draft } from "./CommentsPanel";
 import { baseExtensions } from "./extensions";
+import { downloadMarkdown } from "./markdownExport";
+import { printDocument } from "@/exports/files";
 import { Presence } from "./Presence";
 import { Toolbar } from "./Toolbar";
 import { versionContent, VersionsPanel } from "./VersionsPanel";
@@ -50,6 +52,7 @@ export function DocumentEditor({ page, panel, onPanel, onPresence }: Props) {
         session={collab.session}
         synced={collab.synced}
         readOnly={collab.readOnly}
+        canExport={collab.synced && collab.status !== "denied"}
         panel={panel}
         onPanel={onPanel}
       />
@@ -62,6 +65,7 @@ function CollabEditor({
   session,
   synced,
   readOnly,
+  canExport,
   panel,
   onPanel,
 }: {
@@ -69,6 +73,7 @@ function CollabEditor({
   session: CollabSession;
   synced: boolean;
   readOnly: boolean;
+  canExport: boolean;
   panel: Panel;
   onPanel: (panel: Panel) => void;
 }) {
@@ -198,6 +203,9 @@ function CollabEditor({
           canEdit={canEdit}
           canComment={canComment}
           onComment={startComment}
+          canExport={canExport}
+          onExportMarkdown={() => downloadMarkdown(page.title, editor.getJSON())}
+          onExportPdf={() => printDocument(page.title, editor.view.dom)}
           onFiles={(list) => void insertFiles(list)}
         />
         {uploadError && (
