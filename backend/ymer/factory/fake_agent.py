@@ -10,6 +10,7 @@ import re
 from typing import Any
 
 from ymer.factory.agent import AgentTurn, ToolCall, ToolResult
+from ymer.factory.packs import Pack, pack_for
 from ymer.factory.stacks import STACKS
 
 # Stacks the demo agent writes code for itself; other stacks bring their own templates.
@@ -40,7 +41,10 @@ def _py_test(module: str, name: str, title: str) -> str:
     )
 
 
-def task_files(stack: str, title: str, detail: str, setup: bool, app: str) -> dict[str, str]:
+def task_files(
+    stack: str, title: str, detail: str, setup: bool, app: str, pack: Pack | None = None
+) -> dict[str, str]:
+    """``pack`` is the run's pinned pack; without it, the newest pack of ``stack``."""
     name = slug(title)
     if stack == "static-web":
         if setup:
@@ -161,8 +165,8 @@ def task_files(stack: str, title: str, detail: str, setup: bool, app: str) -> di
             f"app/{name}.py": _py_module(title, detail, name),
             f"tests/test_{name}.py": _py_test(f"app.{name}", name, title),
         }
-    if stack not in BUILT_IN and stack in STACKS:
-        pack = STACKS[stack]
+    if stack not in BUILT_IN and (pack is not None or stack in STACKS):
+        pack = pack if pack is not None and pack.key == stack else STACKS[stack]
         if setup and pack.reference_files(app):
             return pack.reference_files(app)
         if not setup and pack.manifest.get("feature"):
@@ -207,12 +211,14 @@ class FakeAgent:
     def __init__(self, script: dict[str, Any]) -> None:
         self.task = script.get("task") or {}
         title = self.task.get("title") or "Task"
+        stack = script.get("stack") or "flask-react"
         self.files = task_files(
-            script.get("stack") or "flask-react",
+            stack,
             title,
             self.task.get("detail") or "",
             setup=bool(script.get("setup")),
             app=script.get("app") or "App",
+            pack=pack_for(script.get("stack_pack"), stack) if script.get("stack_pack") else None,
         )
         self.phase = 0
         self.last: list[ToolResult] = []

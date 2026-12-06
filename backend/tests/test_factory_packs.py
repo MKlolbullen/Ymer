@@ -24,8 +24,9 @@ from ymer.factory.packs import (
     load_pack,
     read_tree,
 )
+from ymer.factory.runner import work_once
 from ymer.factory.stacks import STACKS, stacks_json
-from ymer.models import FactoryProject, FactoryRun
+from ymer.models import FactoryProject, FactoryRelease, FactoryRun
 
 FIXTURE = Path(__file__).parent / "fixtures" / "stack_packs_v1.json"
 FIVE = ["static-web", "python-cli", "flask-react", "node-cli", "python-api"]
@@ -125,6 +126,9 @@ def test_a_valid_pack_loads(tmp_path):
         ({"checks": "../escape"}, "leaves the pack"),
         ({"checks": "/etc"}, "leaves the pack"),
         ({"checks": "missing"}, "not in the pack"),
+        ({"checks": "./ci"}, "written plainly"),
+        ({"deliver": {"files": {".gitignore": "deliver//gitignore"}}}, "written plainly"),
+        ({"deliver": {"files": {".gitignore": "./deliver/gitignore"}}}, "written plainly"),
         ({"deliver": {"files": {".gitignore": "../../../../etc/passwd"}}}, "leaves the pack"),
         ({"deliver": {"files": {".git/hooks/pre-commit": "deliver/gitignore"}}}, ".git"),
         ({"deliver": {"files": {".ymer-ci/lint.sh": "deliver/gitignore"}}}, ".ymer-ci"),
@@ -241,6 +245,33 @@ def test_a_pin_resolves_its_own_version_and_refuses_changes(tmp_path):
         cat.resolve({"key": "node-cli", "version": 7, "digest": v1.digest})
 
 
+def test_a_pack_without_delivery_files_delivers_none(tmp_path):
+    folder = _copy(tmp_path, "node-cli")
+    manifest = json.loads((folder / "pack.json").read_text())
+    manifest["deliver"].pop("files")
+    (folder / "pack.json").write_text(json.dumps(manifest))
+    assert load_pack(folder).deliver_files() == {}
+
+
+def test_a_pinned_extra_pack_removed_or_edited_after_loading_is_refused(tmp_path):
+    folder = _copy(tmp_path, "node-cli", new_version=2)
+    cat = build_catalog(str(tmp_path), f"node-cli@2={load_pack(folder).digest}")
+    v2 = cat.get("node-cli@2")
+    assert cat.resolve(v2.pin) is v2
+    (folder / "ci" / "lint.sh").write_text("exit 0\n")  # edited while the server runs
+    with pytest.raises(PackError, match="changed on disk"):
+        cat.resolve(v2.pin)
+    shutil.rmtree(folder)  # removed while the server runs
+    with pytest.raises(PackError, match="no longer in"):
+        cat.resolve(v2.pin)
+
+
+def test_unknown_stacks_are_not_swapped_for_another_one():
+    with pytest.raises(PackError, match="no stack pack"):
+        packs.pack_for(None, "cobol-mainframe")
+    assert packs.pack_for(None, None).key == "flask-react"  # rows that never had a stack
+
+
 # --- pinning through the API --------------------------------------------------------------------
 
 
@@ -330,3 +361,80 @@ def test_the_demo_planner_picks_packs_by_their_keywords(brief, key):
     from ymer.factory.fake import _pick_stack
 
     assert _pick_stack(brief)[0] == key
+
+
+# --- checks, fixes, releases and delivery keep the build's pack ----------------------------------
+
+
+def _build_with_v1_then_install_v2(app, client, team, tmp_path, use_catalog):
+    """Build a node-cli factory on v1, then install node-cli v2 next to it."""
+    v1 = STACKS["node-cli"]
+    _plan(client, team)
+    assert client.post(f"{team.url}/runs", headers=team.editor.headers).status_code == 202
+    folder = _copy(tmp_path, "node-cli", new_version=2)
+    (folder / "ci" / "lint.sh").write_text("echo 'v2 lint'\nexit 1\n")
+    use_catalog(tmp_path, f"node-cli@2={load_pack(folder).digest}")
+    assert STACKS["node-cli"].version == 2
+    assert work_once(app) is True  # the build, then its checks
+    return v1
+
+
+def test_checks_and_releases_record_the_builds_pack(app, client, team, tmp_path, use_catalog):
+    v1 = _build_with_v1_then_install_v2(app, client, team, tmp_path, use_catalog)
+    data = client.get(team.url, headers=team.editor.headers).get_json()["factory"]
+    latest = data["checks"]["latest"]
+    # v2's lint would fail; the checks ran v1's scripts, the ones the app was built with.
+    assert latest["status"] == "passed", latest
+    assert latest["stack_pack"] == v1.pin
+
+    resp = client.post(f"{team.url}/releases", json={}, headers=team.editor.headers)
+    assert resp.status_code == 201
+    assert resp.get_json()["release"]["stack_pack"] == v1.pin
+    with app.app_context():
+        release = db_session.query(FactoryRelease).filter_by(factory_id=_fid(team)).one()
+        assert release.stack_pack == v1.pin and release.stack == "node-cli"
+
+
+def test_delivery_refuses_a_release_whose_pack_changed(app, client, team, tmp_path, use_catalog):
+    v1 = _build_with_v1_then_install_v2(app, client, team, tmp_path, use_catalog)
+    client.post(f"{team.url}/releases", json={}, headers=team.editor.headers)
+    url = f"{team.url}/releases/1/download"
+    assert client.get(url, headers=team.editor.headers).status_code == 200
+    with app.app_context():
+        release = db_session.query(FactoryRelease).filter_by(factory_id=_fid(team)).one()
+        release.stack_pack = {**v1.pin, "digest": "sha256:" + "2" * 64}
+        db_session.commit()
+    resp = client.get(url, headers=team.editor.headers)
+    assert resp.status_code == 409 and "changed since" in resp.get_json()["message"]
+
+
+def test_check_retries_and_auto_fixes_keep_the_pin(app, client, team):
+    from ymer.config import get_settings
+    from ymer.factory.ci import auto_fix, queue_ci
+    from ymer.models import CiTrigger
+
+    _plan(client, team)
+    old = {**STACKS["node-cli"].pin, "version": 1}
+    with app.app_context():
+        project = db_session.get(FactoryProject, _fid(team))
+        retry = queue_ci(db_session, project, trigger=CiTrigger.MANUAL, stack_pack=old)
+        assert (retry.stack, retry.stack_pack) == ("node-cli", old)
+        # A project that moved to a newer pin: the fix builds with the checks' pin.
+        project.stack_pack = {**old, "version": 9}
+        template = FactoryRun(
+            factory_id=project.page_id,
+            status="passed",
+            context={"app": "A", "stack": "node-cli", "stack_pack": project.stack_pack},
+        )
+        db_session.add(template)
+        project.ci_auto_fix = True
+        retry.status = "failed"
+        db_session.flush()
+        run_id = auto_fix(db_session, project, retry, get_settings())
+        assert run_id is not None
+        assert db_session.get(FactoryRun, run_id).context["stack_pack"] == old
+        db_session.rollback()
+
+
+def _fid(team) -> uuid.UUID:
+    return uuid.UUID(team.factory["id"])

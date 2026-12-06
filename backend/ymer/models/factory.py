@@ -281,6 +281,8 @@ class FactoryRelease(Base):
         UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="SET NULL")
     )
     stack: Mapped[str] = mapped_column(String(40), nullable=False)
+    # {key, version, digest} of the stack pack the release was built with (None before 0021).
+    stack_pack: Mapped[dict | None] = mapped_column(JSONB)
     notes: Mapped[str | None] = mapped_column(Text)
     # {path: content}: the app as built, without the packaging files added on download.
     files: Mapped[dict] = mapped_column(JSONB, nullable=False)
@@ -421,6 +423,8 @@ class FactoryCiRun(Base):
         UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="SET NULL")
     )
     stack: Mapped[str] = mapped_column(String(40), nullable=False)
+    # The stack pack pin the checks run with, fixed when they are queued (None before 0021).
+    stack_pack: Mapped[dict | None] = mapped_column(JSONB)
     sandbox: Mapped[str | None] = mapped_column(String(20))
     files_hash: Mapped[str | None] = mapped_column(String(64))
     file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

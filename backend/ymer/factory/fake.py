@@ -178,7 +178,9 @@ def fake_architecture(payload: dict) -> str:
     reason = "The team chose this stack."
     if not stack:
         stack, reason = _pick_stack(text)
-    comps = STACKS[stack].components if stack in STACKS else STACKS["flask-react"].components
+    pack = STACKS[stack] if stack in STACKS else STACKS["flask-react"]
+    # A pack may list no components; the plan still needs somewhere to put tasks.
+    comps = pack.components or (("App", "module", "The whole app."),)
     ui_name, main_name = comps[0][0], comps[1][0] if len(comps) > 1 else comps[0][0]
 
     sections = _brief_sections(text)
@@ -197,7 +199,7 @@ def fake_architecture(payload: dict) -> str:
             "component": main_name,
             "priority": "must",
             "size": "S",
-            "detail": f"Create the {STACKS_NAMES.get(stack, STACKS[stack].name)} layout, linting "
+            "detail": f"Create the {STACKS_NAMES.get(stack, pack.name)} layout, linting "
             "and an empty test run.",
             "depends_on": [],
         }

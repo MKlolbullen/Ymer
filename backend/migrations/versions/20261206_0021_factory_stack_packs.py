@@ -1,4 +1,5 @@
-"""Factory stack packs: pin the exact pack a factory was planned with.
+"""Factory stack packs: pin the exact pack a factory was planned with, and the pack
+each release and check run used.
 
 Revision ID: 0021
 Revises: 0020
@@ -16,12 +17,17 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+TABLES = ("factory_projects", "factory_releases", "factory_ci_runs")
+
+
 def upgrade() -> None:
-    op.add_column(
-        "factory_projects",
-        sa.Column("stack_pack", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-    )
+    for table in TABLES:
+        op.add_column(
+            table,
+            sa.Column("stack_pack", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        )
 
 
 def downgrade() -> None:
-    op.drop_column("factory_projects", "stack_pack")
+    for table in reversed(TABLES):
+        op.drop_column(table, "stack_pack")

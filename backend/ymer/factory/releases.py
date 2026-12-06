@@ -12,8 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ymer.factory.package import changes_between
-from ymer.factory.packs import get_pack
-from ymer.factory.stacks import STACKS
+from ymer.factory.packs import DEFAULT, PackError, pack_for
 from ymer.models import (
     ChangeStatus,
     FactoryChange,
@@ -21,6 +20,7 @@ from ymer.models import (
     FactoryProject,
     FactoryPush,
     FactoryRelease,
+    FactoryRun,
     User,
 )
 
@@ -41,8 +41,24 @@ def latest_release(session: Session, factory_id: uuid.UUID) -> FactoryRelease | 
     ).first()
 
 
+def recorded_pack(
+    session: Session, project: FactoryProject, run_id: uuid.UUID | None = None
+) -> tuple[str, dict | None]:
+    """(stack key, pack pin) for a new release or check run: the pin of the build it
+    follows, else the factory's pin. Only factories never built since 0021 have no pin."""
+    run = session.get(FactoryRun, run_id) if run_id else None
+    pin = (run.context or {}).get("stack_pack") if run else None
+    pin = pin or project.stack_pack
+    return (pin["key"] if pin else project.stack or DEFAULT), pin
+
+
 def can_preview(release: FactoryRelease) -> bool:
-    return get_pack(release.stack).preview == "static" and "index.html" in release.files
+    if "index.html" not in release.files:
+        return False
+    try:
+        return pack_for(release.stack_pack, release.stack).preview == "static"
+    except PackError:
+        return False
 
 
 def create_release(
@@ -56,11 +72,13 @@ def create_release(
     files = current_files(session, project.page_id)
     previous = latest_release(session, project.page_id)
     number = (previous.number if previous else 0) + 1
+    stack, pin = recorded_pack(session, project, run_id)
     release = FactoryRelease(
         factory_id=project.page_id,
         number=number,
         run_id=run_id,
-        stack=project.stack if project.stack in STACKS else "flask-react",
+        stack=stack,
+        stack_pack=pin,
         notes=(notes or "").strip() or None,
         files=files,
         file_count=len(files),
@@ -126,6 +144,7 @@ def release_json(session: Session, release: FactoryRelease) -> dict:
         "number": release.number,
         "run_id": str(release.run_id) if release.run_id else None,
         "stack": release.stack,
+        "stack_pack": release.stack_pack,
         "notes": release.notes,
         "file_count": release.file_count,
         "size": release.size,

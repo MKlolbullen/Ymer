@@ -96,6 +96,8 @@ class Pack:
     # Relative path in the pack -> text, for every file the manifest uses.
     files: Mapping[str, str] = field(repr=False)
     manifest: Mapping[str, Any] = field(repr=False)
+    # Where the pack was loaded from, so a pinned build can check it is still there.
+    path: Path | None = field(default=None, repr=False, compare=False)
 
     @property
     def ref(self) -> str:
@@ -118,7 +120,8 @@ class Pack:
 
     def deliver_files(self) -> dict[str, str]:
         """Files added to a delivered release (unless the app already has them)."""
-        return {dest: self.files[src] for dest, src in self.manifest["deliver"]["files"].items()}
+        files = self.manifest.get("deliver", {}).get("files", {})
+        return {dest: self.files[src] for dest, src in files.items()}
 
     def run_text(self) -> str:
         src = self.manifest["deliver"].get("run")
@@ -211,6 +214,9 @@ def safe_rel(path: Any, what: str) -> str:
     p = PurePosixPath(path)
     if p.is_absolute() or any(part in ("..", "", ".") for part in p.parts):
         raise PackError(f"{what} ({path}) leaves the pack folder.")
+    if str(p) != path.rstrip("/"):
+        # "./ci" or "ci//x" would pass the checks above but never match a file key.
+        raise PackError(f"{what} ({path}) must be written plainly, like {str(p)!r}.")
     return str(p)
 
 
@@ -396,6 +402,7 @@ def load_pack(folder: Path, *, builtin: bool = False) -> Pack:
         keywords=tuple(k.lower() for k in keywords),
         files={p: d.decode("utf-8", errors="replace") for p, d in tree.items()},
         manifest=m,
+        path=folder,
         **texts,
     )
 
@@ -461,11 +468,35 @@ class Catalog:
                     f"(expected {pin['digest'][:19]}..., found {pack.digest[:19]}...). "
                     "Restore the pack, or plan the factory again to use the new one."
                 )
+            check_on_disk(pack, ref)
             return pack
         return self.get(key or DEFAULT)
 
     def describe(self) -> list[dict]:
         return [self.latest(k).describe() for k in self.keys()]
+
+
+def check_on_disk(pack: Pack, ref: str) -> None:
+    """The catalog is cached for the life of the process; an extra pack can be removed or
+    edited meanwhile. A pinned build must not go on with a pack that is gone or changed."""
+    if pack.builtin or pack.path is None:
+        return  # built-in packs ship with the code and change only with it
+    try:
+        tree = read_tree(pack.path) if (pack.path / "pack.json").is_file() else None
+        found = digest_of(tree) if tree else None
+    except (PackError, OSError):
+        found = None
+    if found is None:
+        raise PackError(
+            f"The {ref} stack pack is no longer in {pack.path}. Restore it, or plan the "
+            "factory again with another pack."
+        )
+    if found != pack.digest:
+        raise PackError(
+            f"The {ref} stack pack's files changed on disk since the server loaded it "
+            f"(loaded {pack.digest[:19]}..., found {found[:19]}...). Restart the server "
+            "after approving the new digest, or restore the pack."
+        )
 
 
 ORDER = ("static-web", "python-cli", "flask-react", "node-cli", "python-api")
@@ -545,6 +576,13 @@ def get_pack(ref: str | Pack | None) -> Pack:
         return cat.get(ref or DEFAULT)
     except PackError:
         return cat.get(DEFAULT)
+
+
+def pack_for(pin: Mapping | None, key: str | None = None) -> Pack:
+    """The pack a run, check run or release recorded. Strict: a pin whose pack is gone or
+    changed, or an unknown key, raises PackError instead of building with another stack.
+    Rows from before pins existed (no pin) use the newest pack of their stack."""
+    return catalog().resolve(pin, key)
 
 
 def for_project(project: Any, key: str | None = None) -> Pack:

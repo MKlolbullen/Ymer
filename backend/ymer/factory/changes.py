@@ -23,7 +23,7 @@ from ymer.ai.generate import add_rows
 from ymer.databases import properties_of
 from ymer.factory.architecture import SIZES, STATUSES
 from ymer.factory.brief import PRIORITIES
-from ymer.factory.packs import get_pack
+from ymer.factory.packs import Pack, get_pack
 from ymer.models import DatabaseRow, FactoryChange, FactoryRelease, Page, User
 
 MAX_SEEN_CHARS = 200_000
@@ -146,7 +146,7 @@ def plan_schema() -> dict:
 
 def plan_messages(
     app: str,
-    stack: str | None,
+    stack: str | Pack | None,
     brief: str,
     architecture: str,
     tasks: list[dict],

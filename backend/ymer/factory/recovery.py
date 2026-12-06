@@ -271,6 +271,7 @@ def _recover_checks(
             trigger=CiTrigger(ci.trigger),
             run_id=ci.run_id,
             user_id=ci.started_by_id,
+            stack_pack=ci.stack_pack,
         )
         new.attempt, new.retry_of_id = ci.attempt + 1, ci.id
         ci.summary = f"{LOST_CHECKS} They were started again as checks #{new.number}."

@@ -34,7 +34,7 @@ from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
 from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
-from ymer.factory.packs import PackError, catalog, for_project, get_pack
+from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
 from ymer.models import (
@@ -375,8 +375,9 @@ def _stop_requested(session: Session, run: FactoryRun) -> bool:
     return status == RunStatus.STOPPING.value
 
 
-def run_context(ctx: dict) -> str:
-    stack = get_pack(ctx.get("stack"))
+def run_context(ctx: dict, stack: Pack | None = None) -> str:
+    """``stack`` is the run's resolved pack; without it, the pin in ``ctx`` is resolved."""
+    stack = stack or catalog().resolve(ctx.get("stack_pack"), ctx.get("stack"))
     return (
         f"App: {ctx.get('app') or 'Untitled'}\n"
         f"Stack: {stack.name} ({stack.languages}).\n"
@@ -577,7 +578,7 @@ def _execute_run(
         if not tasks:
             raise RunFailed("There are no tasks to build. Design the architecture first.")
         bench = Workbench(session, run, sandbox, budgets)
-        context = run_context(run.context)
+        context = run_context(run.context, bench.stack)
         log_event(
             session,
             run,
@@ -603,6 +604,7 @@ def _execute_run(
                 script={
                     "task": task,
                     "stack": bench.stack.key,
+                    "stack_pack": bench.stack.pin,
                     "app": run.context.get("app"),
                     "setup": _is_setup(task, index, len(bench.files)),
                 },
