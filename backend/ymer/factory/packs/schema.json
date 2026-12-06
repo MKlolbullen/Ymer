@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MKlolbullen/Ymer/blob/main/backend/ymer/factory/packs/schema.json",
+  "title": "Ymer Factory stack pack manifest (pack.json)",
+  "description": "A stack pack sits in <key>/<version>/ with this manifest and the files it names. Every path is relative to the pack folder and may not leave it. ymer.factory.packs.load_pack is the reference validator; it also checks that named files exist and that sandbox.test only starts allowed programs.",
+  "type": "object",
+  "required": [
+    "schema", "key", "version", "name", "summary", "good_for", "languages", "kind",
+    "platforms", "test_command", "delivers", "layout", "sandbox", "checks", "deliver"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "ymer.stack-pack/v1" },
+    "key": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$" },
+    "version": { "type": "integer", "minimum": 1, "maximum": 9999 },
+    "status": { "enum": ["supported", "experimental"], "default": "experimental" },
+    "name": { "type": "string", "maxLength": 80 },
+    "summary": { "type": "string", "maxLength": 300 },
+    "good_for": { "type": "string", "maxLength": 300 },
+    "languages": { "type": "string", "maxLength": 200 },
+    "kind": { "enum": ["web", "cli", "api", "mobile", "desktop", "library", "service"] },
+    "platforms": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "pattern": "^[a-z0-9-]{2,20}$" },
+      "description": "Where the app runs, for example web, android, ios, linux, macos, windows."
+    },
+    "test_command": { "type": "string", "maxLength": 200, "description": "Shown to people." },
+    "delivers": { "type": "string", "maxLength": 200 },
+    "layout": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "Where the build agent puts things, so every app of the stack has the same shape."
+    },
+    "sandbox": {
+      "type": "object",
+      "required": ["image", "test"],
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+(@sha256:[0-9a-f]{64})?$"
+        },
+        "test": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "The command the build agent's run_tests tool runs. Allowed programs joined by && only."
+        }
+      }
+    },
+    "checks": {
+      "type": "string",
+      "description": "Folder holding lint.sh, build.sh, test.sh and smoke.sh (and their helpers), copied into the app as .ymer-ci/."
+    },
+    "deliver": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "App path -> pack file, added to a delivered release unless the app has that file."
+        },
+        "run": { "type": "string", "description": "Markdown for the 'Run it' part of RELEASE.md." },
+        "ci": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "github": { "type": "string" },
+            "gitlab": { "type": "string" }
+          }
+        }
+      }
+    },
+    "preview": { "enum": ["static"], "description": "Releases can be opened in the browser as they are." },
+    "reference": {
+      "type": "string",
+      "description": "Folder with a small app that passes the pack's checks. {{app}} is replaced with the app's name."
+    },
+    "feature": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "App path -> pack file the demo agent writes per task; {{name}}, {{title}}, {{detail}} and {{app}} are filled in."
+    },
+    "components": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "detail"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "keywords": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Words in a brief that point at this stack (used by the demo planner)."
+    }
+  }
+}

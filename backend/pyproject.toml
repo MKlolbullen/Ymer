@@ -48,6 +48,7 @@ include = ["ymer*"]
 
 [tool.setuptools.package-data]
 "ymer.templates" = ["files/**/*"]
+"ymer.factory.packs" = ["schema.json", "builtin/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -60,6 +61,8 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Stack pack files are delivered into built apps byte for byte; they are not Ymer code.
+extend-exclude = ["ymer/factory/packs/builtin"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]

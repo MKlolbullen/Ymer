@@ -17,12 +17,13 @@ the first run of each stack, so no local Docker is needed. Keep each file self-c
 | python-api | `ymer-factory/python-api:1` | `python -m pytest -q` |
 
 Because there is no network inside the sandbox, a build can only use the packages baked
-into its image. Add a package here (and bump the tag in `backend/ymer/factory/stacks.py`)
-when a stack needs it.
+into its image. Add a package here (and bump the tag in the stack pack's `pack.json`,
+under `backend/ymer/factory/packs/builtin/`) when a stack needs it. See
+[docs/engineering/stack-packs.md](../../docs/engineering/stack-packs.md).
 
 ## Checks
 
-The same images run each app's checks (`backend/ymer/factory/ci_scripts.py`): lint,
+The same images run each app's checks (each pack's `ci/` folder): lint,
 build, tests and a smoke run, one `sh .ymer-ci/<step>.sh` per container. The Python
 images carry `ruff` for the lint step. Images built before ruff was added still work:
 lint then falls back to a syntax check, and says so in its output. Run

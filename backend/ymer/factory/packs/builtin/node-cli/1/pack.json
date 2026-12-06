@@ -1,0 +1,52 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "node-cli",
+  "version": 1,
+  "status": "supported",
+  "name": "Node.js command-line tool",
+  "summary": "A Node 22 command with subcommands, using only Node's standard library.",
+  "good_for": "Developer tools, file and text processing, and scripts for JS teams.",
+  "languages": "JavaScript (ES modules, Node 22), node:util parseArgs, JSON files",
+  "kind": "cli",
+  "platforms": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "test_command": "node --test",
+  "delivers": "An npm package with a bin command",
+  "layout": "package.json (type module, a bin entry pointing at bin/cli.mjs); the command in bin/cli.mjs, parsing arguments with node:util parseArgs and calling logic in src/*.mjs that does no input or output; tests in tests/*.test.mjs using node:test and node:assert. No npm dependencies.",
+  "sandbox": {
+    "image": "ymer-factory/node-cli:1",
+    "test": "node --test 'tests/**/*.test.mjs'"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "components": [
+    {
+      "name": "Command line",
+      "kind": "cli",
+      "detail": "Parses arguments with node:util and prints results."
+    },
+    {
+      "name": "Core logic",
+      "kind": "library",
+      "detail": "The rules of the app as plain ES modules."
+    },
+    {
+      "name": "Storage",
+      "kind": "storage",
+      "detail": "JSON files in the user's data folder."
+    }
+  ]
+}

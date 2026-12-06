@@ -36,6 +36,7 @@ from ymer.factory.budget import remaining
 from ymer.factory.build import DONE, log_event, read_tasks
 from ymer.factory.changes import append_tasks, next_number
 from ymer.factory.ci_scripts import STEPS, ci_files, step_command
+from ymer.factory.packs import PackError, for_project
 from ymer.factory.releases import current_files
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.stacks import STACKS
@@ -177,15 +178,15 @@ def execute_ci(
     project = session.get(FactoryProject, ci.factory_id)
     files = current_files(session, ci.factory_id)
     ci.files_hash, ci.file_count = files_hash(files), len(files)
-    stack = STACKS.get(ci.stack, STACKS["flask-react"])
     status, summary = CiStatus.PASSED, None
     try:
+        stack = for_project(project, ci.stack)
         if sandbox is None:
             raise SandboxError("Checks are turned off on this server (YMER_FACTORY_SANDBOX=off).")
         if not files:
             raise SandboxError("There are no files to check yet. Build the app first.")
         ci.sandbox = sandbox.name
-        snapshot = {**files, **ci_files(stack.key)}
+        snapshot = {**files, **ci_files(stack)}
         steps: list[dict] = []
         for key, name in STEPS:
             command = step_command(key)
@@ -216,7 +217,7 @@ def execute_ci(
             summary = f"All {len(steps)} checks passed."
         if ci.simulated:
             summary += " (Demo sandbox: the files were checked, nothing ran.)"
-    except SandboxError as exc:
+    except (SandboxError, PackError) as exc:
         status, summary = CiStatus.ERROR, str(exc)
     except Exception:
         log.exception("Factory checks %s crashed", ci_id)

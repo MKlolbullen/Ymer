@@ -1,0 +1,72 @@
+{
+ "flask-react": {
+  ".github/workflows/ymer-checks.yml": "adc79a69fdf9cf257e999979633ffe2a34d8a82b23cc05a50c487ac0a9720a6a",
+  ".gitignore": "0d2e8115370f3904776b6044a53a66d1930e543c6a875c11f915e554b2cf91bf",
+  ".gitlab-ci.yml": "4835fcb4ca75b65b893a55907f4163231ededdcd162848ba04e3ef00ee0053eb",
+  ".ymer-ci/build.sh": "8f4ea8b0e981fea1d81e8b345143834faf5ba853b4258bbecdee820d8782b987",
+  ".ymer-ci/flask-smoke.py": "4a46a395979457d4f040acfc7bfe82f6c56fe00818fcff1ffb498b2eab475244",
+  ".ymer-ci/lint.sh": "ae8ede4e20e8a8f37b51c53b97d409cf33159fbf589f0f414c1fa1e4b1ec8fd7",
+  ".ymer-ci/pycheck.py": "d5dddcd76c8ec21785bf265e2b2558ce17087e8b54cbffca8347ad9bbda68855",
+  ".ymer-ci/pylint.sh": "67234b3b27a8fcce1ebd05c8b2ccb13f8df6f5e093c32c213611c949b2046479",
+  ".ymer-ci/smoke.sh": "715bd6f9764e2f929b026ed51d88de1ffb7ee9710bdbb23519bb80fb2e500eb5",
+  ".ymer-ci/test.sh": "d69195cfbed68cdd80383d9b7376079bbda3ddf129837aecd0139cbbb7015803",
+  "Dockerfile": "89635bddbb091f30af135b883619d691263fd9f0d8aa6246af79bbbd5afde48b",
+  "RELEASE.md": "c2b3532f9e82ce8b174bedacb904bf429dfd57ee4665c9237bdb9cc866c6a38f",
+  "main.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+ },
+ "node-cli": {
+  ".github/workflows/ymer-checks.yml": "e6b04ed0da3b8e805a04855c00230bc8a8f425f8647d975ad4c5172712e07d36",
+  ".gitignore": "0105780c31498f457860791ebcca806c58f2fcd60534279ce62f05f395fae72c",
+  ".gitlab-ci.yml": "eaaa1658b6a9f8426a4ca383a9d1d301554d78df827836b8e19396a5c6dbdfaa",
+  ".ymer-ci/build.sh": "35f9c6d10721f3c12a553ced9a4928f8f5f87659fb80479e018638b6eaa964e7",
+  ".ymer-ci/cli-smoke.mjs": "673f6aa743f7490fedb23603a9646bf0f738cd3755937eb31410cc6c18435c56",
+  ".ymer-ci/lint.sh": "ba394b61da5975d424b0969a019c77f90cf2b6f5c172cbf318ee2e3ee20b9794",
+  ".ymer-ci/package-check.mjs": "d36739fc49847fa39b5b0883dfaf28124e775d9ab58182f3af73aa67b6f7f0c4",
+  ".ymer-ci/smoke.sh": "c284b8de09e0934814e3b30242c46554bc83ecf7302bbcc3d41d45181ff85849",
+  ".ymer-ci/test.sh": "7ffd31051f8d6443a5a5462805af3cb7d112567f66636acdc69e0f040524be94",
+  "Dockerfile": "11b454e41435b7e6685bd89a02f619ae18de9eed9889bcefd7ec0204ae955fe9",
+  "RELEASE.md": "be97bbadadf4f0b880961af366160f45b29266fd8780ced8597d72fbe64b8c3b",
+  "main.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+ },
+ "python-api": {
+  ".github/workflows/ymer-checks.yml": "29059718064c122d1d4ed195f781906252dafcfec973c3065b00c1d923813bcd",
+  ".gitignore": "d9fb1f24f6da7e815b3edf3e7e5c479f7f7cba8419181082ffa05b6b608fd9f7",
+  ".gitlab-ci.yml": "06eb636c9c427f3216d0093c2512f9e72db6c448f12b709f00d499339224e66c",
+  ".ymer-ci/api-smoke.py": "a227a2bbdad78c640c39c6c32b5b6cad387f637f221d29ea54e87fe28fa91d19",
+  ".ymer-ci/build.sh": "7e068c2f05fb255bb13973d13e1e7e3101cfeae4465a3d0881a40a49cb668e47",
+  ".ymer-ci/lint.sh": "67234b3b27a8fcce1ebd05c8b2ccb13f8df6f5e093c32c213611c949b2046479",
+  ".ymer-ci/pycheck.py": "d5dddcd76c8ec21785bf265e2b2558ce17087e8b54cbffca8347ad9bbda68855",
+  ".ymer-ci/smoke.sh": "90e64b7525fdd37183c11c9e10bfec6f9fae912c69e29b07bcc8dc25e73e39e4",
+  ".ymer-ci/test.sh": "aa6bdd1d531cd22be630c965cd6f070f49053b6ee8a24b831200ee53d741c47a",
+  "Dockerfile": "28bf549393f5842813d60a87c7b0a9a6c1dba76c2487216d06bc36fb2554fa07",
+  "RELEASE.md": "4a255f7702dd6272b8608817d7d218f5f8a4b97c046af6070f34787ea5e48b2c",
+  "main.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+ },
+ "python-cli": {
+  ".github/workflows/ymer-checks.yml": "5304c2031d42a965193001fa9b1422ba68925aba8ce41abd660d1b4c5bf7afcf",
+  ".gitignore": "23da1bc1161cde0e4aba001776f02c5da3ae9cfed103102b0c41bab27c0cb5f8",
+  ".gitlab-ci.yml": "4e2a8e0e42ec088512182c2196058a4f9e4650638a789521833b439653c1e0c4",
+  ".ymer-ci/build.sh": "7e068c2f05fb255bb13973d13e1e7e3101cfeae4465a3d0881a40a49cb668e47",
+  ".ymer-ci/cli-smoke.py": "19def4899d9fa6044754a04c184e6df8d20db028999643a6c806cc84eff3ee5a",
+  ".ymer-ci/lint.sh": "67234b3b27a8fcce1ebd05c8b2ccb13f8df6f5e093c32c213611c949b2046479",
+  ".ymer-ci/pycheck.py": "d5dddcd76c8ec21785bf265e2b2558ce17087e8b54cbffca8347ad9bbda68855",
+  ".ymer-ci/smoke.sh": "cfc387a9472d856116236bb5e0e05205779ec9c16577f329b9676cc4820f8c46",
+  ".ymer-ci/test.sh": "aa6bdd1d531cd22be630c965cd6f070f49053b6ee8a24b831200ee53d741c47a",
+  "Dockerfile": "8ad7d5c302deb347658cae6a797ae85eb98ef2cfc45c63d7fb12668352c7540a",
+  "RELEASE.md": "49ac5c1f4cc879dd130556b811a13f64faa72d4fa392bbd446b7bd992fb25e93",
+  "main.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+ },
+ "static-web": {
+  ".github/workflows/ymer-checks.yml": "e6b04ed0da3b8e805a04855c00230bc8a8f425f8647d975ad4c5172712e07d36",
+  ".gitignore": "6c7d15d2ab1a0b51ebcae7e88b9ad01f0713d0833bc2dbe8f3bcc7a81b66b344",
+  ".gitlab-ci.yml": "eaaa1658b6a9f8426a4ca383a9d1d301554d78df827836b8e19396a5c6dbdfaa",
+  ".ymer-ci/build.sh": "396a8c97386658c01bb10a09fa508e6c56683fe12e2a636d0b0ef6b6da7b9d46",
+  ".ymer-ci/lint.sh": "ba394b61da5975d424b0969a019c77f90cf2b6f5c172cbf318ee2e3ee20b9794",
+  ".ymer-ci/module-smoke.mjs": "066f795905353b039d4891696aed7ef419042ff16e424ba2ca298a41173444cd",
+  ".ymer-ci/site-check.mjs": "0b3644a8902c46e5401f94b7f17ecdfbc9d46b7ef54d64d0e892fdfbfc6576b8",
+  ".ymer-ci/smoke.sh": "38b8be6f2d95fde066239096333cc80cf7c9925ccd62cbb52c842d7453bc2c95",
+  ".ymer-ci/test.sh": "7ffd31051f8d6443a5a5462805af3cb7d112567f66636acdc69e0f040524be94",
+  "RELEASE.md": "31126051792371f7ba83b4b1fb828bba4ad1362c81d646c679834e399a85242b",
+  "main.py": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+ }
+}

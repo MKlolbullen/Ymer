@@ -520,9 +520,10 @@ Migration `0008` adds to `factory_projects` the chosen `stack`, the ids of the
 architecture, system map and task pages, and the plan's approval. Stages now run
 `sources` → `brief` → `approved` (brief approved) → `architecture` → `planned`.
 
-- **Stacks** (`ymer/factory/stacks.py`): `static-web`, `python-cli` and `flask-react`,
-  each with its languages, test command and what gets delivered. Building on a few known
-  project shapes is what will make the build stage reliable.
+- **Stacks** (`ymer/factory/stacks.py`): each with its languages, test command and what
+  gets delivered. Building on a few known project shapes is what will make the build
+  stage reliable. Stacks are now stack packs, see
+  [docs/engineering/stack-packs.md](docs/engineering/stack-packs.md).
 - **Routes**:
   - `POST /architecture` `{stack?}`: editor, rate limited; needs an approved brief.
     Reads the brief page as it is now (people may have edited it), asks the model for an

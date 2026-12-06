@@ -1,0 +1,16 @@
+# Written by Ymer Factory: the checks Ymer runs before every release (lint, build,
+# tests and a smoke run), using the scripts in .ymer-ci/. Edit freely.
+stages:
+  - checks
+
+ymer-checks:
+  stage: checks
+  image: python:3.12-slim
+  timeout: 20 minutes
+  before_script:
+    - pip install pytest==8.3.3 ruff==0.8.4 && if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+  script:
+    - sh .ymer-ci/lint.sh
+    - sh .ymer-ci/build.sh
+    - sh .ymer-ci/test.sh
+    - sh .ymer-ci/smoke.sh

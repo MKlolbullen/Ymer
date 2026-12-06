@@ -79,6 +79,7 @@ from ymer.factory.build import queue_run
 from ymer.factory.changes import MAX_SEEN_CHARS, change_json, changes_of, text_hash
 from ymer.factory.ci import checks_json
 from ymer.factory.document import document_state
+from ymer.factory.packs import PackError, get_pack
 from ymer.factory.releases import delivery_json
 from ymer.factory.runner import sandbox_for, start_inline
 from ymer.factory.stacks import STACKS, stacks_json
@@ -227,6 +228,7 @@ def factory_json(scope: WorkspaceScope, page: Page, project: FactoryProject) -> 
         "approved_at": _iso(project.approved_at),
         "approved_by": person(project.approved_by_id),
         "stack": project.stack,
+        "stack_pack": project.stack_pack,
         "stacks": stacks_json(),
         "architecture": linked(project.architecture_page_id),
         "system_map": linked(project.map_page_id),
@@ -668,6 +670,8 @@ def design_architecture(workspace_id: uuid.UUID, page_id: uuid.UUID):
     mark_dirty(db_session, [tasks_page.id])
 
     project.stack = arch["stack"]
+    # Pin the exact pack, so later builds use it even after a newer version is installed.
+    project.stack_pack = get_pack(arch["stack"]).pin
     project.architecture_page_id = doc.id
     project.map_page_id = map_page.id
     project.tasks_page_id = tasks_page.id
@@ -804,14 +808,17 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         if seen is None:
             raise Conflict(f"You need access to the {key} page to start a build.")
         texts[key] = page_text(seen[0]).strip() if key != "tasks" else ""
-    run = queue_run(
-        db_session,
-        project,
-        title=page.title,
-        brief_text=texts["brief"],
-        architecture_text=texts["architecture"],
-        user_id=current_user().id,
-    )
+    try:
+        run = queue_run(
+            db_session,
+            project,
+            title=page.title,
+            brief_text=texts["brief"],
+            architecture_text=texts["architecture"],
+            user_id=current_user().id,
+        )
+    except PackError as exc:
+        raise Conflict(str(exc)) from exc
     run.context = {**run.context, "sandbox": sandbox.name, "model": chat.model}
     if left is not None:
         run.context = {**run.context, "max_tokens": left}

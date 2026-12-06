@@ -79,6 +79,8 @@ class FactoryProject(TimestampMixin, Base):
     )
     # Stage F2: the architecture, designed from the approved brief.
     stack: Mapped[str | None] = mapped_column(String(40))
+    # The exact stack pack the factory was planned with: {key, version, digest}.
+    stack_pack: Mapped[dict | None] = mapped_column(JSONB)
     architecture_page_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("pages.id", ondelete="SET NULL")
     )

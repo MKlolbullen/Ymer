@@ -23,7 +23,7 @@ from ymer.ai.generate import add_rows
 from ymer.databases import properties_of
 from ymer.factory.architecture import SIZES, STATUSES
 from ymer.factory.brief import PRIORITIES
-from ymer.factory.stacks import STACKS
+from ymer.factory.packs import get_pack
 from ymer.models import DatabaseRow, FactoryChange, FactoryRelease, Page, User
 
 MAX_SEEN_CHARS = 200_000
@@ -153,7 +153,7 @@ def plan_messages(
     paths: list[str],
     changes: list[dict],
 ) -> list[dict]:
-    s = STACKS.get(stack or "", STACKS["flask-react"])
+    s = get_pack(stack)
     task_lines = "\n".join(
         f"- [{t['status']}] {t['title']}" + (f" ({t['component']})" if t.get("component") else "")
         for t in tasks

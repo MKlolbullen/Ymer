@@ -10,6 +10,10 @@ import re
 from typing import Any
 
 from ymer.factory.agent import AgentTurn, ToolCall, ToolResult
+from ymer.factory.stacks import STACKS
+
+# Stacks the demo agent writes code for itself; other stacks bring their own templates.
+BUILT_IN = {"static-web", "python-cli", "node-cli", "python-api", "flask-react"}
 
 
 def slug(text: str, limit: int = 40) -> str:
@@ -157,6 +161,13 @@ def task_files(stack: str, title: str, detail: str, setup: bool, app: str) -> di
             f"app/{name}.py": _py_module(title, detail, name),
             f"tests/test_{name}.py": _py_test(f"app.{name}", name, title),
         }
+    if stack not in BUILT_IN and stack in STACKS:
+        pack = STACKS[stack]
+        if setup and pack.reference_files(app):
+            return pack.reference_files(app)
+        if not setup and pack.manifest.get("feature"):
+            camel = re.sub(r"_(\w)", lambda m: m.group(1).upper(), name)
+            return pack.feature_files(name=camel, title=title, detail=detail, app=app)
     # flask-react
     if setup:
         return {

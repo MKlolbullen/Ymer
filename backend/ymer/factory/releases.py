@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ymer.factory.package import changes_between
+from ymer.factory.packs import get_pack
 from ymer.factory.stacks import STACKS
 from ymer.models import (
     ChangeStatus,
@@ -22,9 +23,6 @@ from ymer.models import (
     FactoryRelease,
     User,
 )
-
-# Stacks whose release can be opened in the browser as it is.
-PREVIEWABLE = {"static-web"}
 
 
 def current_files(session: Session, factory_id: uuid.UUID) -> dict[str, str]:
@@ -44,7 +42,7 @@ def latest_release(session: Session, factory_id: uuid.UUID) -> FactoryRelease | 
 
 
 def can_preview(release: FactoryRelease) -> bool:
-    return release.stack in PREVIEWABLE and "index.html" in release.files
+    return get_pack(release.stack).preview == "static" and "index.html" in release.files
 
 
 def create_release(

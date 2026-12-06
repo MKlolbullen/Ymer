@@ -1,0 +1,52 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "python-cli",
+  "version": 1,
+  "status": "supported",
+  "name": "Python command-line tool",
+  "summary": "A Python 3.12 command with subcommands, packaged with pyproject.toml.",
+  "good_for": "Scripts, data processing, automation and developer tools.",
+  "languages": "Python 3.12, argparse, SQLite or files for storage",
+  "kind": "cli",
+  "platforms": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "test_command": "pytest",
+  "delivers": "An installable Python package",
+  "layout": "pyproject.toml; the package in src/app/ (cli.py holds main()); tests in tests/test_*.py that import from app (pytest runs with pythonpath=src).",
+  "sandbox": {
+    "image": "ymer-factory/python-cli:1",
+    "test": "python -m pytest -q -p no:cacheprovider"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "components": [
+    {
+      "name": "Command line",
+      "kind": "cli",
+      "detail": "Parses commands and prints results."
+    },
+    {
+      "name": "Core logic",
+      "kind": "library",
+      "detail": "The rules of the app, free of input and output."
+    },
+    {
+      "name": "Storage",
+      "kind": "storage",
+      "detail": "A SQLite file in the user's data folder."
+    }
+  ]
+}
