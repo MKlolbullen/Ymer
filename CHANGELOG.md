@@ -6,7 +6,7 @@ release (see [Releasing](DEVELOPMENT.md#releasing)). The release workflow takes
 its notes from the section below whose heading names that version, so add one
 before tagging. If the section is missing or empty, GitHub generates the notes.
 
-## Unreleased
+## [1.0.0-rc.1] - 2026-12-06
 
 - **Other AI models for Factory builds:** builds run on OpenAI, xAI, Gemini, Venice and self-hosted OpenAI-compatible models (Ollama, vLLM), not only Claude. The server lists the models it offers in `YMER_AI_MODELS`, each factory picks one for planning and one for building, **Check it can build** tests a model's tool calling, and `factory-eval --model` with `factory-eval-compare` measures models side by side. Claude stays the default. See [Other AI models](DEVELOPMENT.md#other-ai-models).
 - **Four more Factory stacks (experimental):** a full-stack Next.js web app in TypeScript, a Go HTTP API, a Rust command-line tool with release binaries for Linux, Windows and macOS, and a C# ASP.NET Core API on .NET 10. Each comes with a sandbox image, a reference app, its checks, a Dockerfile and CI workflows, and two sample ideas in the Factory eval. See [stack packs](docs/engineering/stack-packs.md).

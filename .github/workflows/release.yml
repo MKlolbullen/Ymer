@@ -106,8 +106,17 @@ jobs:
       - name: Manifests match VERSION and the release tag
         run: |
           if [ -n "$RELEASE_TAG" ]; then
-            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
-            python scripts/version.py check --tag "$RELEASE_TAG"
+            ok=true
+            # Prints which manifest or tag disagrees and how to fix it.
+            if ! python scripts/version.py check --tag "$RELEASE_TAG"; then
+              echo "::error::Tag $RELEASE_TAG must be v<VERSION> (VERSION is $(cat VERSION)). Bump with 'python scripts/version.py set <version>', merge, then tag that commit v<version>."
+              ok=false
+            fi
+            if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
+              echo "::error::Run this workflow from the tag itself: in 'Use workflow from' pick tag $RELEASE_TAG, not ${GITHUB_REF#refs/*/}. Pushing a v* tag also starts the release by itself."
+              ok=false
+            fi
+            "$ok"
           else
             python scripts/version.py check
           fi
