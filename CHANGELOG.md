@@ -8,6 +8,7 @@ before tagging. If the section is missing or empty, GitHub generates the notes.
 
 ## Unreleased
 
+- **Four more Factory stacks (experimental):** a full-stack Next.js web app in TypeScript, a Go HTTP API, a Rust command-line tool with release binaries for Linux, Windows and macOS, and a C# ASP.NET Core API on .NET 10. Each comes with a sandbox image, a reference app, its checks, a Dockerfile and CI workflows, and two sample ideas in the Factory eval. See [stack packs](docs/engineering/stack-packs.md).
 - **Customer portal:** a public intake form per workspace turns customers' ideas into factories, and each customer follows their project on a private page without a Ymer account: answer the brief's questions, sign the brief off, try and download releases, accept them or ask for changes, and talk to the team. See the README's "Customer portal".
 
 ## [0.1.0] - 2026-11-28
