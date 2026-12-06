@@ -13,8 +13,10 @@ through the presigned link (which goes through the bundled nginx to MinIO).
 
 import argparse
 import json
+import os
 import secrets
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 import uuid
@@ -25,7 +27,10 @@ parser.add_argument("url", nargs="?", default="http://localhost:8080")
 parser.add_argument(
     "--private-bundle", type=Path, help="Directory containing the running bundle's ymerctl"
 )
-parser.add_argument("--save-state", type=Path, help="Write the account and file it made here")
+parser.add_argument("--save-state", type=Path, help="Write the disposable account and restoration state")
+parser.add_argument(
+    "--collab", action="store_true", help="Run the real WebSocket smoke test (collab npm ci required)"
+)
 parser.add_argument(
     "--expect-restored",
     type=Path,
@@ -44,7 +49,7 @@ def call(method, path, body=None, token=None, raw=None, ctype="application/json"
     if token:
         req.add_header("Authorization", "Bearer " + token)
     with opener.open(req, timeout=30) as resp:
-        return json.load(resp)
+        return None if resp.status == 204 else json.load(resp)
 
 
 def new_account(name):
@@ -112,7 +117,92 @@ def private_workspace(bundle):
         name = f"Renamed by {owner['display_name']}"
         updated = call("PATCH", path, {"name": name}, token)["workspace"]
         assert (updated["role"], updated["name"]) == ("owner", name)
-    return workspace, second_token
+    return workspace, first_token, second_token
+
+
+def expect_status(code, method, path, body=None, token=None):
+    try:
+        call(method, path, body, token)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == code, f"expected HTTP {code}, got {exc.code}: {method} {path.split('/public/')[0]}"
+    else:
+        raise AssertionError(f"expected HTTP {code}: {method}")
+
+
+def verify_navigation(state, token):
+    root = f"/workspaces/{state['workspace']}"
+    data = call("GET", root + "/dashboard", token=token)
+    assert state["page"] in [entry["page"]["id"] for entry in data["favourites"]]
+    assert state["page"] in [entry["page"]["id"] for entry in data["recents"]]
+    row = call("GET", state["row_path"], token=token)["row"]
+    assert row["values"][state["title_prop"]] == "Owner A"
+    assert row["values"][state["detail_prop"]] == "Owner B"
+    notes = call("GET", state["row_path"] + "/body", token=token)["page"]
+    assert notes["id"] == state["notes"]
+    assert call("GET", "/public/" + state["public_token"])["title"] == "Doc"
+
+
+def exercise_workspace(workspace, page_id, first_token, second_token=None):
+    root = f"/workspaces/{workspace}"
+    page_path = root + "/pages/" + page_id
+    dashboard = root + "/dashboard"
+    other = second_token or first_token
+    call("PUT", dashboard + f"/pages/{page_id}/favourite", {"favourite": True}, first_token)
+    call("POST", dashboard + f"/pages/{page_id}/opened", token=first_token)
+    if second_token:
+        personal = call("GET", dashboard, token=second_token)
+        assert not personal["favourites"] and not personal["recents"], "private navigation leaked"
+        call("POST", root + "/presence", token=first_token)
+        active = call("POST", root + "/presence", token=second_token)["members"]
+        assert len(active) == 2, "both owners must be present"
+    db = call("POST", root + "/pages", {"type": "database", "title": "Shared work"}, first_token)["page"]
+    db_path = root + "/databases/" + db["id"]
+    title = next(p["id"] for p in call("GET", db_path, token=first_token)["properties"] if p["type"] == "title")
+    detail = call("POST", db_path + "/properties", {"type": "text", "name": "Details"}, other)["property"]["id"]
+    row = call("POST", db_path + "/rows", {"values": {}}, first_token)["row"]
+    row_path = db_path + "/rows/" + row["id"]
+    # Independent connections: either patch may commit first, both fields must survive.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(call, "PATCH", row_path, {"values": {title: "Owner A"}}, first_token)
+        b = pool.submit(call, "PATCH", row_path, {"values": {detail: "Owner B"}}, other)
+        a.result()
+        b.result()
+    notes = call("POST", row_path + "/body", token=first_token)["page"]
+    assert call("POST", row_path + "/body", token=other)["page"]["id"] == notes["id"]
+    first = call("POST", page_path + "/public-share", token=first_token)["share"]
+    assert call("GET", "/public/" + first["token"])["title"] == "Doc"
+    call("DELETE", page_path + "/public-share", token=other)
+    expect_status(404, "GET", "/public/" + first["token"])
+    second = call("POST", page_path + "/public-share", token=other)["share"]
+    assert first["token"] != second["token"]
+    state = {
+        "workspace": workspace, "page": page_id, "row_path": row_path,
+        "title_prop": title, "detail_prop": detail, "notes": notes["id"],
+        "public_token": second["token"],
+    }
+    verify_navigation(state, first_token)
+    if second_token:
+        assert call("GET", row_path, token=second_token)["row"]["values"][title] == "Owner A"
+        if args.collab:
+            # Credentials are transient and passed on stdin, not via argv or a saved artifact.
+            subprocess.run(
+                ["node", str(Path(__file__).resolve().parents[1] / "collab" / "smoke.ts")],
+                input=json.dumps({"url": base, "first": first_token, "second": second_token, **state}),
+                text=True, timeout=100, check=True,
+            )
+    status = call("GET", "/ai/status", token=first_token)
+    if status["demo"] and status["semantic_search"]:
+        result = call("POST", root + "/ai/ask", {
+            "question": "Describe the document", "context_page_ids": [page_id], "provider": "server",
+        }, first_token)
+        assert result["demo"]
+        conversation = root + "/ai/conversations/" + result["conversation"]["id"]
+        call("PATCH", conversation, {"title": "Smoke conversation"}, first_token)
+        if second_token:
+            expect_status(404, "GET", conversation, token=second_token)
+        assert call("GET", conversation, token=first_token)["conversation"]["title"] == "Smoke conversation"
+    print("smoke: workspace data, navigation, row notes and snapshot lifecycle passed")
+    return state
 
 
 ready = call("GET", "/health/ready")
@@ -128,12 +218,15 @@ if args.expect_restored:
     file = call("GET", state["file_path"], token=token)["file"]
     with opener.open(file["url"], timeout=30) as resp:
         assert resp.read() == b"hello from the smoke test\n", "the restored file differs"
-    print(f"smoke: ok ({base}, account and file restored from the backup)")
+    if "workspace" in state:
+        verify_navigation(state, token)
+    print(f"smoke: ok ({base}, account, file and workspace state restored from the backup)")
     raise SystemExit(0)
 
 account = None
+second_token = None
 if args.private_bundle:
-    workspace, token = private_workspace(args.private_bundle)
+    workspace, token, second_token = private_workspace(args.private_bundle)
 else:
     account = new_account("Smoke")
     token = call("POST", "/auth/register", {**account, "session": "token"})["access_token"]
@@ -154,10 +247,14 @@ uploaded = call(
 )
 with opener.open(uploaded["file"]["url"], timeout=30) as resp:
     assert resp.read() == b"hello from the smoke test\n"
+state = exercise_workspace(workspace, page_id, token, second_token)
 if args.save_state:
     assert account, "--save-state needs open registration"
     file_path = f"/workspaces/{workspace}/pages/{page_id}/files/{uploaded['file']['id']}"
-    args.save_state.write_text(json.dumps({**account, "file_path": file_path}))
+    # This file contains disposable credentials; never upload it as CI evidence.
+    fd = os.open(args.save_state, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as out:
+        json.dump({**account, **state, "file_path": file_path}, out)
 with opener.open(base + "/w/anything", timeout=30) as resp:
     assert b'id="root"' in resp.read(), "the app shell is not served for client routes"
 print(f"smoke: ok ({base}, {'private' if args.private_bundle else 'open'} registration)")

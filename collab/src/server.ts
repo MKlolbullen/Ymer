@@ -1,3 +1,5 @@
+import { timingSafeEqual } from "node:crypto";
+
 import { Database } from "@hocuspocus/extension-database";
 import { Logger } from "@hocuspocus/extension-logger";
 import { Server } from "@hocuspocus/server";
@@ -29,6 +31,17 @@ export function relayable(payload: string): boolean {
   }
 }
 
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const EVENTS_ROOM = new RegExp("^workspace-events:" + UUID + "$");
+const EVENTS_PATH = new RegExp("^/internal/database-changed/(" + UUID + ")$");
+export const DATABASE_CHANGED = JSON.stringify({ type: "database-changed" });
+
+function validSecret(value: unknown, expected: string): boolean {
+  if (typeof value !== "string") return false;
+  const a = Buffer.from(value), b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export function createServer(config: Config, backend = new Backend(config.backendUrl, config.collabSecret)) {
   const counters = newCounters();
   return new Server<Context>({
@@ -43,6 +56,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
       ...(config.quiet ? [] : [new Logger({ onChange: false, onLoadDocument: false })]),
       new Database({
         fetch: async ({ documentName }) => {
+          if (EVENTS_ROOM.test(documentName)) return null;
           try {
             return await backend.fetchDocument(documentName);
           } catch (error) {
@@ -51,6 +65,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
           }
         },
         store: async ({ documentName, state, lastContext }) => {
+          if (EVENTS_ROOM.test(documentName)) return;
           counters.stores += 1;
           try {
             await backend.storeDocument(documentName, state, lastContext?.user?.id);
@@ -66,7 +81,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
       try {
         const auth = await backend.authorize(token, documentName);
         // Viewers and commenters get the live document but their edits are discarded.
-        connectionConfig.readOnly = auth.read_only;
+        connectionConfig.readOnly = EVENTS_ROOM.test(documentName) || auth.read_only;
         return { user: { id: auth.user.id, name: auth.user.display_name }, role: auth.role };
       } catch (error) {
         if (error instanceof AccessDenied) {
@@ -78,12 +93,23 @@ export function createServer(config: Config, backend = new Backend(config.backen
       }
     },
 
-    async onStateless({ payload, document, connection }) {
-      if (!relayable(payload)) return;
+    async onStateless({ payload, document, connection, documentName }) {
+      // Workspace rooms only receive server-originated events; never relay client payloads.
+      if (EVENTS_ROOM.test(documentName) || !relayable(payload)) return;
       document.broadcastStateless(payload, (other) => other !== connection);
     },
 
     async onRequest({ request, response, instance }) {
+      const match = EVENTS_PATH.exec(request.url ?? "");
+      if (match) {
+        if (request.method !== "POST") response.writeHead(405).end();
+        else if (!validSecret(request.headers["x-ymer-collab-secret"], config.collabSecret)) response.writeHead(401).end();
+        else {
+          instance.documents.get("workspace-events:" + match[1])?.broadcastStateless(DATABASE_CHANGED);
+          response.writeHead(204).end();
+        }
+        throw null;
+      }
       if (request.url === "/metrics") {
         const gauges = {
           connections: instance.getConnectionsCount(),

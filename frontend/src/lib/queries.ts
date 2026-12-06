@@ -211,7 +211,39 @@ export function useDatabase(workspaceId: string, databaseId: string) {
     queryKey: keys.database(workspaceId, databaseId),
     queryFn: () => api<{ properties: Property[]; views: DatabaseView[] }>(dbPath(workspaceId, databaseId)),
     enabled: !!databaseId,
+    refetchInterval: 15_000,
   });
+}
+
+/** Fetch a row directly: deep links work even when the current view filters it out. */
+export function useRow(workspaceId: string, databaseId: string, rowId: string | null) {
+  return useQuery({
+    queryKey: ["row", workspaceId, databaseId, rowId],
+    queryFn: () => api<{ row: Row }>(`${dbPath(workspaceId, databaseId)}/rows/${rowId}`).then((r) => r.row),
+    enabled: !!rowId,
+    refetchInterval: 15_000,
+  });
+}
+
+export function useRowBody(workspaceId: string, databaseId: string, rowId: string) {
+  const qc = useQueryClient();
+  const key = ["row-body", workspaceId, databaseId, rowId];
+  const path = `${dbPath(workspaceId, databaseId)}/rows/${rowId}/body`;
+  const body = useQuery({
+    queryKey: key,
+    queryFn: () => api<{ page: Page | null }>(path).then((r) => r.page),
+    staleTime: 0,
+    refetchInterval: 15_000,
+  });
+  const create = useMutation({
+    mutationFn: () => api<{ page: Page }>(path, { method: "POST" }).then((r) => r.page),
+    onSuccess: (page) => {
+      qc.setQueryData(key, page);
+      qc.setQueryData(keys.page(workspaceId, page.id), page);
+      void qc.invalidateQueries({ queryKey: keys.pages(workspaceId) });
+    },
+  });
+  return { body, create };
 }
 
 /** Rows as a view shows them (server-side filters and sorts). Polls so edits by others show up. */
@@ -250,7 +282,10 @@ export function useDatabaseMutations(workspaceId: string, databaseId: string) {
   const qc = useQueryClient();
   const base = dbPath(workspaceId, databaseId);
   // Relations and rollups mean a change here can show up in other databases too.
-  const refreshRows = () => qc.invalidateQueries({ queryKey: ["rows", workspaceId] });
+  const refreshRows = () => Promise.all([
+    qc.invalidateQueries({ queryKey: ["rows", workspaceId] }),
+    qc.invalidateQueries({ queryKey: ["row", workspaceId] }),
+  ]);
   const refreshSchema = () =>
     Promise.all([qc.invalidateQueries({ queryKey: ["database", workspaceId] }), refreshRows()]);
   return {
@@ -262,11 +297,14 @@ export function useDatabaseMutations(workspaceId: string, databaseId: string) {
     updateRow: useMutation({
       mutationFn: ({ rowId, ...body }: { rowId: string; values?: RowValues; position?: number }) =>
         api<{ row: Row }>(`${base}/rows/${rowId}`, { method: "PATCH", json: body }).then((r) => r.row),
-      onSuccess: refreshRows,
+      onSettled: refreshRows,
     }),
     deleteRow: useMutation({
       mutationFn: (rowId: string) => api(`${base}/rows/${rowId}`, { method: "DELETE" }),
-      onSuccess: refreshRows,
+      onSuccess: async (_data, rowId) => {
+        qc.removeQueries({ queryKey: ["row-body", workspaceId, databaseId, rowId] });
+        await Promise.all([refreshRows(), qc.invalidateQueries({ queryKey: keys.pages(workspaceId) })]);
+      },
     }),
     createProperty: useMutation({
       mutationFn: (body: {

@@ -4,7 +4,7 @@
  */
 import "@excalidraw/excalidraw/index.css";
 
-import { CaptureUpdateAction, Excalidraw, reconcileElements } from "@excalidraw/excalidraw";
+import { CaptureUpdateAction, Excalidraw, exportToBlob, reconcileElements } from "@excalidraw/excalidraw";
 import type { OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile";
 import type { Collaborator, ExcalidrawImperativeAPI, SocketId } from "@excalidraw/excalidraw/types";
@@ -12,6 +12,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
 
 import type { CollabSession } from "@/editor/collab";
+import { downloadBlob } from "@/exports/files";
 
 import { elementsMap, LOCAL, pushLocal, storedElements, type SyncedElement } from "./sync";
 
@@ -80,7 +81,17 @@ export function LiveDrawing({ doc, awareness, me, readOnly, theme, name }: LiveP
 
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
 
+  const exportPng = async () => {
+    if (!api) return;
+    try {
+      const blob = await exportToBlob({ elements: api.getSceneElements(), appState: { ...api.getAppState(), exportBackground: true }, files: api.getFiles(), mimeType: "image/png" });
+      downloadBlob(name, "png", blob);
+    } catch { window.alert("Could not export this drawing."); }
+  };
   return (
+    <div className="flex h-full flex-col">
+      <button type="button" disabled={!api} onClick={() => void exportPng()} className="self-end px-3 py-1 text-xs text-zinc-500 disabled:opacity-40">Export PNG</button>
+      <div className="min-h-0 flex-1">
     <Excalidraw
       excalidrawAPI={setApi}
       theme={theme}
@@ -106,6 +117,8 @@ export function LiveDrawing({ doc, awareness, me, readOnly, theme, name }: LiveP
         awareness?.setLocalStateField("button", button);
       }}
     />
+      </div>
+    </div>
   );
 }
 
