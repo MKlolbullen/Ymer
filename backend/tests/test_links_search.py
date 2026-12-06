@@ -6,6 +6,7 @@ import pytest
 from tests.conftest import TEST_COLLAB_SECRET
 from tests.factories import grant, make_page, make_user, make_workspace
 from ymer.content import summarize
+from ymer.db import db_session
 from ymer.models import Page, PageLink, PagePermission, PageType, Role
 
 pytestmark = pytest.mark.db
@@ -172,6 +173,11 @@ def _children(client, team, parent=None):
 def test_move_reorders_and_reparents(client, team, db):
     a, b, c = (make_page(team.ws, t) for t in "abc")
     folder = make_page(team.ws, "folder", type=PageType.FOLDER)
+    # Distinct positions: the test runs in one outer transaction, so now() and with it
+    # created_at is the same for all four, and (position, created_at) would tie.
+    for position, page in enumerate((a, b, c, folder)):
+        page.position = position
+    db_session.commit()
     url = f"{team.base}/pages/{c.id}/move"
     assert (
         client.post(url, json={"before_id": str(a.id)}, headers=team.editor.headers).status_code
