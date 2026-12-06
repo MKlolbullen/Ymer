@@ -6,7 +6,7 @@ a started app has no upstream, so the preview proxy shows a page saying it is a 
 
 from __future__ import annotations
 
-from ymer.factory.apps import BuildResult, Limits, Started
+from ymer.factory.apps import BuildResult, Deploy, Limits, Started
 
 
 class FakeAppHost:
@@ -16,6 +16,7 @@ class FakeAppHost:
         self.images: set[str] = set()
         self.apps: dict[str, str] = {}
         self.stopped: list[str] = []
+        self.deployed: dict[str, Deploy] = {}
 
     def has_image(self, image: str) -> bool:
         return image in self.images
@@ -39,8 +40,12 @@ class FakeAppHost:
     def run_once(self, image: str, args: list[str], *, timeout: int) -> tuple[int, str]:
         return 0, f"Demo app host: would run {image} {' '.join(args)}."
 
-    def start(self, image: str, *, name: str, port: int, limits: Limits) -> Started:
+    def start(
+        self, image: str, *, name: str, port: int, limits: Limits, deploy: Deploy | None = None
+    ) -> Started:
         self.apps[name] = image
+        if deploy is not None:
+            self.deployed[name] = deploy
         return Started(handle=name, upstream=None, simulated=True)
 
     def stop(self, handle: str) -> None:
@@ -54,4 +59,4 @@ class FakeAppHost:
         return "Demo app host: nothing runs, so there are no logs."
 
     def running(self) -> list[str]:
-        return list(self.apps)
+        return [n for n in self.apps if n not in self.deployed]

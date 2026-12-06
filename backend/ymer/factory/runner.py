@@ -269,3 +269,95 @@ def _run_claimed_checks(app: Flask, ci_id: uuid.UUID) -> None:
             db_session.remove()
     if claimed:
         run_now(app, fix)
+
+
+# --- deploys -------------------------------------------------------------------------------
+
+
+def deploy_targets_for(app: Flask):
+    """The deploy targets (ymer.factory.deploy), built per process; tests replace them."""
+    if "ymer_factory_deploy_targets" not in app.extensions:
+        from ymer.factory.deploy import default_targets
+
+        app.extensions["ymer_factory_deploy_targets"] = default_targets(
+            settings_for(app), lambda: apphost_for(app)
+        )
+    return app.extensions["ymer_factory_deploy_targets"]
+
+
+def deploy_now(app: Flask, deployment_id: uuid.UUID) -> None:
+    """Deploy one release in this thread (the worker, or a thread in development)."""
+    from ymer.db import db_session
+    from ymer.factory import deploy
+    from ymer.models import DeployStatus, FactoryDeployment
+
+    with app.app_context():
+        try:
+            deploy.execute(db_session, deployment_id, deploy_targets_for(app), settings_for(app))
+        except Exception:  # noqa: BLE001 - one broken deploy must not stop the worker
+            log.exception("Factory deploy %s crashed", deployment_id)
+            db_session.rollback()
+            row = db_session.get(FactoryDeployment, deployment_id)
+            if row is not None and row.status in deploy.IN_PROGRESS:
+                row.error = "The deploy crashed. The server log has the details."
+                row.status, row.stopped_at = DeployStatus.FAILED.value, deploy.now()
+                row.stop_reason = "failed"
+                db_session.commit()
+        finally:
+            db_session.remove()
+
+
+def start_deploy_inline(app: Flask, deployment_id: uuid.UUID) -> None:
+    thread = threading.Thread(
+        target=deploy_now,
+        args=(app, deployment_id),
+        name=f"factory-deploy-{deployment_id}",
+        daemon=True,
+    )
+    thread.start()
+
+
+_last_deploy_check = 0.0
+
+
+def check_deploys(app: Flask, *, force: bool = False) -> None:
+    """Fail deploys whose worker vanished, and look up again where hosted apps answer
+    (at most every REAP_SECONDS unless ``force``)."""
+    global _last_deploy_check
+    import time
+
+    from ymer.db import db_session
+    from ymer.factory import deploy
+    from ymer.factory.deploy.hosted import refresh_upstreams
+
+    if not force and time.monotonic() - _last_deploy_check < REAP_SECONDS:
+        return
+    _last_deploy_check = time.monotonic()
+    with app.app_context():
+        try:
+            deploy.fail_stale(db_session, settings_for(app))
+            refresh_upstreams(db_session, apphost_for(app))
+        except Exception:  # noqa: BLE001
+            log.exception("Checking Factory deploys failed")
+            db_session.rollback()
+        finally:
+            db_session.remove()
+
+
+def work_deploys_once(app: Flask) -> bool:
+    """Check on deploys, then run the next queued one. The worker runs this in a thread
+    of its own, so a long deploy never holds up builds or previews."""
+    from ymer.db import db_session
+    from ymer.factory import deploy
+
+    check_deploys(app)
+    with app.app_context():
+        try:
+            deployment_id = deploy.claim_next(db_session)
+        finally:
+            db_session.remove()
+    if deployment_id is None:
+        return False
+    log.info("Factory deploy %s started", deployment_id)
+    deploy_now(app, deployment_id)
+    return True

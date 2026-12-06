@@ -81,7 +81,13 @@ def register_cli(app: Flask) -> None:
 
         from flask import current_app
 
-        from ymer.factory.runner import apphost_for, sandbox_for, work_once, work_previews_once
+        from ymer.factory.runner import (
+            apphost_for,
+            sandbox_for,
+            work_deploys_once,
+            work_once,
+            work_previews_once,
+        )
 
         flask_app = current_app._get_current_object()
         sandbox = sandbox_for(flask_app)
@@ -98,14 +104,23 @@ def register_cli(app: Flask) -> None:
                 if not work_previews_once(flask_app):
                     time.sleep(interval)
 
+        def deploys_loop() -> None:
+            while True:
+                if not work_deploys_once(flask_app):
+                    time.sleep(interval)
+
         if not once:
-            # Live previews have a thread of their own, so they never wait for a build.
+            # Live previews and deploys have threads of their own, so they never wait for
+            # a build (or each other).
             threading.Thread(target=previews_loop, name="factory-previews", daemon=True).start()
+            threading.Thread(target=deploys_loop, name="factory-deploys", daemon=True).start()
         while True:
             heartbeat("factory-worker")
             worked = work_once(flask_app)
             if once and not worked:
                 while work_previews_once(flask_app):
+                    pass
+                while work_deploys_once(flask_app):
                     pass
                 return
             if not worked:

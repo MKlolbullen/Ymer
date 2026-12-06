@@ -85,6 +85,14 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   addresses Ymer knows. A separate domain (like `example-apps.net`) keeps the apps
   furthest from Ymer; a subdomain works too, since previews never get Ymer's cookies and
   Ymer's API needs a CSRF token they cannot read.
+- `YMER_DEPLOY_DOMAIN=example.app` to let factories deploy apps to this server with one
+  click, each at its own public `https://<name>.example.app` (a different domain from
+  `YMER_PREVIEW_DOMAIN`, with its own wildcard DNS record pointing here; Caddy gets a
+  certificate per deployed app). This bundle hosts static web apps itself; apps with a
+  server need Docker for their containers, so deploy those to a server of your own over
+  SSH instead (the Deploy section of the factory's Deliver step sets that up: Ymer makes
+  a key and shows the line to add to `~/.ssh/authorized_keys`). If that server is a
+  private address on Ymer's network, set `YMER_FACTORY_DEPLOY_SSH_ALLOW_PRIVATE=true`.
 - Alert receivers and backup settings, below.
 
 ### Secrets

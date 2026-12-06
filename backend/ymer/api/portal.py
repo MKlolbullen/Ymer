@@ -684,7 +684,51 @@ def accept_release(secret: str, number: int):
         target=("page", page.id),
         details={"release": release.number},
     )
-    return _view(customer, page, project)
+    deployment_id = _deploy_on_accept(customer, page, release)
+    response = _view(customer, page, project)
+    if deployment_id is not None:
+        from ymer.api.factory_deploy import start_deploy
+
+        start_deploy(deployment_id)
+    return response
+
+
+def _deploy_on_accept(
+    customer: CustomerProject, page: Page, release: FactoryRelease
+) -> uuid.UUID | None:
+    """Deploy an accepted release by itself, when the team turned that on and it is newer
+    than the one live. A deploy that cannot start is noted for the team, not the customer."""
+    from ymer.factory import deploy
+
+    target = deploy.target_for(db_session, release.factory_id)
+    if target is None or not target.auto_on_accept:
+        return None
+    live = deploy.live_deployment(db_session, release.factory_id)
+    if live is not None:
+        live_release = db_session.get(FactoryRelease, live.release_id)
+        if live_release is not None and live_release.number >= release.number:
+            return None
+    try:
+        row, queued = deploy.request_deploy(
+            db_session, release, target, settings_for(current_app), customer_id=customer.id
+        )
+    except deploy.DeployError as exc:
+        audit.record(
+            "factory.deploy_skipped",
+            workspace_id=customer.workspace_id,
+            target=("page", page.id),
+            details={"release": release.number, "reason": str(exc)[:300]},
+        )
+        return None
+    if not queued:
+        return None
+    audit.record(
+        "factory.deploy",
+        workspace_id=customer.workspace_id,
+        target=("page", page.id),
+        details={"release": release.number, "kind": row.kind, "by": "customer acceptance"},
+    )
+    return row.id
 
 
 class ChangesBody(BaseModel):

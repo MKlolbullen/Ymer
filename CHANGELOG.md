@@ -6,6 +6,10 @@ release (see [Releasing](DEVELOPMENT.md#releasing)). The release workflow takes
 its notes from the section below whose heading names that version, so add one
 before tagging. If the section is missing or empty, GitHub generates the notes.
 
+## [Unreleased]
+
+- **One-step deploy of built apps:** pick once where a factory's app lives, then deploy any release with one button (or by itself when the customer accepts it in the portal). **Hosted by this server** serves it at its own public address under `YMER_DEPLOY_DOMAIN`: static web apps straight from their files, server apps in their own always-on container with a data volume. **Your own server** builds and runs it with Docker over SSH, with a key Ymer makes and keeps encrypted and the server's host key pinned. A new release takes over only once it answers, so a broken one never replaces a working one; deploying an earlier release rolls back. The portal shows the customer where their app is live. See [One-step deploy](DEVELOPMENT.md#one-step-deploy).
+
 ## [1.0.0-rc.1] - 2026-12-06
 
 - **Other AI models for Factory builds:** builds run on OpenAI, xAI, Gemini, Venice and self-hosted OpenAI-compatible models (Ollama, vLLM), not only Claude. The server lists the models it offers in `YMER_AI_MODELS`, each factory picks one for planning and one for building, **Check it can build** tests a model's tool calling, and `factory-eval --model` with `factory-eval-compare` measures models side by side. Claude stays the default. See [Other AI models](DEVELOPMENT.md#other-ai-models).

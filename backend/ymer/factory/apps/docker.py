@@ -23,13 +23,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from ymer.factory.apps import AppHostError, BuildResult, Limits, Started
+from ymer.factory.apps import DATA_DIR, AppHostError, BuildResult, Deploy, Limits, Started
 from ymer.factory.sandbox import clip
 from ymer.factory.sandbox.docker import write_tree
 
 LABEL = "ymer.preview"
 EXPIRES = "ymer.preview.expires"
 BUILT = "ymer.factory.app"
+DEPLOYED = "ymer.deploy"
 
 
 class DockerAppHost:
@@ -158,21 +159,21 @@ class DockerAppHost:
             raise AppHostError(f"Docker could not run the image: {clip(done.stderr, 2000)}")
         return done.returncode, clip((done.stdout or "") + (done.stderr or ""))
 
-    def start(self, image: str, *, name: str, port: int, limits: Limits) -> Started:
-        expires = int(time.time()) + limits.lifetime
-        command = [
-            "run",
-            "--detach",
-            "--name",
-            name,
-            "--label",
-            f"{LABEL}=1",
-            "--label",
-            f"{EXPIRES}={expires}",
-            "--restart",
-            "no",
-            *self._limits(limits),
-        ]
+    def start(
+        self, image: str, *, name: str, port: int, limits: Limits, deploy: Deploy | None = None
+    ) -> Started:
+        if deploy is None:
+            expires = int(time.time()) + limits.lifetime
+            labels = ["--label", f"{LABEL}=1", "--label", f"{EXPIRES}={expires}"]
+            extra = ["--restart", "no"]
+        else:
+            # A deployed app: no end of life, back up after a crash or a reboot, and a
+            # volume for its data that outlives the container.
+            labels = ["--label", f"{DEPLOYED}=1"]
+            extra = ["--restart", "unless-stopped", "--volume", f"{deploy.volume}:{DATA_DIR}"]
+            for key, value in sorted(deploy.env.items()):
+                extra += ["--env", f"{key}={value}"]
+        command = ["run", "--detach", "--name", name, *labels, *extra, *self._limits(limits)]
         if self.network:
             command += ["--network", self.network]
         else:
@@ -181,15 +182,22 @@ class DockerAppHost:
         if done.returncode != 0:
             self._docker("rm", "--force", name, timeout=30)
             raise AppHostError(f"Docker could not start the app: {clip(done.stderr, 2000)}")
-        if self.network:
-            return Started(handle=name, upstream=f"http://{name}:{port}")
-        mapped = self._docker("port", name, f"{port}/tcp", timeout=30)
-        line = (mapped.stdout or "").strip().splitlines()
-        if mapped.returncode != 0 or not line:
+        upstream = self.address(name, port)
+        if upstream is None:
             self.stop(name)
             raise AppHostError("Docker started the app but did not publish its port.")
-        host_port = line[0].rsplit(":", 1)[-1]
-        return Started(handle=name, upstream=f"http://{self.upstream_host}:{host_port}")
+        return Started(handle=name, upstream=upstream)
+
+    def address(self, handle: str, port: int) -> str | None:
+        """Where the app answers now. A published port can change when Docker restarts
+        the container (after a reboot), so a deployed app's address is looked up again."""
+        if self.network:
+            return f"http://{handle}:{port}"
+        mapped = self._docker("port", handle, f"{port}/tcp", timeout=30)
+        line = (mapped.stdout or "").strip().splitlines()
+        if mapped.returncode != 0 or not line:
+            return None
+        return f"http://{self.upstream_host}:{line[0].rsplit(':', 1)[-1]}"
 
     def stop(self, handle: str) -> None:
         self._docker("rm", "--force", handle, timeout=60)

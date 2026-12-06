@@ -19,6 +19,9 @@ the bookkeeping:
 - ``factory_ci_runs``: the app's checks (lint, tests, build, smoke) run on its files after
   every passed build or on request; a release needs them to pass, and a failure turns
   into a fix task.
+- ``factory_previews``: live previews of server apps, short-lived and private.
+- ``factory_deploy_targets`` / ``factory_deployments``: where a factory's app is
+  deployed to, and each deploy of a release there (``ymer.factory.deploy``).
 """
 
 import enum
@@ -31,6 +34,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     PrimaryKeyConstraint,
     String,
     Text,
@@ -548,5 +552,138 @@ class FactoryPreview(Base):
     ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stop_reason: Mapped[str | None] = mapped_column(String(40))
+
+
+class DeployKind(enum.StrEnum):
+    HOSTED = "hosted"  # Ymer runs it, at <name>.YMER_DEPLOY_DOMAIN
+    SSH = "ssh"  # a Linux server with Docker the team owns, reached over SSH
+
+
+class DeployStatus(enum.StrEnum):
+    QUEUED = "queued"  # asked for; a worker will deploy it
+    DEPLOYING = "deploying"  # building the image and starting the app
+    LIVE = "live"  # the release answering at the factory's address
+    FAILED = "failed"  # did not go live; the one before it (if any) stays live
+    REPLACED = "replaced"  # a newer deployment went live
+    STOPPED = "stopped"  # taken down by a person
+
+
+ACTIVE_DEPLOY_STATUSES = (
+    DeployStatus.QUEUED.value,
+    DeployStatus.DEPLOYING.value,
+    DeployStatus.LIVE.value,
+)
+
+
+class FactoryDeployTarget(Base):
+    """Where a factory's app is deployed to: one per factory, set by an editor.
+
+    ``hosted`` needs only a ``name`` (the first label of its address). ``ssh`` needs the
+    server, the user and a private key, which is kept encrypted (``ymer.factory.deploy.
+    secrets``) and never sent back; the server's host key is pinned on the first deploy.
+    """
+
+    __tablename__ = "factory_deploy_targets"
+    __table_args__ = (UniqueConstraint("name", name="uq_factory_deploy_targets_name"),)
+
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    # Hosted: the address's first label, unique on this server.
+    name: Mapped[str | None] = mapped_column(String(63))
+    ssh_host: Mapped[str | None] = mapped_column(String(255))
+    ssh_port: Mapped[int] = mapped_column(Integer, nullable=False, default=22, server_default="22")
+    ssh_user: Mapped[str | None] = mapped_column(String(64))
+    # "ssh-ed25519 AAAA...", pinned on the first successful connection.
+    ssh_host_key: Mapped[str | None] = mapped_column(Text)
+    ssh_key_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
+    # SSH: the port the app is published on, on the server, and the address people use
+    # (e.g. https://app.example.com behind the server's own proxy). Without an address the
+    # app is at http://<host>:<public_port>.
+    public_port: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=8080, server_default="8080"
+    )
+    public_url: Mapped[str | None] = mapped_column(String(500))
+    # Deploy a release by itself when the customer accepts it in the portal.
+    auto_on_accept: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+
+class FactoryDeployment(Base):
+    """One deploy of a release to the factory's target (``ymer.factory.deploy``).
+
+    A factory has at most one deployment queued or deploying, and one live; a new one
+    replaces the live one only once it answers, so a failed deploy leaves the app as it
+    was. Rows are kept as the deploy history.
+    """
+
+    __tablename__ = "factory_deployments"
+    __table_args__ = (
+        Index("ix_factory_deployments_factory_id", "factory_id"),
+        Index("ix_factory_deployments_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    release_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_releases.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=DeployStatus.QUEUED.value
+    )
+    # Where people open it.
+    url: Mapped[str | None] = mapped_column(String(500))
+    # Hosted: the hosted name it serves, the app host, the image, what finds the running
+    # app again, and the base URL the proxy forwards to (None for a static app, whose
+    # files are served from the release, and for the fake host).
+    name: Mapped[str | None] = mapped_column(String(63))
+    host: Mapped[str | None] = mapped_column(String(20))
+    image: Mapped[str | None] = mapped_column(String(200))
+    handle: Mapped[str | None] = mapped_column(String(200))
+    upstream: Mapped[str | None] = mapped_column(String(500))
+    static: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    simulated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    log: Mapped[str | None] = mapped_column(Text)
+    started_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    # Set when the customer's acceptance in the portal started it.
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("customer_projects.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    live_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_reason: Mapped[str | None] = mapped_column(String(40))
