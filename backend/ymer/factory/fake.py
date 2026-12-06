@@ -231,15 +231,15 @@ def fake_architecture(payload: dict) -> str:
     )
 
     interfaces = []
-    if stack in ("flask-react", "python-api"):
-        prefix = "/api" if stack == "flask-react" else ""
+    if stack in ("flask-react", "python-api", "go-api", "dotnet-api", "nextjs-web"):
+        prefix = "/api" if stack in ("flask-react", "nextjs-web") else ""
         for e in entities:
             plural = e["entity"].lower() + "s"
             interfaces += [
                 {"name": f"GET {prefix}/{plural}", "purpose": f"List {plural}."},
                 {"name": f"POST {prefix}/{plural}", "purpose": f"Add a {e['entity'].lower()}."},
             ]
-    elif stack in ("python-cli", "node-cli"):
+    elif stack in ("python-cli", "node-cli", "rust-cli"):
         for name, _detail, _p in features[:8]:
             verb = name.split()[0].lower() if name.split() else "run"
             interfaces.append({"name": f"app {verb}", "purpose": name})
