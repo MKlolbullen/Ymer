@@ -79,3 +79,27 @@ When all gates pass, use the existing version script to prepare a separate
 Run the entire pipeline again on that SHA; publish only through the existing
 tagged-release process with approval. Final 1.0 requires the accepted RC and a
 documented rollback path.
+
+
+## Verified Phase 5 baseline (2026-12-05 UTC)
+
+PR #75 merged. Its final head `9f61e7fb16ea73e4efa7cd91047958044383bcde` passed
+[functional CI](https://github.com/MKlolbullen/Ymer/actions/runs/47566518099)
+(416 backend tests passed, 10 deselected) and the
+[release workflow](https://github.com/MKlolbullen/Ymer/actions/runs/47566517966).
+The bundle smoke job verified both private owners, concurrent data edits,
+real collaboration convergence, saved row-note content, a fresh client reload,
+live database notice (one 14 ms observation), and encrypted backup/restore.
+Linux, Windows, macOS and Android packages built; the Android build used a
+throwaway test signing key. iOS and release signing/promotion were skipped
+by design on the PR. This is not a signed production release.
+
+Subsequent main head `9bcafb57371a60580ab4b7c905701506878ec440` passed
+[CI](https://github.com/MKlolbullen/Ymer/actions/runs/47580819603).
+Its [supply-chain workflow](https://github.com/MKlolbullen/Ymer/actions/runs/47580819624)
+still fails the redacted historical secret check; all dependency audits and
+workflow syntax pass. Use the private triage procedure in
+[supply-chain.md](supply-chain.md#private-historical-finding-triage).
+Do not conflate the earlier PR's build evidence with a signed release on the
+current SHA. The RC version bump, production signing identity, physical-device
+and browser tests, and staging deployment remain pending.

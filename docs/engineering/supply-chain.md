@@ -63,3 +63,33 @@ Audit-tool lock: scripts/security/audit-tools.txt was generated and installed su
 ## YM-01-04B locked application audit
 
 The follow-up to merged PR #42 replaces fresh Python resolution with uv lock --check and uv export --locked --all-extras --no-hashes --no-emit-project. The separate build audit uses the exact pinned build requirement. Results cover the Python 3.12/Linux marker selection; no claim of all-platform vulnerability coverage. Dependabot uses uv for the backend. No frontend or history findings are suppressed.
+
+
+## Private historical-finding triage
+
+The public CI policy remains unchanged. On a trusted Linux x86_64 machine, from a
+full clone, fetch the refs you are authorized to inspect and run:
+
+```bash
+git fetch --all --tags
+umask 077
+mkdir -p "$HOME/.local/state/ymer"
+python3 scripts/security/triage_secrets.py --repo . \
+  --output "$HOME/.local/state/ymer/history-triage.json"
+```
+
+Exit 0 = clean, 1 = findings, 2 = tool/report failure. The helper verifies the same
+pinned Gitleaks archive as CI, uses default rules and an empty ignore list, ignores
+inline suppressions, fully redacts the temporary report and writes only rule,
+commit, path and line range to a new 0600 file outside the clone. An optional
+`--archive` accepts the identical checksum-verified archive for offline use.
+The resulting file is private; never commit or upload it. An existing output
+file is not overwritten. Local refs may differ from CI, so compare counts and
+record the inspected HEAD and fetch scope privately.
+
+For each finding, investigate the original context locally without copying the
+value to chat or CI. If genuine, revoke/rotate the credential, review access logs,
+and coordinate removal from reachable history, including affected branches/tags
+and other clones. If a synthetic fixture, document its provenance and propose
+a separately reviewed narrow exception if appropriate. No automatic exception,
+history rewrite or credential rotation is performed by this helper.
