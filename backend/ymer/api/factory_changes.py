@@ -60,6 +60,7 @@ from ymer.factory.changes import (
     spec_messages,
     text_hash,
 )
+from ymer.factory.packs import PackError, for_project
 from ymer.models import (
     ChangeOrigin,
     ChangeStatus,
@@ -225,6 +226,11 @@ def plan_changes(workspace_id: uuid.UUID, page_id: uuid.UUID):
     tasks_page = _visible(scope, project.tasks_page_id) if project.tasks_page_id else None
     if tasks_page is None or not tasks_page[1].at_least(Role.EDITOR):
         raise Conflict("You need to be able to edit the Tasks database to plan changes.")
+    try:
+        # Plan against the pack the factory builds with, not the newest one of its stack.
+        pack = for_project(project)
+    except PackError as exc:
+        raise Conflict(str(exc)) from exc
     chat = user_ai().require_chat()
 
     tasks = read_tasks(db_session, project.tasks_page_id)
@@ -243,7 +249,7 @@ def plan_changes(workspace_id: uuid.UUID, page_id: uuid.UUID):
             system=PLAN_SYSTEM,
             messages=plan_messages(
                 page.title,
-                project.stack,
+                pack,
                 _text_of(scope, project.brief_page_id),
                 _text_of(scope, project.architecture_page_id),
                 tasks,

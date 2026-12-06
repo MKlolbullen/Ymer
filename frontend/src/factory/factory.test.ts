@@ -11,6 +11,7 @@ import {
   mergeEvents,
   newAnswers,
   openChanges,
+  platformLabel,
   plannedChanges,
   readyForReview,
   releaseBlocked,
@@ -276,5 +277,12 @@ describe("runProgress", () => {
     expect(runProgress(run(5, 4))).toBe(100);
     expect(runProgress(run(0, 0))).toBe(0);
     expect(runProgress(run(-1, 4))).toBe(0);
+  });
+});
+
+describe("platformLabel", () => {
+  it("names known platforms and keeps the rest", () => {
+    expect(["android", "ios", "macos", "web"].map(platformLabel)).toEqual(["Android", "iOS", "macOS", "Web"]);
+    expect(platformLabel("haiku-os")).toBe("haiku-os");
   });
 });

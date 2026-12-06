@@ -1,0 +1,45 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "static-web",
+  "version": 1,
+  "status": "supported",
+  "name": "Static web tool",
+  "summary": "HTML, CSS and JavaScript that runs entirely in the browser.",
+  "good_for": "Calculators, converters, dashboards over a file, small single-user tools.",
+  "languages": "HTML, CSS, JavaScript (ES modules), browser storage",
+  "kind": "web",
+  "platforms": [
+    "web"
+  ],
+  "test_command": "node --test",
+  "delivers": "A folder of static files to host anywhere",
+  "layout": "index.html and styles.css at the root; logic as ES modules in src/ that do not touch the DOM where possible; tests in tests/*.test.mjs using node:test and node:assert, importing from ../src/.",
+  "sandbox": {
+    "image": "ymer-factory/static-web:1",
+    "test": "node --test 'tests/**/*.test.mjs'"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "preview": "static",
+  "components": [
+    {
+      "name": "Page",
+      "kind": "ui",
+      "detail": "The single page: forms, lists and results, in plain HTML and JavaScript."
+    },
+    {
+      "name": "Browser storage",
+      "kind": "storage",
+      "detail": "Keeps the data in the browser's local storage."
+    }
+  ]
+}

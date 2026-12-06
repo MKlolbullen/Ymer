@@ -1,0 +1,50 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "python-api",
+  "version": 1,
+  "status": "supported",
+  "name": "JSON API (FastAPI)",
+  "summary": "A FastAPI JSON service with SQLite, for other apps or scripts to call.",
+  "good_for": "Back ends for other apps, webhooks, integrations and data services.",
+  "languages": "Python 3.12 (FastAPI, SQLAlchemy), SQLite",
+  "kind": "api",
+  "platforms": [
+    "server"
+  ],
+  "test_command": "pytest",
+  "delivers": "A container image that serves the API",
+  "layout": "pyproject.toml; the app in app/ (app/main.py creates the FastAPI app as `app`, routes in app/routes/, models in app/models.py); tests in tests/test_*.py using fastapi.testclient.TestClient and SQLite in memory, with a tests/conftest.py that puts the project root on sys.path.",
+  "sandbox": {
+    "image": "ymer-factory/python-api:1",
+    "test": "python -m pytest -q -p no:cacheprovider"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "components": [
+    {
+      "name": "API",
+      "kind": "api",
+      "detail": "FastAPI routes that check input and apply the rules."
+    },
+    {
+      "name": "Core logic",
+      "kind": "library",
+      "detail": "The rules of the app, free of HTTP."
+    },
+    {
+      "name": "Database",
+      "kind": "database",
+      "detail": "SQLite through SQLAlchemy."
+    }
+  ]
+}

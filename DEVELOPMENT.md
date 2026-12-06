@@ -520,9 +520,10 @@ Migration `0008` adds to `factory_projects` the chosen `stack`, the ids of the
 architecture, system map and task pages, and the plan's approval. Stages now run
 `sources` → `brief` → `approved` (brief approved) → `architecture` → `planned`.
 
-- **Stacks** (`ymer/factory/stacks.py`): `static-web`, `python-cli` and `flask-react`,
-  each with its languages, test command and what gets delivered. Building on a few known
-  project shapes is what will make the build stage reliable.
+- **Stacks** (`ymer/factory/stacks.py`): each with its languages, test command and what
+  gets delivered. Building on a few known project shapes is what will make the build
+  stage reliable. Stacks are now stack packs, see
+  [docs/engineering/stack-packs.md](docs/engineering/stack-packs.md).
 - **Routes**:
   - `POST /architecture` `{stack?}`: editor, rate limited; needs an approved brief.
     Reads the brief page as it is now (people may have edited it), asks the model for an
@@ -792,6 +793,8 @@ means per stack) and `workflows.py` (the delivered CI files).
   | python-cli | ruff `E9,F63,F7,F82` | every file compiles; pyproject.toml has `[project] name` | `app.cli.main(["--help"])` exits 0 |
   | python-api | ruff | as python-cli | `/openapi.json` answers 200 and the first GET routes do not 500 |
   | flask-react | ruff on `backend/` | backend compiles; `frontend/package.json` is valid | `create_app()` starts; `/` and a few `/api` routes do not 500 |
+  | expo-mobile | `tsc --noEmit` | package.json and app.json (bundle ids) are complete; `expo export --platform android` bundles the app offline | Jest renders `App` with no console errors |
+  | electron-desktop | `node --check` on .js/.mjs/.cjs | package.json main, electron and `build.appId` exist; every page in `renderer/` loads only files that exist | Electron starts the app under Xvfb and its first window loads with no errors in either process |
 
   Tests are the stack's `sandbox_test`. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
@@ -838,6 +841,60 @@ Assumptions for checks, open to change:
   released. A release made with the gate off is not checked afterwards.
 - Auto-fix is off by default, because each fix build spends tokens.
 
+
+### Factory eval: the success rate on sample ideas (YM-01-06)
+
+`flask --app wsgi factory-eval` builds a fixed set of sample customer ideas end to end and
+reports how many came out as a working app. Use it before and after any change to the
+Factory (a prompt, the model, a stack, the agent loop) to see whether it got better or
+worse.
+
+- **The ideas** are short, made-up specs in `backend/ymer/factory/evals/ideas/*.md`: two
+  per stack, each with the stack a good architect would pick (`stack:` in the front
+  matter). No real customer data. Add one by dropping in another file; that changes the
+  set, so record a new baseline afterwards.
+- **What a run does**, per idea, through the same API a person uses: a spec page, a
+  factory page, the brief (every question dismissed), approval, the architecture (stack
+  left to the Factory), plan approval, the build and its checks. All of it happens in a
+  throwaway workspace that is deleted at the end (`--keep` keeps it to look at).
+- **Success** means the build finished every task and the checks (lint, build, test,
+  smoke) passed on its files, so the release gate would allow a release. Anything else is
+  recorded as a failure at the stage it stopped (`brief`, `architecture`, `plan`, `build`
+  or `checks`) with the reason, and a crash counts as a failure rather than ending the run.
+- **The report** gives the success rate, failures by stage, success per stack, whether the
+  expected stack was picked, time per idea (median and p90), build tokens (`--usd-per-mtok`
+  turns them into a cost estimate) and one row per idea. `--out report.json` also writes
+  `report.md`.
+- **Comparing:** `--baseline old.json` lists regressions: a lower success rate, or an idea
+  that passed before and fails now. `--fail-on-regression` exits 1 on any. Real models
+  vary from run to run, so for them pass `--tolerance 0.1`: then only a success rate more
+  than 10 points below the baseline fails, and ideas that flipped are listed but do not
+  fail the run.
+
+It uses whatever model and sandbox the server is configured with. Stop factory workers
+first, or they may pick up the eval's builds.
+
+```bash
+# Free and deterministic: what PR CI runs, against evals/baselines/fake.json.
+YMER_AI_PROVIDER=fake YMER_FACTORY_SANDBOX=fake flask --app wsgi factory-eval \
+  --baseline evals/baselines/fake.json
+
+# The real thing: Claude writes the code, the checks run in Docker (make factory-images).
+YMER_AI_PROVIDER=anthropic YMER_AI_API_KEY=... YMER_FACTORY_SANDBOX=docker \
+  flask --app wsgi factory-eval --out evals/baselines/real.json --usd-per-mtok 10
+```
+
+The fake model writes placeholder code, so its 100% only shows the pipeline works from
+end to end; it says nothing about the quality of real builds. The real success rate comes
+from a run with a real model. On GitHub, **Actions > Factory eval > Run workflow** does
+that run with Docker (it needs the repository secret `YMER_AI_API_KEY`, spends model
+tokens and compares with `backend/evals/baselines/real.json` once that file is committed).
+To set or move a baseline, commit the JSON report of a run you trust as
+`evals/baselines/real.json` (or `fake.json` after changing the ideas).
+
+Rollback: the eval only adds a command, its ideas and a CI step; it changes no table and
+no build behaviour. To turn it off in CI, remove the "Factory eval" step from
+`.github/workflows/ci.yml`.
 
 ## Releasing
 

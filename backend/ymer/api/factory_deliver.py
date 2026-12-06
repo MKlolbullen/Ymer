@@ -36,6 +36,7 @@ from ymer.db import db_session
 from ymer.factory.ci import release_blocker
 from ymer.factory.git import GitError, check_branch, check_remote, push_files
 from ymer.factory.package import package_files, slug, zip_bytes
+from ymer.factory.packs import PackError, pack_for
 from ymer.factory.releases import (
     can_preview,
     create_release,
@@ -95,11 +96,15 @@ def _release(project: FactoryProject, number: int) -> FactoryRelease:
 def _delivered_files(
     page: Page, release: FactoryRelease, ci: tuple[str, ...] = PROVIDERS
 ) -> dict[str, str]:
+    try:
+        pack = pack_for(release.stack_pack, release.stack)
+    except PackError as exc:
+        raise Conflict(str(exc)) from exc
     return package_files(
         release.files,
         app=page.title,
         number=release.number,
-        stack=release.stack,
+        stack=pack,
         notes=release.notes,
         when=release.created_at,
         requests=[f"#{c.number} {c.title}" for c in release_requests(db_session, release)],

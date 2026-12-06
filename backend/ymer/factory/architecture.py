@@ -100,7 +100,9 @@ def architecture_schema() -> dict:
 
 def architecture_messages(title: str, brief_text: str, stack: str | None) -> list[dict]:
     stacks = "\n".join(
-        f"- {s.key}: {s.name}. {s.summary} Good for: {s.good_for}" for s in STACKS.values()
+        f"- {s.key}: {s.name}. {s.summary} Good for: {s.good_for} "
+        f"Runs on: {', '.join(s.platforms)}."
+        for s in STACKS.values()
     )
     choice = (
         f"The team chose the stack: {stack}."

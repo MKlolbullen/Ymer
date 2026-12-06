@@ -160,6 +160,11 @@ class Settings(BaseSettings):
     factory_modal_dockerfiles: str | None = None
     factory_modal_registry: str | None = None
     factory_command_timeout: int = 300
+    # Stack packs (ymer.factory.packs): more folders of packs, comma separated, and the
+    # ones an admin approved, as key@version=sha256:<digest>, comma separated. A pack in
+    # those folders is loaded only when its exact digest is approved.
+    factory_pack_dirs: str | None = None
+    factory_pack_allow: str | None = None
     # Run builds in the request that starts them (development) instead of in
     # `flask --app wsgi factory-worker`.
     factory_run_inline: bool = False

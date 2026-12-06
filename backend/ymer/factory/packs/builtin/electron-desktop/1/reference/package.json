@@ -1,0 +1,27 @@
+{
+  "name": "{{slug}}",
+  "productName": "{{app}}",
+  "version": "1.0.0",
+  "private": true,
+  "description": "{{app}}, a desktop app built by Ymer Factory.",
+  "type": "module",
+  "main": "main/main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"tests/**/*.test.mjs\"",
+    "dist": "electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.example.{{id}}",
+    "productName": "{{app}}",
+    "files": ["main/**", "renderer/**", "src/**", "package.json"],
+    "directories": { "output": "dist" },
+    "linux": { "target": ["AppImage", "deb"], "category": "Utility", "maintainer": "{{app}} <dev@example.com>" },
+    "win": { "target": ["nsis"] },
+    "mac": { "target": ["dmg"], "category": "public.app-category.productivity" }
+  }
+}

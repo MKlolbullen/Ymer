@@ -171,6 +171,11 @@ export type Stack = {
   languages: string;
   test_command: string;
   delivers: string;
+  /** From the stack pack; missing on servers older than stack packs. */
+  version?: number;
+  kind?: string;
+  platforms?: string[];
+  status?: "supported" | "experimental";
 };
 
 export type FactorySource =
@@ -565,3 +570,16 @@ export function previewLink(workspaceId: string, pageId: string, number: number)
 
 export const releaseDownloadPath = (workspaceId: string, pageId: string, number: number) =>
   `${base(workspaceId, pageId)}/releases/${number}/download`;
+
+const PLATFORMS: Record<string, string> = {
+  web: "Web",
+  android: "Android",
+  ios: "iOS",
+  linux: "Linux",
+  macos: "macOS",
+  windows: "Windows",
+  server: "Server",
+};
+
+/** "ios" -> "iOS"; names the list does not know keep their spelling. */
+export const platformLabel = (platform: string) => PLATFORMS[platform] ?? platform;
