@@ -382,6 +382,8 @@ def test_architecture_map_tasks_and_plan_approval(app, client, team):
         "flask-react",
         "node-cli",
         "python-api",
+        "expo-mobile",
+        "electron-desktop",
     }
     assert first["architecture"]["type"] == "document"
     assert first["system_map"]["type"] == "mindmap"

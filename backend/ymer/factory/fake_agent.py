@@ -167,6 +167,7 @@ def task_files(stack: str, title: str, detail: str, setup: bool, app: str) -> di
             return pack.reference_files(app)
         if not setup and pack.manifest.get("feature"):
             camel = re.sub(r"_(\w)", lambda m: m.group(1).upper(), name)
+            camel = camel if camel[0].isalpha() else f"feature{camel}"
             return pack.feature_files(name=camel, title=title, detail=detail, app=app)
     # flask-react
     if setup:

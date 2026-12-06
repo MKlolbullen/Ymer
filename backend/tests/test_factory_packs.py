@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (the team fixture is imported from test_factory)
 """Stack packs: the manifest checks, the catalog, pinning, and that the five stacks moved
 into packs without changing what the Factory delivers."""
 
@@ -290,3 +291,40 @@ def test_factories_planned_before_packs_pin_on_their_first_build(app, client, te
         db_session.commit()
     assert client.post(f"{team.url}/runs", headers=team.editor.headers).status_code == 202
     assert _project(app, team).stack_pack == STACKS["node-cli"].pin
+
+
+# --- mobile and desktop packs --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["expo-mobile", "electron-desktop"])
+def test_mobile_and_desktop_packs_bring_a_reference_app_and_feature_template(key):
+    pack = STACKS[key]
+    assert pack.status == "experimental" and pack.kind in ("mobile", "desktop")
+    files = pack.reference_files('Tip "Jar"')
+    assert files and not any("{{" in text for text in files.values())
+    assert "package.json" in files
+    assert json.loads(files["package.json"])["name"] == "tip-jar"
+    feature = pack.feature_files(name="addTip", title="Add a tip */", detail="a\nb", app="X")
+    assert len(feature) == 2 and not any("{{" in t for t in feature.values())
+    assert any("addTip" in path for path in feature)
+    assert set(pack.ci_workflow("github").split("jobs:")[1].split()) & {"android:", "installers:"}
+
+
+def test_expo_app_ids_are_valid_bundle_ids():
+    app = json.loads(STACKS["expo-mobile"].reference_files("2 Fast")["app.json"])["expo"]
+    assert app["android"]["package"] == app["ios"]["bundleIdentifier"] == "com.example.app2fast"
+
+
+@pytest.mark.parametrize(
+    ("brief", "key"),
+    [
+        ("An Android and iOS app to track tips.", "expo-mobile"),
+        ("A phone app for the team.", "expo-mobile"),
+        ("A desktop app for Windows and Linux.", "electron-desktop"),
+        ("A command-line tool.", "python-cli"),
+    ],
+)
+def test_the_demo_planner_picks_packs_by_their_keywords(brief, key):
+    from ymer.factory.fake import _pick_stack
+
+    assert _pick_stack(brief)[0] == key

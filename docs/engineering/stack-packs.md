@@ -66,7 +66,7 @@ must stay inside the pack folder, and links are refused.
 3. Write the four check scripts so they pass on the reference app, and the delivered CI
    workflow so it runs the same scripts.
 4. For a built-in pack, add it to `make factory-images` and test it with real Docker:
-   `pytest -m live -k pack`.
+   `pytest tests/test_live_services.py -k docker` (a whole build, checks, release and push per stack).
 
 ## Rolling back
 
@@ -75,3 +75,16 @@ its `YMER_FACTORY_PACK_ALLOW` entry; factories pinned to it stop at their next b
 with a message saying the pack is not installed, and designing the architecture again
 moves them to another pack. Migration 0020 only adds a nullable column, so downgrading
 it loses nothing but the pins.
+
+## The built-in packs
+
+| Pack | Status | Runs on | Checks in the sandbox | Built by the delivered CI |
+| --- | --- | --- | --- | --- |
+| `static-web`, `python-cli`, `flask-react`, `node-cli`, `python-api` | supported | web, server, terminal | see DEVELOPMENT.md | the same checks |
+| `expo-mobile` | experimental | Android, iOS | tsc, offline Android JS bundle (`expo export`), Jest, a smoke render of `App` | a debug APK on every push; an iOS simulator build when run by hand |
+| `electron-desktop` | experimental | Linux, Windows, macOS | syntax, package and page check, `node --test`, the app's window opening under Xvfb | unsigned AppImage and .deb, Setup .exe and .dmg |
+
+The two new packs are experimental because their native builds (Gradle, Xcode,
+electron-builder) only run in the delivered CI and have not run there yet, and because
+their sandbox has a fixed set of npm packages: an app that needs a navigation library or
+local storage cannot be built until the image carries it.

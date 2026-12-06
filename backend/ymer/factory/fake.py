@@ -197,7 +197,8 @@ def fake_architecture(payload: dict) -> str:
             "component": main_name,
             "priority": "must",
             "size": "S",
-            "detail": f"Create the {STACKS_NAMES[stack]} layout, linting and an empty test run.",
+            "detail": f"Create the {STACKS_NAMES.get(stack, STACKS[stack].name)} layout, linting "
+            "and an empty test run.",
             "depends_on": [],
         }
     ]

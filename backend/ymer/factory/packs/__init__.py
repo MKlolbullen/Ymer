@@ -134,19 +134,26 @@ class Pack:
         if not folder:
             return {}
         folder = folder.rstrip("/") + "/"
+        values = app_values(app)
         return {
-            path[len(folder) :]: fill(text, app=app)
+            path[len(folder) :]: fill(text, **values)
             for path, text in sorted(self.files.items())
             if path.startswith(folder)
         }
 
     def feature_files(self, *, name: str, title: str, detail: str, app: str) -> dict[str, str]:
         """What the demo agent writes for one task (empty when the pack has no template)."""
-        out = {}
-        for dest, src in (self.manifest.get("feature") or {}).items():
-            values = {"name": name, "title": title, "detail": detail, "app": app}
-            out[fill(dest, **values)] = fill(self.files[src], **values)
-        return out
+        values = {
+            **app_values(app),
+            "name": name,
+            "title": one_line(title),
+            "title_json": json.dumps(title),
+            "detail": one_line(detail),
+        }
+        return {
+            fill(dest, **values): fill(self.files[src], **values)
+            for dest, src in (self.manifest.get("feature") or {}).items()
+        }
 
     def describe(self) -> dict:
         """The pack as the API shows it."""
@@ -168,6 +175,24 @@ class Pack:
             "status": self.status,
             "builtin": self.builtin,
         }
+
+
+def one_line(text: str) -> str:
+    """Text safe inside a code comment or a quoted string: one line, no quotes or
+    comment ends."""
+    cleaned = re.sub(r"[\"'`\\$<>{}]|\*/", "", " ".join(str(text or "").split()))
+    return cleaned.strip()[:200]
+
+
+def app_values(app: str) -> dict[str, str]:
+    """{{app}} (a display name), {{slug}} (app-name) and {{id}} (appname, for bundle ids)."""
+    name = one_line(app) or "App"
+    words = re.findall(r"[a-z0-9]+", name.lower())
+    slug = "-".join(words)[:50].strip("-") or "app"
+    ident = "".join(words)[:30] or "app"
+    if not ident[0].isalpha():
+        ident = f"app{ident}"
+    return {"app": name, "slug": slug, "id": ident}
 
 
 def fill(text: str, **values: str) -> str:
