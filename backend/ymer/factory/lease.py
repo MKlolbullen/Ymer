@@ -3,10 +3,14 @@
 A worker that claims a run takes a lease on it: its own name, an expiry in database time,
 and a fencing token that goes up by one each time the run is claimed or taken away.
 
-While the run executes, :func:`holding` keeps the lease alive in two ways:
+While the run executes, :func:`holding` keeps the lease alive in two ways (it takes the
+token the worker got when it claimed the run, never whatever is current, so a worker
+that lost the run before it started cannot adopt someone else's lease):
 
 - a heartbeat thread renews it every third of the lease, on its own connection, so a
-  long sandbox command or model call does not let it run out;
+  long sandbox command or model call does not let it run out. It stops renewing when
+  the worker has committed nothing for ``stall_seconds``, so a stuck thread in a live
+  process still loses the run;
 - every commit the worker makes first checks, in the same transaction, that its token is
   still the current one (the fence). That check locks the run's row, so recovery cannot
   take the run away between the check and the commit.
@@ -23,6 +27,7 @@ import logging
 import os
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -40,6 +45,7 @@ WORKER_ID = f"{socket.gethostname()[:80]}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 _FENCE = "ymer_factory_fence"
 _LOST = "ymer_factory_lease_lost"
+_BEAT = "ymer_factory_heartbeat"
 
 
 class LeaseLost(Exception):
@@ -92,18 +98,48 @@ def _renew(table: Table, row_id: uuid.UUID, token: int, seconds: int) -> Any:
 
 
 class Heartbeat(threading.Thread):
-    """Renews one lease every ``seconds / 3`` until stopped or the lease is gone."""
+    """Renews one lease every ``seconds / 3`` until stopped or the lease is gone.
 
-    def __init__(self, engine: Engine, table: Table, row_id: uuid.UUID, token: int, seconds: int):
+    It renews only while the worker shows progress: when the worker has not committed
+    anything for ``stall_seconds`` (a thread stuck somewhere, though its process lives),
+    the heartbeat stops and lets the lease run out, so recovery can take the run."""
+
+    def __init__(
+        self,
+        engine: Engine,
+        table: Table,
+        row_id: uuid.UUID,
+        token: int,
+        seconds: int,
+        stall_seconds: float | None = None,
+    ):
         super().__init__(name=f"factory-heartbeat-{row_id}", daemon=True)
         self.engine, self.table, self.row_id = engine, table, row_id
         self.token, self.seconds = token, seconds
+        self.stall_seconds = stall_seconds
+        self.last_progress = time.monotonic()
         self.stopped = threading.Event()
         self.lost = threading.Event()
+        self.stalled = threading.Event()
+
+    def progress(self) -> None:
+        self.last_progress = time.monotonic()
 
     def run(self) -> None:
         interval = max(self.seconds / 3, 0.2)
         while not self.stopped.wait(interval):
+            if (
+                self.stall_seconds is not None
+                and time.monotonic() - self.last_progress > self.stall_seconds
+            ):
+                log.warning(
+                    "%s %s made no progress for %.0fs; letting its lease run out",
+                    self.table.name,
+                    self.row_id,
+                    self.stall_seconds,
+                )
+                self.stalled.set()
+                return
             try:
                 with self.engine.begin() as conn:
                     renewed = conn.execute(
@@ -125,25 +161,36 @@ class Heartbeat(threading.Thread):
 
 @contextmanager
 def holding(
-    session: Session, model: Any, row_id: uuid.UUID, *, seconds: int = DEFAULT_LEASE_SECONDS
+    session: Session,
+    model: Any,
+    row_id: uuid.UUID,
+    token: int,
+    *,
+    seconds: int = DEFAULT_LEASE_SECONDS,
+    stall_seconds: float | None = None,
 ) -> Iterator[Heartbeat]:
-    """Run a block as the holder of a run's current lease: heartbeat plus fenced commits."""
+    """Run a block as the holder of lease ``token`` on a run: heartbeat plus fenced
+    commits. ``token`` is the one this worker got when it claimed the run; if it is no
+    longer current, :class:`LeaseLost` is raised at once and nothing runs."""
     table = model.__table__
-    token = session.scalar(select(model.lease_token).where(model.id == row_id))
     session.commit()
     session.info[_FENCE] = (table, row_id, token, seconds)
     session.info.pop(_LOST, None)
     bind = session.get_bind()
     # Its own connection from the pool, never the worker's (which may be mid-transaction).
     engine = bind if isinstance(bind, Engine) else bind.engine
-    beat = Heartbeat(engine, table, row_id, token, seconds)
-    beat.start()
+    beat = Heartbeat(engine, table, row_id, token, seconds, stall_seconds)
+    session.info[_BEAT] = beat
     try:
+        session.execute(select(table.c.id).where(table.c.id == row_id))
+        session.commit()  # the fence checks the token before anything runs
+        beat.start()
         yield beat
     finally:
         beat.stop()
         session.info.pop(_FENCE, None)
         session.info.pop(_LOST, None)
+        session.info.pop(_BEAT, None)
 
 
 @event.listens_for(Session, "before_commit")
@@ -154,6 +201,8 @@ def _check_fence(session: Session) -> None:
     table, row_id, token, seconds = fence
     if not session.info.get(_LOST):
         if session.execute(_renew(table, row_id, token, seconds)).rowcount == 1:
+            if (beat := session.info.get(_BEAT)) is not None:
+                beat.progress()
             return
         session.info[_LOST] = True
     raise LeaseLost(f"{table.name} {row_id}: lease {token} is no longer current")

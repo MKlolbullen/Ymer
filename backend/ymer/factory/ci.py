@@ -174,15 +174,23 @@ def execute_ci(
 
     Returns the id of a fix build it queued (auto-fix), or None. Like a build, the checks
     hold the run's lease, and stop quietly if it is taken away."""
-    ci = session.get(FactoryCiRun, ci_id)
+    ci = session.get(FactoryCiRun, ci_id, populate_existing=True)
     if ci is None or ci.status not in ACTIVE_CI:
         return None
     if ci.status == CiStatus.QUEUED.value:
-        ci.status, ci.started_at = CiStatus.RUNNING.value, now()
-        take_lease(ci, settings.factory_lease_seconds)
-        session.commit()
+        if not claim_ci(session, ci_id, settings.factory_lease_seconds):
+            return None
+        session.refresh(ci)
+    token = ci.lease_token  # the claim's token; see execute_run
     try:
-        with holding(session, FactoryCiRun, ci_id, seconds=settings.factory_lease_seconds):
+        with holding(
+            session,
+            FactoryCiRun,
+            ci_id,
+            token,
+            seconds=settings.factory_lease_seconds,
+            stall_seconds=settings.factory_stall_seconds,
+        ):
             return _execute_ci(session, ci, sandbox=sandbox, settings=settings)
     except LeaseLost:
         session.rollback()

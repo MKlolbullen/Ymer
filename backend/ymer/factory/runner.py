@@ -14,7 +14,7 @@ from flask import Flask
 from ymer.app import settings_for
 from ymer.factory.build import claim_next_run, execute_run
 from ymer.factory.ci import after_build, claim_ci, claim_next_ci, execute_ci
-from ymer.factory.recovery import Recovered, recover_stale
+from ymer.factory.recovery import Recovered, orphaned_queued, recover_stale
 from ymer.factory.sandbox import Sandbox, build_sandbox
 
 log = logging.getLogger(__name__)
@@ -32,7 +32,8 @@ def _lease(app: Flask) -> int:
 
 def recover(app: Flask, factory_id: uuid.UUID | None = None) -> Recovered:
     """Take back runs whose worker stopped responding (all, or one factory's). In inline
-    mode, start the retries it queued in threads, since no worker will pick them up.
+    mode, start the retries it queued in threads, since no worker will pick them up, and
+    any queued run whose thread never started (the process stopped first).
     Call it inside an app context."""
     settings = settings_for(app)
     try:
@@ -40,11 +41,17 @@ def recover(app: Flask, factory_id: uuid.UUID | None = None) -> Recovered:
     except Exception:  # noqa: BLE001 - recovery must never break a request or a worker
         log.exception("Recovering stale Factory runs failed")
         return Recovered()
-    if found and settings.factory_run_inline:
-        for run_id in found.build_retries:
-            start_inline(app, run_id)
-        for ci_id in found.check_retries:
-            start_checks_inline(app, ci_id)
+    if not settings.factory_run_inline:
+        return found  # the workers pick up the retries
+    try:
+        builds, checks = orphaned_queued(settings, factory_id=factory_id)
+    except Exception:  # noqa: BLE001
+        log.exception("Looking for queued Factory runs without a thread failed")
+        builds, checks = [], []
+    for run_id in dict.fromkeys([*found.build_retries, *builds]):
+        start_inline(app, run_id)
+    for ci_id in dict.fromkeys([*found.check_retries, *checks]):
+        start_checks_inline(app, ci_id)
     return found
 
 

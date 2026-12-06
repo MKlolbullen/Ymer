@@ -491,17 +491,38 @@ def execute_run(
     The build holds the run's lease throughout: if the lease is taken away (the worker
     stalled and recovery gave the run up), the build stops without writing anything more.
     """
-    run = session.get(FactoryRun, run_id)
+    run = session.get(FactoryRun, run_id, populate_existing=True)
     if run is None:
         return
     if run.status == RunStatus.QUEUED.value:
+        # Claim it here (inline mode, tests); someone else may be claiming it too.
+        run = session.scalars(
+            select(FactoryRun)
+            .where(FactoryRun.id == run_id, FactoryRun.status == RunStatus.QUEUED.value)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        ).first()
+        if run is None:
+            session.rollback()
+            return
         run.status, run.started_at = RunStatus.RUNNING.value, now()
         take_lease(run, settings.factory_lease_seconds)
         session.commit()
+        session.refresh(run)
     elif run.status not in (RunStatus.RUNNING.value, RunStatus.STOPPING.value):
         return  # finished, or recovered and failed while it waited
+    # The token of the claim that led here: if recovery took the run since, the first
+    # fenced commit fails and nothing runs.
+    token = run.lease_token
     try:
-        with holding(session, FactoryRun, run_id, seconds=settings.factory_lease_seconds):
+        with holding(
+            session,
+            FactoryRun,
+            run_id,
+            token,
+            seconds=settings.factory_lease_seconds,
+            stall_seconds=settings.factory_stall_seconds,
+        ):
             _execute_run(session, run, chat=chat, sandbox=sandbox, settings=settings)
     except LeaseLost:
         session.rollback()

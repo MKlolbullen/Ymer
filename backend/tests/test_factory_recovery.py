@@ -229,6 +229,9 @@ class StallingSandbox(FakeSandbox):
             _expire(FactoryRun, run_id)
             found = recover_stale(settings_for(self.app))
             assert found.builds == [run_id]
+            # The worker wakes up and writes a file, as its next tool call would.
+            factory_id = db_session.get(FactoryRun, run_id).factory_id
+            db_session.add(FactoryFile(factory_id=factory_id, path="late.txt", content="x"))
         return super().run(files, command, image=image, timeout=timeout)
 
 
@@ -248,6 +251,8 @@ def test_a_stalled_worker_cannot_write_after_its_build_was_taken_away(app, clien
         # Nothing it wrote after the stall was saved.
         files_now = db_session.scalar(select(func.count()).select_from(FactoryFile))
         assert files_now == sandbox.files_at_stall
+        late = select(FactoryFile).where(FactoryFile.path == "late.txt")
+        assert db_session.scalar(late) is None
         retry = db_session.scalars(select(FactoryRun).where(FactoryRun.retry_of_id == run_id)).one()
         assert retry.status == "queued"
         db_session.remove()
@@ -258,7 +263,7 @@ def test_a_fenced_commit_raises_and_keeps_raising(app, client, team):
     run_id = _start(client, team)
     with app.app_context():
         claim_next_run(db_session)
-        with pytest.raises(LeaseLost), holding(db_session, FactoryRun, run_id, seconds=60):
+        with pytest.raises(LeaseLost), holding(db_session, FactoryRun, run_id, 1, seconds=60):
             # Someone else takes the run (recovery, or a forced stop).
             with SessionLocal() as other:
                 other.execute(
@@ -377,3 +382,61 @@ def test_take_lease_bumps_the_token_every_claim(app, client, team):
         db_session.commit()
         assert run.lease_token == 2
         db_session.remove()
+
+
+def test_a_worker_that_lost_the_run_before_starting_does_not_adopt_the_new_lease(app, client, team):
+    _planned(client, team)
+    run_id = _start(client, team)
+    with app.app_context():
+        claim_next_run(db_session)
+        db_session.remove()
+    # Before the worker gets going, its lease runs out and recovery takes the run.
+    _expire(FactoryRun, run_id)
+    assert recover_stale(settings_for(app)).builds == [run_id]
+    with app.app_context():
+        with pytest.raises(LeaseLost), holding(db_session, FactoryRun, run_id, 1, seconds=60):
+            raise AssertionError("must not run")
+        db_session.rollback()
+        db_session.remove()
+
+
+def test_inline_mode_starts_queued_runs_whose_thread_never_ran(app, client, team, monkeypatch):
+    from ymer.factory import runner
+
+    _planned(client, team)
+    run_id = _start(client, team)
+    with SessionLocal() as session:  # queued long ago, and its thread is gone
+        session.execute(
+            update(FactoryRun)
+            .where(FactoryRun.id == run_id)
+            .values(created_at=func.now() - timedelta(minutes=10))
+        )
+        session.commit()
+    started = []
+    monkeypatch.setattr(runner, "start_inline", lambda _app, rid: started.append(rid))
+    settings_for(app).factory_run_inline = True
+    client.get(team.url, headers=team.viewer.headers)
+    assert started == [run_id]
+    settings_for(app).factory_run_inline = False
+    started.clear()
+    client.get(team.url, headers=team.viewer.headers)
+    assert started == []  # workers claim queued runs themselves
+
+
+def test_the_heartbeat_stops_renewing_when_the_worker_makes_no_progress(app, database_available):
+    if not database_available:
+        pytest.skip("Postgres not reachable")
+    beat = Heartbeat(get_engine(app), FactoryRun.__table__, uuid.uuid4(), 1, 1, stall_seconds=0.1)
+    beat.start()
+    assert beat.stalled.wait(3)
+    beat.stop()
+    assert not beat.lost.is_set()
+
+
+def test_lease_settings_must_be_positive():
+    from pydantic import ValidationError
+
+    from ymer.config import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(factory_lease_seconds=0)

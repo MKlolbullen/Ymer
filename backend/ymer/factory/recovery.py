@@ -4,7 +4,8 @@ A build or check run stays ``running`` only while its worker holds a live lease 
 ``ymer.factory.lease``). :func:`recover_stale` finds runs whose lease ran out and:
 
 1. takes the run away (bumps its fencing token) and marks it failed, or stopped when
-   someone had asked it to stop, with a message saying the worker stopped responding;
+   someone had asked it to stop, with a message saying the worker stopped responding
+   (all of it in one transaction per run);
 2. puts the task the build was working on back to To do;
 3. queues the run again as a new attempt, at most ``factory_run_retries`` times in a row,
    so the project carries on by itself instead of staying blocked.
@@ -17,9 +18,9 @@ It works in its own session, so it never commits half of someone else's request.
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ymer.config import Settings
@@ -32,6 +33,7 @@ from ymer.models import (
     FactoryCiRun,
     FactoryProject,
     FactoryRun,
+    FactoryRunEvent,
     FactoryStage,
     RunStatus,
 )
@@ -59,68 +61,99 @@ def _now() -> datetime:
 
 
 def recover_stale(settings: Settings, *, factory_id: uuid.UUID | None = None) -> Recovered:
-    """Take back every run (of one factory, or all) whose lease ran out."""
+    """Take back every run (of one factory, or all) whose lease ran out.
+
+    Each run is recovered in one transaction: its new status, the token bump that fences
+    out the old worker, the task reset, the retry and the log line commit together, so a
+    recovery that dies halfway leaves the run to be recovered again next time."""
     out = Recovered()
     seconds = settings.factory_lease_seconds
     # A session of its own (not the request's or the worker's scoped one).
     with SessionLocal() as session:
-        builds = select(FactoryRun).where(
+        builds = select(FactoryRun.id).where(
             FactoryRun.status.in_((RunStatus.RUNNING.value, RunStatus.STOPPING.value)),
             expired(FactoryRun, seconds),
         )
-        checks = select(FactoryCiRun).where(
+        checks = select(FactoryCiRun.id).where(
             FactoryCiRun.status == CiStatus.RUNNING.value, expired(FactoryCiRun, seconds)
         )
         if factory_id is not None:
             builds = builds.where(FactoryRun.factory_id == factory_id)
             checks = checks.where(FactoryCiRun.factory_id == factory_id)
-        # SKIP LOCKED: a worker that is committing right now holds its run's row, and a
-        # worker that can commit is alive. Its run is looked at again next time.
-        stale_runs = list(session.scalars(builds.with_for_update(skip_locked=True)))
-        stale_checks = list(session.scalars(checks.with_for_update(skip_locked=True)))
-        if not stale_runs and not stale_checks:
-            session.rollback()
-            return out
-        for run in stale_runs:
-            give_up_lease(run)
-            run.finished_at = _now()
-            if run.status == RunStatus.STOPPING.value:
-                run.status = RunStatus.STOPPED.value
-                run.summary = "Stopped by a person (the build had stopped responding)."
-            else:
-                run.status = RunStatus.FAILED.value
-                run.error = LOST_BUILD
-            out.builds.append(run.id)
-        for ci in stale_checks:
-            give_up_lease(ci)
-            ci.status, ci.summary, ci.finished_at = CiStatus.ERROR.value, LOST_CHECKS, _now()
-            out.checks.append(ci.id)
-        # From here on the old workers are fenced out, whatever they do.
-        session.commit()
-
-        for run in stale_runs:
+        stale_runs = list(session.scalars(builds))
+        stale_checks = list(session.scalars(checks))
+        session.rollback()
+        for run_id in stale_runs:
             try:
-                retry = _after_lost_build(session, run, settings)
-                session.commit()
+                retry = _recover_build(session, run_id, settings)
             except Exception:
                 session.rollback()
-                log.exception("Could not finish recovering Factory run %s", run.id)
+                log.exception("Could not recover Factory run %s", run_id)
                 continue
-            log.warning("Factory run %s: worker stopped responding; recovered", run.id)
+            if retry is False:
+                continue  # alive after all, or someone else recovered it
+            log.warning("Factory run %s: worker stopped responding; recovered", run_id)
+            out.builds.append(run_id)
             if retry is not None:
                 out.build_retries.append(retry)
-        for ci in stale_checks:
+        for ci_id in stale_checks:
             try:
-                retry = _after_lost_checks(session, ci, settings)
-                session.commit()
+                retry = _recover_checks(session, ci_id, settings)
             except Exception:
                 session.rollback()
-                log.exception("Could not finish recovering Factory checks %s", ci.id)
+                log.exception("Could not recover Factory checks %s", ci_id)
                 continue
-            log.warning("Factory checks %s: worker stopped responding; recovered", ci.id)
+            if retry is False:
+                continue
+            log.warning("Factory checks %s: worker stopped responding; recovered", ci_id)
+            out.checks.append(ci_id)
             if retry is not None:
                 out.check_retries.append(retry)
     return out
+
+
+def orphaned_queued(
+    settings: Settings, *, factory_id: uuid.UUID | None = None
+) -> tuple[list[uuid.UUID], list[uuid.UUID]]:
+    """Builds and checks still queued a whole lease after they were queued. In inline
+    mode every queued run gets its thread at once, so these lost theirs (the process
+    stopped first); the caller starts them again. Claiming is atomic, so a run that was
+    only slow to start is never run twice."""
+    since = func.clock_timestamp() - timedelta(seconds=settings.factory_lease_seconds)
+    with SessionLocal() as session:
+        builds = select(FactoryRun.id).where(
+            FactoryRun.status == RunStatus.QUEUED.value, FactoryRun.created_at < since
+        )
+        checks = select(FactoryCiRun.id).where(
+            FactoryCiRun.status == CiStatus.QUEUED.value, FactoryCiRun.created_at < since
+        )
+        if factory_id is not None:
+            builds = builds.where(FactoryRun.factory_id == factory_id)
+            checks = checks.where(FactoryCiRun.factory_id == factory_id)
+        return list(session.scalars(builds)), list(session.scalars(checks))
+
+
+def _lock_stale(session: Session, model, row_id: uuid.UUID, statuses, seconds: int):
+    # SKIP LOCKED: a worker that is committing right now holds its run's row, and a
+    # worker that can commit is alive. Its run is looked at again next time.
+    return session.scalars(
+        select(model)
+        .where(model.id == row_id, model.status.in_(statuses), expired(model, seconds))
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    ).first()
+
+
+def _add_event(session: Session, run: FactoryRun, kind: str, title: str, detail: str | None):
+    """A log line, in the caller's transaction (log_event commits on its own)."""
+    seq = session.scalar(
+        select(func.max(FactoryRunEvent.seq)).where(FactoryRunEvent.run_id == run.id)
+    )
+    session.add(
+        FactoryRunEvent(
+            run_id=run.id, seq=(seq or 0) + 1, kind=kind, title=title[:500], detail=detail
+        )
+    )
 
 
 def _active_build(session: Session, factory_id: uuid.UUID) -> bool:
@@ -137,8 +170,26 @@ def _active_build(session: Session, factory_id: uuid.UUID) -> bool:
     )
 
 
-def _after_lost_build(session: Session, run: FactoryRun, settings: Settings) -> uuid.UUID | None:
-    from ymer.factory.build import IN_PROGRESS, TO_DO, log_event, read_tasks, set_task_status
+def _recover_build(
+    session: Session, run_id: uuid.UUID, settings: Settings
+) -> uuid.UUID | None | bool:
+    """Recover one build; returns its retry's id, None (no retry) or False (not stale)."""
+    from ymer.factory.build import IN_PROGRESS, TO_DO, read_tasks, set_task_status
+
+    active = (RunStatus.RUNNING.value, RunStatus.STOPPING.value)
+    run = _lock_stale(session, FactoryRun, run_id, active, settings.factory_lease_seconds)
+    if run is None:
+        session.rollback()
+        return False
+    give_up_lease(run)  # from the commit below on, the old worker is fenced out
+    run.finished_at = _now()
+    if run.status == RunStatus.STOPPING.value:
+        run.status = RunStatus.STOPPED.value
+        run.summary = "Stopped by a person (the build had stopped responding)."
+    else:
+        run.status = RunStatus.FAILED.value
+        run.error = LOST_BUILD
+    session.flush()
 
     project = session.get(FactoryProject, run.factory_id)
     tasks: list[dict] = []
@@ -176,16 +227,28 @@ def _after_lost_build(session: Session, run: FactoryRun, settings: Settings) -> 
         session.flush()
         run.error = f"{LOST_BUILD} It was started again automatically."
     if run.status == RunStatus.STOPPED.value:
-        title, detail = "Build stopped", run.summary
+        _add_event(session, run, "finish", "Build stopped", run.summary)
     else:
-        title, detail = "Build failed", run.error
-    log_event(session, run, "finish", title, detail)
+        _add_event(session, run, "finish", "Build failed", run.error)
+    session.commit()
     return retry.id if retry is not None else None
 
 
-def _after_lost_checks(session: Session, ci: FactoryCiRun, settings: Settings) -> uuid.UUID | None:
-    from ymer.factory.build import log_event
-    from ymer.factory.ci import ACTIVE_CI, queue_ci
+def _recover_checks(
+    session: Session, ci_id: uuid.UUID, settings: Settings
+) -> uuid.UUID | None | bool:
+    """Recover one check run; returns its retry's id, None (no retry) or False."""
+    from ymer.factory.ci import ACTIVE_CI, queue_ci, record_history
+
+    ci = _lock_stale(
+        session, FactoryCiRun, ci_id, (CiStatus.RUNNING.value,), settings.factory_lease_seconds
+    )
+    if ci is None:
+        session.rollback()
+        return False
+    give_up_lease(ci)
+    ci.status, ci.summary, ci.finished_at = CiStatus.ERROR.value, LOST_CHECKS, _now()
+    session.flush()
 
     project = session.get(FactoryProject, ci.factory_id)
     retry = None
@@ -194,6 +257,8 @@ def _after_lost_checks(session: Session, ci: FactoryCiRun, settings: Settings) -
         .where(FactoryCiRun.factory_id == ci.factory_id, FactoryCiRun.status.in_(ACTIVE_CI))
         .limit(1)
     )
+    # A build running now queues fresh checks of its own when it passes, so these are
+    # only retried when nothing else is running.
     if (
         project is not None
         and ci.attempt <= settings.factory_run_retries
@@ -210,9 +275,15 @@ def _after_lost_checks(session: Session, ci: FactoryCiRun, settings: Settings) -
         new.attempt, new.retry_of_id = ci.attempt + 1, ci.id
         ci.summary = f"{LOST_CHECKS} They were started again as checks #{new.number}."
         retry = new.id
-    session.flush()
+    if project is not None:
+        try:
+            with session.begin_nested():
+                record_history(session, project, ci)
+        except Exception:
+            log.exception("Could not add checks %s to the history database", ci.id)
     if ci.run_id is not None:
         build = session.get(FactoryRun, ci.run_id)
         if build is not None:
-            log_event(session, build, "checks", f"Checks #{ci.number} could not run", ci.summary)
+            _add_event(session, build, "checks", f"Checks #{ci.number} could not run", ci.summary)
+    session.commit()
     return retry
