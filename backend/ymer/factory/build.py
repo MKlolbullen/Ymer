@@ -33,6 +33,7 @@ from ymer.ai.providers import AiError, ChatProvider
 from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
+from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
 from ymer.factory.stacks import STACKS
@@ -202,8 +203,10 @@ def queue_run(
     return run
 
 
-def claim_next_run(session: Session) -> uuid.UUID | None:
-    """Take the oldest queued run (safe with several workers)."""
+def claim_next_run(
+    session: Session, lease_seconds: int = DEFAULT_LEASE_SECONDS
+) -> uuid.UUID | None:
+    """Take the oldest queued run, with a lease on it (safe with several workers)."""
     run = session.scalars(
         select(FactoryRun)
         .where(FactoryRun.status == RunStatus.QUEUED.value)
@@ -216,6 +219,7 @@ def claim_next_run(session: Session) -> uuid.UUID | None:
         return None
     run.status = RunStatus.RUNNING.value
     run.started_at = now()
+    take_lease(run, lease_seconds)
     session.commit()
     return run.id
 
@@ -482,12 +486,58 @@ def execute_run(
     sandbox: Sandbox | None,
     settings: Settings,
 ) -> None:
-    run = session.get(FactoryRun, run_id)
+    """Execute a build this worker claimed (or a queued one, which it claims here).
+
+    The build holds the run's lease throughout: if the lease is taken away (the worker
+    stalled and recovery gave the run up), the build stops without writing anything more.
+    """
+    run = session.get(FactoryRun, run_id, populate_existing=True)
     if run is None:
         return
     if run.status == RunStatus.QUEUED.value:
+        # Claim it here (inline mode, tests); someone else may be claiming it too.
+        run = session.scalars(
+            select(FactoryRun)
+            .where(FactoryRun.id == run_id, FactoryRun.status == RunStatus.QUEUED.value)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        ).first()
+        if run is None:
+            session.rollback()
+            return
         run.status, run.started_at = RunStatus.RUNNING.value, now()
+        take_lease(run, settings.factory_lease_seconds)
         session.commit()
+        session.refresh(run)
+    elif run.status not in (RunStatus.RUNNING.value, RunStatus.STOPPING.value):
+        return  # finished, or recovered and failed while it waited
+    # The token of the claim that led here: if recovery took the run since, the first
+    # fenced commit fails and nothing runs.
+    token = run.lease_token
+    try:
+        with holding(
+            session,
+            FactoryRun,
+            run_id,
+            token,
+            seconds=settings.factory_lease_seconds,
+            stall_seconds=settings.factory_stall_seconds,
+        ):
+            _execute_run(session, run, chat=chat, sandbox=sandbox, settings=settings)
+    except LeaseLost:
+        session.rollback()
+        log.warning("Factory run %s lost its lease; another worker or recovery took over", run_id)
+
+
+def _execute_run(
+    session: Session,
+    run: FactoryRun,
+    *,
+    chat: ChatProvider | None,
+    sandbox: Sandbox | None,
+    settings: Settings,
+) -> None:
+    run_id = run.id
     cap = run.context.get("max_tokens")
     budgets = Budgets(
         max_steps=settings.factory_max_steps,
@@ -570,6 +620,8 @@ def execute_run(
         summary = f"Built {run.tasks_done} task(s); the tests pass."
         if bench.simulated:
             summary += " (Demo sandbox: the tests were checked, not run.)"
+    except LeaseLost:
+        raise
     except RunStopped:
         final, summary = RunStatus.STOPPED, "Stopped by a person."
     except RunFailed as exc:

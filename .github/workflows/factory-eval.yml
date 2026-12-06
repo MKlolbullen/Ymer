@@ -1,0 +1,114 @@
+name: Factory eval
+
+# Builds the sample ideas in backend/ymer/factory/evals/ideas with a real model and the
+# Docker sandbox, and reports the Factory's success rate. Run by hand (it spends model
+# tokens): Actions > Factory eval > Run workflow. Needs the repository secret
+# YMER_AI_API_KEY (an Anthropic API key). PR CI runs the free version (fake model and
+# sandbox) in ci.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model the Factory builds with
+        default: claude-opus-5-5
+      ideas:
+        description: Comma-separated idea ids (blank for all)
+        default: ""
+      auto_fix:
+        description: Let failed checks start fix builds
+        type: boolean
+        default: false
+      usd_per_mtok:
+        description: Blended USD per million build tokens, for the cost estimate (blank for none)
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    name: Factory eval (real model, Docker sandbox)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      YMER_ENV: test
+      YMER_DATABASE_URL: postgresql+psycopg://ymer@127.0.0.1:5432/ymer
+      YMER_TEST_DATABASE_URL: postgresql+psycopg://ymer@127.0.0.1:5432/ymer_test
+      YMER_REDIS_URL: redis://127.0.0.1:6379/0
+      YMER_AI_PROVIDER: anthropic
+      YMER_AI_MODEL: ${{ inputs.model }}
+      YMER_AI_API_KEY: ${{ secrets.YMER_AI_API_KEY }}
+      YMER_AI_EMBEDDING_PROVIDER: fake
+      YMER_FACTORY_SANDBOX: docker
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+        env:
+          POSTGRES_USER: ymer
+          POSTGRES_DB: ymer
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ymer -d ymer"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          enable-cache: false
+      - name: Check the API key is set
+        run: |
+          if [ -z "$YMER_AI_API_KEY" ]; then
+            echo "::error::Add the repository secret YMER_AI_API_KEY first."
+            exit 1
+          fi
+      - name: Initialize the database
+        env:
+          PGHOST: 127.0.0.1
+          POSTGRES_USER: ymer
+          POSTGRES_DB: ymer
+        run: sh infra/postgres/init/01-init.sh
+      - name: Install
+        working-directory: backend
+        run: uv sync --locked --python 3.12 --extra dev --require-build-hashes
+      - name: Build the sandbox images
+        run: make factory-images
+      - name: Run the eval
+        working-directory: backend
+        env:
+          IDEAS: ${{ inputs.ideas }}
+          AUTO_FIX: ${{ inputs.auto_fix }}
+          PRICE: ${{ inputs.usd_per_mtok }}
+        run: |
+          .venv/bin/alembic upgrade head
+          set -- --out "$RUNNER_TEMP/factory-eval.json"
+          [ -n "$IDEAS" ] && set -- "$@" --ideas "$IDEAS"
+          [ "$AUTO_FIX" = "true" ] && set -- "$@" --auto-fix
+          [ -n "$PRICE" ] && set -- "$@" --usd-per-mtok "$PRICE"
+          [ -f evals/baselines/real.json ] && set -- "$@" --baseline evals/baselines/real.json
+          .venv/bin/flask --app wsgi factory-eval "$@"
+          cat "$RUNNER_TEMP/factory-eval.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: factory-eval
+          path: |
+            ${{ runner.temp }}/factory-eval.json
+            ${{ runner.temp }}/factory-eval.md
+          if-no-files-found: warn
+          retention-days: 90
