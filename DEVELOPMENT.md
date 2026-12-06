@@ -800,6 +800,55 @@ proxy). Table `factory_previews` (migration 0024).
   (`YMER_TEST_IMAGE_NETWORK=host` where the internet is only reachable through a proxy on
   the machine).
 
+### One-step deploy
+
+Code: `ymer/factory/deploy/` (targets, the queue, `hosted.py`, `ssh.py`, `secrets.py`),
+`ymer/api/factory_deploy.py` (the API), `ymer/api/deployed.py` (the public proxy for
+hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migration 0025).
+
+- **What deploys**: a static web app (pack preview `static`), and a server app whose pack
+  ships a container with a port (packs v2 of `python-api` and `flask-react` today). Tools,
+  mobile and desktop apps are downloads; their releases say `deployable: false`.
+- **Target, set once per factory** (`PUT /deploy/target`, editor), behind the `Target`
+  interface (`deploy`, `retire`, `take_down`):
+  - `hosted`: this Ymer server serves the app at `<name>.YMER_DEPLOY_DOMAIN` (or
+    `YMER_FACTORY_DEPLOY_URL`, like `http://*.app.localhost:5000` in development). The
+    name is unique on the server. A static app is served from the release's files (no
+    container, so it works on every server). A server app runs on the app host
+    (`YMER_FACTORY_APPS=docker` only: Modal sandboxes cannot run for good) with
+    `--restart unless-stopped`, `YMER_FACTORY_DEPLOY_MEMORY`/`_CPUS` limits, a label
+    `ymer.deploy`, and a volume `ymer-deploy-<factory>-data` at `/data` that survives
+    deploys (`DATA_DIR` and `DATABASE_URL=sqlite:////data/app.db` are set; apps that keep
+    SQLite elsewhere lose data on redeploy). At most `YMER_FACTORY_DEPLOY_MAX` (20) server
+    apps per server. Deployed apps are public; the deploy domain must differ from the
+    preview domain, or hosting is off.
+  - `ssh`: a Linux server with Docker that the team or customer owns. Ymer makes an
+    Ed25519 key (or takes a pasted one without a passphrase), keeps it encrypted
+    (AES-GCM bound to the factory, key from `YMER_AI_CREDENTIAL_SECRET` or
+    `YMER_SECRET_KEY`) and only ever shows its public half. The host key is pinned on the
+    first connection. Private, loopback and link-local server addresses are refused
+    unless `YMER_FACTORY_DEPLOY_SSH_ALLOW_PRIVATE=true`. `POST /deploy/check` connects and
+    asks Docker for its version.
+- **A deploy** (`POST /releases/<n>/deploy`, editor; or by itself when the customer
+  accepts a newer release in the portal and the target has `auto_on_accept`) queues a
+  `factory_deployments` row; the factory worker runs it in a thread of its own
+  (`YMER_FACTORY_RUN_INLINE`: a request thread). The new release must answer HTTP below
+  500 on its health path before it counts as live; then the one before it is `replaced`.
+  A failure leaves the live release alone. Over SSH: `docker build -` with the release as
+  a tar on stdin (static apps get an nginx image), the running container is kept aside as
+  `<name>-previous`, the new one starts on the target's public port, Ymer asks it for
+  its health path through an SSH tunnel to the server's own loopback, and the previous
+  one is removed (or started again when the new one does not answer). Images but the
+  last three are removed. Up to `YMER_FACTORY_DEPLOY_TIMEOUT` (1200 s) per deploy.
+- **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server) and
+  keeps its data volume. Deploying an earlier release is the rollback.
+- **TLS**: `GET /api/factory-preview-host?domain=` also answers 200 for names with a live
+  hosted deploy, so the bundle's Caddy gets certificates for those only.
+- **Tests**: `tests/test_factory_deploy.py` (a stand-in app host, a fake SSH server and
+  the proxy). Live: `YMER_TEST_SSH_DEPLOY=user@host:port` with
+  `YMER_TEST_SSH_KEY_FILE` runs `tests/test_factory_deploy.py -m live` against a real
+  server with Docker.
+
 ### Stage F5: iterating on a built app
 
 Migration `0012` adds `factory_changes` (change requests, numbered per factory, with

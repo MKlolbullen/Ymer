@@ -316,6 +316,28 @@ export function PortalPage() {
       </div>
 
       <div className="mt-6 space-y-6">
+        {p.live && (
+          <section className={card} aria-labelledby="live">
+            <h2 id="live" className="text-lg font-semibold">Your app</h2>
+            {p.live.url ? (
+              <p className="mt-1 flex flex-wrap items-center gap-2 text-sm">
+                <span>
+                  Release {p.live.release_number} is live
+                  {p.live.live_at ? `, since ${timeAgo(p.live.live_at)}` : ""}.
+                </span>
+                <a href={p.live.url} target="_blank" rel="noreferrer noopener" className="font-medium text-brand-700 underline dark:text-brand-500">
+                  <Icon icon={ExternalLink} size={14} className="mr-1 inline-block align-[-2px]" />
+                  {p.live.url.replace(/^https?:\/\//, "")}
+                </a>
+              </p>
+            ) : null}
+            {p.live.deploying_release !== null && (
+              <p role="status" className="mt-1 text-sm text-zinc-500">
+                Release {p.live.deploying_release} is being deployed. This page updates by itself.
+              </p>
+            )}
+          </section>
+        )}
         {p.releases.length > 0 && (
           <section className={card} aria-labelledby="releases">
             <h2 id="releases" className="text-lg font-semibold">Releases</h2>

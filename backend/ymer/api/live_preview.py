@@ -39,7 +39,7 @@ from werkzeug.wrappers import Request, Response
 from ymer.app import settings_for
 from ymer.config import Settings
 from ymer.db import db_session
-from ymer.factory import previews
+from ymer.factory import deploy, previews
 from ymer.models import (
     CustomerProject,
     CustomerStatus,
@@ -147,7 +147,9 @@ def factory_for_token(settings: Settings, token: str) -> uuid.UUID | None:
 # --- pages the proxy itself answers ----------------------------------------------------------
 
 
-def _page(status: int, title: str, text: str, *, refresh: int | None = None) -> Response:
+def _page(
+    status: int, title: str, text: str, *, refresh: int | None = None, indexable: bool = False
+) -> Response:
     meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
     body = (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
@@ -160,7 +162,8 @@ def _page(status: int, title: str, text: str, *, refresh: int | None = None) -> 
     )
     response = Response(body, status=status, mimetype="text/html")
     response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Robots-Tag"] = "noindex"
+    if not indexable:
+        response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
@@ -182,9 +185,12 @@ def _cookie_args(settings: Settings, secure: bool) -> dict:
 # --- forwarding ------------------------------------------------------------------------------
 
 
-def _forward(req: Request, upstream: str) -> Response:
+def _forward(req: Request, upstream: str, *, deployed: bool = False) -> Response:
+    """Send ``req`` to ``upstream`` and stream the answer back. ``deployed``: a deployed
+    app (public, may be indexed) rather than a private preview."""
     if req.headers.get("Upgrade"):
-        return _page(501, "Not supported", "Live previews do not forward WebSocket connections.")
+        what = "Apps hosted by Ymer" if deployed else "Live previews"
+        return _page(501, "Not supported", f"{what} do not forward WebSocket connections.")
     target = urlsplit(upstream)
     length = req.content_length or 0
     if length > MAX_BODY:
@@ -218,6 +224,14 @@ def _forward(req: Request, upstream: str) -> Response:
     except OSError as exc:
         conn.close()
         log.info("Preview upstream %s did not answer: %s", upstream, exc)
+        if deployed:
+            return _page(
+                502,
+                "The app did not answer",
+                "The app is restarting or stopped. Try again in a minute.",
+                refresh=15,
+                indexable=True,
+            )
         return _page(
             502,
             "The app did not answer",
@@ -238,7 +252,8 @@ def _forward(req: Request, upstream: str) -> Response:
     for key, value in upstream_response.getheaders():
         if key.lower() not in HOP or key.lower() == "content-length":
             response.headers.add(key, value)
-    response.headers["X-Robots-Tag"] = "noindex"
+    if not deployed:
+        response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
@@ -305,7 +320,8 @@ def serve(app: Flask, req: Request, slug: str) -> Response:
 
 
 class PreviewDispatcher:
-    """WSGI middleware: requests for a preview address go to :func:`serve`, the rest to
+    """WSGI middleware: requests for a hosted app's address go to the deploy proxy
+    (``ymer.api.deployed``), those for a preview address to :func:`serve`, the rest to
     Ymer."""
 
     def __init__(self, app: Flask, wsgi_app) -> None:
@@ -314,7 +330,22 @@ class PreviewDispatcher:
 
     def __call__(self, environ, start_response):
         settings = settings_for(self.app)
-        slug = previews.slug_from_host(settings, environ.get("HTTP_HOST", ""))
+        host = environ.get("HTTP_HOST", "")
+        name = deploy.name_from_host(settings, host)
+        if name is not None:
+            from ymer.api.deployed import serve_deployed
+
+            req = Request(environ)
+            with self.app.app_context():
+                try:
+                    response = serve_deployed(self.app, req, name)
+                except Exception:  # noqa: BLE001
+                    log.exception("Deploy proxy failed for %s", name)
+                    response = _page(500, "Something went wrong", "Try again in a minute.")
+                finally:
+                    db_session.remove()
+            return response(environ, start_response)
+        slug = previews.slug_from_host(settings, host)
         if slug is None:
             return self.wsgi_app(environ, start_response)
         req = Request(environ)
@@ -334,10 +365,19 @@ class PreviewDispatcher:
 
 @host_bp.get("/factory-preview-host")
 def known_host():
-    """200 when ``domain`` is the preview address of a factory that has had a preview,
-    for Caddy's on-demand TLS ``ask``; 404 otherwise."""
+    """200 when ``domain`` is the preview address of a factory that has had a preview, or
+    the address of an app deployed here, for Caddy's on-demand TLS ``ask``; 404
+    otherwise."""
     settings = settings_for(current_app)
-    slug = previews.slug_from_host(settings, request.args.get("domain", ""))
+    domain = request.args.get("domain", "")
+    name = deploy.name_from_host(settings, domain)
+    if name is not None:
+        from ymer.api.deployed import deployed_for
+
+        if deployed_for(name) is None:
+            abort(404)
+        return {"ok": True}
+    slug = previews.slug_from_host(settings, domain)
     if slug is None:
         abort(404)
     exists = db_session.scalar(
