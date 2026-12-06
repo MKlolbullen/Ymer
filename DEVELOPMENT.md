@@ -839,6 +839,60 @@ Assumptions for checks, open to change:
 - Auto-fix is off by default, because each fix build spends tokens.
 
 
+### Factory eval: the success rate on sample ideas (YM-01-06)
+
+`flask --app wsgi factory-eval` builds a fixed set of sample customer ideas end to end and
+reports how many came out as a working app. Use it before and after any change to the
+Factory (a prompt, the model, a stack, the agent loop) to see whether it got better or
+worse.
+
+- **The ideas** are short, made-up specs in `backend/ymer/factory/evals/ideas/*.md`: two
+  per stack, each with the stack a good architect would pick (`stack:` in the front
+  matter). No real customer data. Add one by dropping in another file; that changes the
+  set, so record a new baseline afterwards.
+- **What a run does**, per idea, through the same API a person uses: a spec page, a
+  factory page, the brief (every question dismissed), approval, the architecture (stack
+  left to the Factory), plan approval, the build and its checks. All of it happens in a
+  throwaway workspace that is deleted at the end (`--keep` keeps it to look at).
+- **Success** means the build finished every task and the checks (lint, build, test,
+  smoke) passed on its files, so the release gate would allow a release. Anything else is
+  recorded as a failure at the stage it stopped (`brief`, `architecture`, `plan`, `build`
+  or `checks`) with the reason, and a crash counts as a failure rather than ending the run.
+- **The report** gives the success rate, failures by stage, success per stack, whether the
+  expected stack was picked, time per idea (median and p90), build tokens (`--usd-per-mtok`
+  turns them into a cost estimate) and one row per idea. `--out report.json` also writes
+  `report.md`.
+- **Comparing:** `--baseline old.json` lists regressions: a lower success rate, or an idea
+  that passed before and fails now. `--fail-on-regression` exits 1 on any. Real models
+  vary from run to run, so for them pass `--tolerance 0.1`: then only a success rate more
+  than 10 points below the baseline fails, and ideas that flipped are listed but do not
+  fail the run.
+
+It uses whatever model and sandbox the server is configured with. Stop factory workers
+first, or they may pick up the eval's builds.
+
+```bash
+# Free and deterministic: what PR CI runs, against evals/baselines/fake.json.
+YMER_AI_PROVIDER=fake YMER_FACTORY_SANDBOX=fake flask --app wsgi factory-eval \
+  --baseline evals/baselines/fake.json
+
+# The real thing: Claude writes the code, the checks run in Docker (make factory-images).
+YMER_AI_PROVIDER=anthropic YMER_AI_API_KEY=... YMER_FACTORY_SANDBOX=docker \
+  flask --app wsgi factory-eval --out evals/baselines/real.json --usd-per-mtok 10
+```
+
+The fake model writes placeholder code, so its 100% only shows the pipeline works from
+end to end; it says nothing about the quality of real builds. The real success rate comes
+from a run with a real model. On GitHub, **Actions > Factory eval > Run workflow** does
+that run with Docker (it needs the repository secret `YMER_AI_API_KEY`, spends model
+tokens and compares with `backend/evals/baselines/real.json` once that file is committed).
+To set or move a baseline, commit the JSON report of a run you trust as
+`evals/baselines/real.json` (or `fake.json` after changing the ideas).
+
+Rollback: the eval only adds a command, its ideas and a CI step; it changes no table and
+no build behaviour. To turn it off in CI, remove the "Factory eval" step from
+`.github/workflows/ci.yml`.
+
 ## Releasing
 
 The version lives in `VERSION` as SemVer (`0.1.0-beta.1`). `scripts/version.py` copies it into
