@@ -612,3 +612,50 @@ def test_factory_answer_schemas_work_with_strict_structured_outputs():
 
     for schema in (BRIEF_SCHEMA, architecture_schema(), SPEC_SCHEMA, plan_schema()):
         assert list(problems(schema)) == []
+
+
+def test_a_models_output_limit_caps_every_request(monkeypatch):
+    sent = []
+
+    def post(url, body, api_key, timeout, retries=0):
+        sent.append(body)
+        return _reply("{}", finish="stop")
+
+    monkeypatch.setattr("ymer.ai.providers._post_json", post)
+    from ymer.ai.providers import AnthropicProvider, ChatRequest, capped
+
+    chat = OpenAICompatibleProvider(model="m", base_url="http://h", api_key=None, timeout=5)
+    chat.max_output_tokens = 4096
+    chat.complete(ChatRequest(task="t", system="s", messages=[], max_tokens=16_000))
+    ChatCompletionsAgent(chat, system="s", context="c", first="f").step()
+    assert [b["max_tokens"] for b in sent] == [4096, 4096]
+    claude = AnthropicProvider(
+        model="c", effort=None, api_key="k", base_url=None, timeout=5, fallbacks=False
+    )
+    assert capped(claude, 32_000) == 32_000
+    claude.max_output_tokens = 8000
+    assert capped(claude, 32_000) == 8000 and capped(claude, 2000) == 2000
+
+
+@pytest.mark.db
+def test_checks_respect_ai_off(app, client, team, catalog):
+    app.extensions["ymer_ai"].chat = None
+    resp = client.post("/api/ai/models/local/check", headers=team.viewer.headers)
+    assert resp.status_code == 503
+
+
+@pytest.mark.db
+def test_a_build_stops_when_its_model_id_now_means_another_model(
+    app, client, team, catalog, model_server
+):
+    _planned(client, team)
+    client.put(f"{team.url}/ai-models", json={"build": "local"}, headers=team.editor.headers)
+    run = client.post(f"{team.url}/runs", headers=team.editor.headers).get_json()["run"]
+    changed = [{**catalog[0], "model": "another-model"}, catalog[1]]
+    settings = settings_for(app)
+    app.extensions["ymer_settings"] = settings.model_copy(update={"ai_models": json.dumps(changed)})
+    work_once(app)
+    data = client.get(f"{team.url}/runs/{run['id']}", headers=team.viewer.headers).get_json()
+    assert data["run"]["status"] == "failed"
+    assert "local-coder is now another-model" in data["run"]["error"]
+    assert not [r for r in model_server.requests if "tools" in r]

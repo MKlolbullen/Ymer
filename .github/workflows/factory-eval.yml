@@ -86,8 +86,14 @@ jobs:
           version: "0.13.12"
           enable-cache: false
       - name: Check the API key is set
+        env:
+          BUILD_MODEL: ${{ inputs.build_model }}
+          PLAN_MODEL: ${{ inputs.plan_model }}
         run: |
-          if [ -z "$YMER_AI_API_KEY" ]; then
+          # Claude's key is needed only when a role uses the server default (Claude).
+          plan="${PLAN_MODEL:-$BUILD_MODEL}"
+          if { [ -z "$BUILD_MODEL" ] || [ "$BUILD_MODEL" = default ] || [ -z "$plan" ] || [ "$plan" = default ]; } \
+            && [ -z "$YMER_AI_API_KEY" ]; then
             echo "::error::Add the repository secret YMER_AI_API_KEY first."
             exit 1
           fi
@@ -122,6 +128,12 @@ jobs:
             # Only these runs read the model list, so a list naming a missing key
             # cannot break the default Claude runs.
             export YMER_AI_MODELS="$MODELS"
+            plan="${PLAN_MODEL:-$BUILD_MODEL}"
+            if [ -n "$BUILD_MODEL" ] && [ "$BUILD_MODEL" != default ] && [ "$plan" != default ]; then
+              # Neither role uses Claude: start the server on the demo default, so it
+              # needs no Anthropic key. The demo model answers nothing in this run.
+              export YMER_AI_PROVIDER=fake
+            fi
             [ -n "$BUILD_MODEL" ] && set -- "$@" --model "$BUILD_MODEL"
             [ -n "$PLAN_MODEL" ] && set -- "$@" --plan-model "$PLAN_MODEL"
             baseline="evals/baselines/${BUILD_MODEL:-default}.json"

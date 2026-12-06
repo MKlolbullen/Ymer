@@ -551,6 +551,18 @@ def _catalog_chat(settings: Settings, choice: str) -> ChatProvider:
         raise RunFailed(str(exc)) from exc
 
 
+def _same_model(run: FactoryRun, chat: ChatProvider) -> None:
+    """A catalog id can be pointed at another model while a build waits or is retried;
+    the build must not quietly continue on a model it did not start with."""
+    was = (run.context.get("provider"), run.context.get("model"))
+    now = (chat.name, chat.model)
+    if was[1] is not None and (was[1] != now[1] or (was[0] is not None and was[0] != now[0])):
+        raise RunFailed(
+            f"The server changed the model behind {run.context.get('model_choice')!r} since "
+            f"this build started ({was[1]} is now {now[1]}). Start a new build to use it."
+        )
+
+
 def _execute_run(
     session: Session,
     run: FactoryRun,
@@ -581,6 +593,7 @@ def _execute_run(
         choice = run.context.get("model_choice")
         if choice and choice != "default":
             chat = _catalog_chat(settings, choice)
+            _same_model(run, chat)
         elif choice:
             pass  # the server default, which this worker was given
         elif provider := run.context.get("personal_provider"):

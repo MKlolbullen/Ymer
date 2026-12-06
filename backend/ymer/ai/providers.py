@@ -64,6 +64,12 @@ class Embedder(Protocol):
     def embed(self, texts: list[str]) -> list[list[float]]: ...
 
 
+def capped(provider: Any, max_tokens: int) -> int:
+    """``max_tokens``, lowered to the model's own output limit when one is configured."""
+    cap = getattr(provider, "max_output_tokens", None)
+    return min(max_tokens, cap) if cap else max_tokens
+
+
 # --- Claude ---------------------------------------------------------------------------
 
 
@@ -87,6 +93,8 @@ class AnthropicProvider:
         self.model = model
         self.effort = effort
         self.fallbacks = fallbacks
+        # A model's own output limit (from the model catalog); requests never ask for more.
+        self.max_output_tokens: int | None = None
         # With no api_key the SDK reads ANTHROPIC_API_KEY (or an `ant auth login` profile).
         self.client = anthropic.Anthropic(
             api_key=api_key or None,
@@ -105,7 +113,7 @@ class AnthropicProvider:
             output_config["format"] = {"type": "json_schema", "schema": request.schema}
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": request.max_tokens,
+            "max_tokens": capped(self, request.max_tokens),
             "system": request.system,
             "messages": request.messages,
         }
@@ -208,6 +216,7 @@ class OpenAICompatibleProvider:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.max_output_tokens: int | None = None
 
     def chat(self, body: dict[str, Any], max_tokens: int, retries: int = 0) -> dict:
         """POST one ``/chat/completions`` request (``model`` and the token limit added)."""
@@ -215,7 +224,7 @@ class OpenAICompatibleProvider:
         limit = "max_completion_tokens" if self.hosted and self.name == "openai" else "max_tokens"
         return _post_json(
             f"{self.base_url}/chat/completions",
-            {"model": self.model, limit: max_tokens, **body},
+            {"model": self.model, limit: capped(self, max_tokens), **body},
             self.api_key,
             self.timeout,
             retries,

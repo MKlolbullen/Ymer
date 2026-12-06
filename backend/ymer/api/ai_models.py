@@ -30,11 +30,10 @@ def list_models():
 @ai_endpoint
 def check_model(model_id: str):
     """Ask the model for one tool call: whether a build could run on it, and how fast."""
-    if model_id == DEFAULT_ID:
-        chat = get_ai().chat
-        if chat is None:
-            raise ServiceUnavailable("AI features are turned off on this server.")
-    else:
+    chat = get_ai().chat
+    if chat is None:  # AI off turns off every model, not only the default
+        raise ServiceUnavailable("AI features are turned off on this server.")
+    if model_id != DEFAULT_ID:
         entry = find(settings_for(current_app), model_id)
         if entry is None:
             raise NotFound("This server does not offer that model.")

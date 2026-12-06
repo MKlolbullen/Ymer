@@ -198,6 +198,7 @@ def chat_for_entry(entry: ModelEntry, settings: Settings) -> ChatProvider:
             hosted=hosted,
         )
     chat.catalog_id = entry.id  # type: ignore[attr-defined]
+    # Every request to this model (planning answers and build steps) stays within it.
     chat.max_output_tokens = entry.max_output_tokens  # type: ignore[attr-defined]
     return chat
 

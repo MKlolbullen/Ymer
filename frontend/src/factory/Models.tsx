@@ -30,7 +30,9 @@ export function ModelLine({ page, factory: f }: { page: Page; factory: Factory }
   const [draft, setDraft] = useState<Record<AiRole, string>>({ plan: "", build: "" });
   const ai = f.ai;
   if (!ai) return null;
-  const choices = ai.options.length > 1;
+  // Also open when a model is already picked: it may have been withdrawn, or someone may
+  // want to pin the server default over their own model.
+  const choices = ai.options.length > 1 || ai.models.plan !== null || ai.models.build !== null;
 
   return (
     <div className="mb-4 text-xs text-zinc-500">

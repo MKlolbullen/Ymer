@@ -21,7 +21,13 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ymer.ai.providers import AiError, AiRefused, ChatProvider, OpenAICompatibleProvider
+from ymer.ai.providers import (
+    AiError,
+    AiRefused,
+    ChatProvider,
+    OpenAICompatibleProvider,
+    capped,
+)
 
 log = logging.getLogger(__name__)
 
@@ -182,7 +188,7 @@ class AnthropicAgent:
         errors = p._anthropic
         kwargs: dict[str, Any] = {
             "model": p.model,
-            "max_tokens": 32_000,
+            "max_tokens": capped(p, 32_000),
             "system": self.system,
             "messages": self.messages,
             "tools": self.tools,
