@@ -25,7 +25,7 @@
     "@tiptap/starter-kit": "^3.35.1",
     "@tiptap/suggestion": "^3.35.0",
     "@tiptap/y-tiptap": "^3.3.1",
-    "@xyflow/react": "^12.12.1",
+    "@xyflow/react": "^13.0.3",
     "chart.js": "^4.6.2",
     "lucide-react": "^1.70.0",
     "react": "^19.3.1",
