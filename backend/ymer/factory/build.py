@@ -34,9 +34,9 @@ from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
 from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
+from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
-from ymer.factory.stacks import STACKS
 from ymer.models import (
     ChangeStatus,
     DatabaseProperty,
@@ -184,13 +184,19 @@ def queue_run(
     user_id: uuid.UUID,
 ) -> FactoryRun:
     tasks = read_tasks(session, project.tasks_page_id) if project.tasks_page_id else []
+    stack = project.stack or "flask-react"
+    if not project.stack_pack or project.stack_pack.get("key") != stack:
+        # Factories planned before stack packs pin the newest pack on their first build.
+        project.stack_pack = get_pack(stack).pin
+    pack = for_project(project)  # PackError when the pinned pack is gone or changed
     run = FactoryRun(
         factory_id=project.page_id,
         status=RunStatus.QUEUED.value,
         started_by_id=user_id,
         context={
             "app": title,
-            "stack": project.stack or "flask-react",
+            "stack": pack.key,
+            "stack_pack": pack.pin,
             "brief": brief_text[:MAX_CONTEXT_CHARS],
             "architecture": architecture_text[:MAX_CONTEXT_CHARS],
             "tasks": tasks,
@@ -253,7 +259,7 @@ class Workbench:
         self.run = run
         self.sandbox = sandbox
         self.budgets = budgets
-        self.stack = STACKS.get(run.context.get("stack"), STACKS["flask-react"])
+        self.stack = catalog().resolve(run.context.get("stack_pack"), run.context.get("stack"))
         self.files: dict[str, str] = {
             f.path: f.content
             for f in session.scalars(
@@ -369,8 +375,9 @@ def _stop_requested(session: Session, run: FactoryRun) -> bool:
     return status == RunStatus.STOPPING.value
 
 
-def run_context(ctx: dict) -> str:
-    stack = STACKS.get(ctx.get("stack"), STACKS["flask-react"])
+def run_context(ctx: dict, stack: Pack | None = None) -> str:
+    """``stack`` is the run's resolved pack; without it, the pin in ``ctx`` is resolved."""
+    stack = stack or catalog().resolve(ctx.get("stack_pack"), ctx.get("stack"))
     return (
         f"App: {ctx.get('app') or 'Untitled'}\n"
         f"Stack: {stack.name} ({stack.languages}).\n"
@@ -571,7 +578,7 @@ def _execute_run(
         if not tasks:
             raise RunFailed("There are no tasks to build. Design the architecture first.")
         bench = Workbench(session, run, sandbox, budgets)
-        context = run_context(run.context)
+        context = run_context(run.context, bench.stack)
         log_event(
             session,
             run,
@@ -597,6 +604,7 @@ def _execute_run(
                 script={
                     "task": task,
                     "stack": bench.stack.key,
+                    "stack_pack": bench.stack.pin,
                     "app": run.context.get("app"),
                     "setup": _is_setup(task, index, len(bench.files)),
                 },
@@ -626,7 +634,7 @@ def _execute_run(
         final, summary = RunStatus.STOPPED, "Stopped by a person."
     except RunFailed as exc:
         error = str(exc)
-    except (AiError, SandboxError) as exc:
+    except (AiError, SandboxError, PackError) as exc:
         error = str(exc)
     except Exception:
         log.exception("Factory run %s crashed", run_id)

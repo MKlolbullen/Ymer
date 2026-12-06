@@ -14,6 +14,7 @@ import {
   briefApproved,
   candidateSources,
   newAnswers,
+  platformLabel,
   runActive,
   stepStates,
   useFactory,
@@ -433,6 +434,16 @@ function Architecture({ page, factory: f, aiOff, demo }: { page: Page; factory: 
                         </span>
                         <span className="block text-zinc-500">{option.summary}</span>
                         {option.good_for && <span className="block text-xs text-zinc-500">Good for: {option.good_for}</span>}
+                        {"platforms" in option && !!option.platforms?.length && (
+                          <span className="block text-xs text-zinc-500">
+                            Runs on: {option.platforms.map(platformLabel).join(", ")}
+                            {option.status === "experimental" && (
+                              <span className="ml-1.5 rounded bg-amber-100 px-1 py-px text-amber-800 dark:bg-amber-900/40 dark:text-amber-200">
+                                Experimental
+                              </span>
+                            )}
+                          </span>
+                        )}
                       </span>
                     </label>
                   );

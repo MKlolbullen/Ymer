@@ -520,9 +520,10 @@ Migration `0008` adds to `factory_projects` the chosen `stack`, the ids of the
 architecture, system map and task pages, and the plan's approval. Stages now run
 `sources` → `brief` → `approved` (brief approved) → `architecture` → `planned`.
 
-- **Stacks** (`ymer/factory/stacks.py`): `static-web`, `python-cli` and `flask-react`,
-  each with its languages, test command and what gets delivered. Building on a few known
-  project shapes is what will make the build stage reliable.
+- **Stacks** (`ymer/factory/stacks.py`): each with its languages, test command and what
+  gets delivered. Building on a few known project shapes is what will make the build
+  stage reliable. Stacks are now stack packs, see
+  [docs/engineering/stack-packs.md](docs/engineering/stack-packs.md).
 - **Routes**:
   - `POST /architecture` `{stack?}`: editor, rate limited; needs an approved brief.
     Reads the brief page as it is now (people may have edited it), asks the model for an
@@ -792,6 +793,8 @@ means per stack) and `workflows.py` (the delivered CI files).
   | python-cli | ruff `E9,F63,F7,F82` | every file compiles; pyproject.toml has `[project] name` | `app.cli.main(["--help"])` exits 0 |
   | python-api | ruff | as python-cli | `/openapi.json` answers 200 and the first GET routes do not 500 |
   | flask-react | ruff on `backend/` | backend compiles; `frontend/package.json` is valid | `create_app()` starts; `/` and a few `/api` routes do not 500 |
+  | expo-mobile | `tsc --noEmit` | package.json and app.json (bundle ids) are complete; `expo export --platform android` bundles the app offline | Jest renders `App` with no console errors |
+  | electron-desktop | `node --check` on .js/.mjs/.cjs | package.json main, electron and `build.appId` exist; every page in `renderer/` loads only files that exist | Electron starts the app under Xvfb and its first window loads with no errors in either process |
 
   Tests are the stack's `sandbox_test`. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
