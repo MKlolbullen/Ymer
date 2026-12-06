@@ -1,0 +1,37 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "rust-cli",
+  "version": 1,
+  "status": "experimental",
+  "name": "Command-line tool (Rust)",
+  "summary": "A fast command-line tool in Rust, built into one native binary for Linux, Windows and macOS.",
+  "good_for": "Tools that chew through files or data quickly, and tools people install as a single program with nothing else to set up.",
+  "languages": "Rust 1.100 (edition 2024) with clap, serde, serde_json and anyhow",
+  "kind": "cli",
+  "platforms": ["linux", "windows", "macos"],
+  "test_command": "cargo test",
+  "delivers": "A Cargo project, with CI that builds release binaries for Linux, Windows and macOS",
+  "layout": "Cargo.toml (package name in dashes, edition 2024). Dependencies may only be clap 4.6 (features derive), serde 1.0 (features derive), serde_json 1.0 and anyhow 1.0: builds are offline and nothing else is downloaded. src/main.rs stays thin: a clap derive Parser with #[command(version, about)] and subcommands, then calls into the library, prints, and exits non-zero on errors. src/lib.rs declares the modules (pub mod ...), one per area in src/<area>.rs, holding the rules as plain functions that take readers, strings or paths and return Result, never printing. Unit tests in #[cfg(test)] mod tests at the bottom of each module; tests/cli.rs runs the built program with std::process::Command::new(env!(\"CARGO_BIN_EXE_<package name>\")). Code passes cargo fmt and cargo clippy --all-targets -- -D warnings.",
+  "sandbox": {
+    "image": "ymer-factory/rust-cli:1",
+    "test": "cargo test -q"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {"github": "deliver/github.yml", "gitlab": "deliver/gitlab.yml"}
+  },
+  "reference": "reference",
+  "feature": {
+    "tests/feature_{{name}}.rs": "feature/feature.rs"
+  },
+  "components": [
+    {"name": "Command line", "kind": "cli", "detail": "clap subcommands and flags in src/main.rs, printing results and errors."},
+    {"name": "Core logic", "kind": "library", "detail": "The rules of the tool in src/lib.rs and its modules, free of printing."}
+  ],
+  "keywords": ["rust", "rust cli", "rust tool", "cargo", "written in rust"]
+}

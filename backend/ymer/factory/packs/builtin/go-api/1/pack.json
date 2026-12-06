@@ -1,0 +1,39 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "go-api",
+  "version": 1,
+  "status": "experimental",
+  "name": "HTTP API (Go)",
+  "summary": "A JSON HTTP service in Go, built on the standard library, shipped as one static binary.",
+  "good_for": "Fast, small back ends and integrations, for teams that run Go or want one binary with no runtime to install.",
+  "languages": "Go 1.27 (standard library only: net/http, encoding/json)",
+  "kind": "api",
+  "platforms": ["server", "linux", "windows", "macos"],
+  "test_command": "go test ./...",
+  "delivers": "A Go module with a container image (one static binary on distroless)",
+  "layout": "go.mod (module app, go 1.27, no require lines: only the standard library is available). cmd/server/main.go reads PORT (default 8080) and DATA_FILE, builds the store and serves api.New(store) with http.Server and timeouts. internal/api/api.go has New(store) http.Handler with a ServeMux using method patterns (\"GET /items/{id}\", r.PathValue), GET /health returning {\"status\":\"ok\"}, and writeJSON/readJSON helpers that answer errors as {\"error\": \"...\"} with the right status. internal/store keeps the data in memory behind a sync.Mutex and, when DATA_FILE is set, saves it to that JSON file after each change. The rules of the app live in their own packages under internal/ without net/http. Tests sit next to the code as *_test.go using testing and net/http/httptest. Format with gofmt.",
+  "sandbox": {
+    "image": "ymer-factory/go-api:1",
+    "test": "sh /opt/ymer/run-tests.sh"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {"github": "deliver/github.yml", "gitlab": "deliver/gitlab.yml"}
+  },
+  "reference": "reference",
+  "feature": {
+    "internal/features/{{name}}.go": "feature/feature.go",
+    "internal/features/{{name}}_test.go": "feature/feature_test.go"
+  },
+  "components": [
+    {"name": "API", "kind": "api", "detail": "net/http handlers that check input, apply the rules and answer JSON."},
+    {"name": "Core logic", "kind": "library", "detail": "The rules of the app in plain Go packages, free of HTTP."},
+    {"name": "Store", "kind": "database", "detail": "Data in memory behind a mutex, saved to a JSON file."}
+  ],
+  "keywords": ["golang", "go service", "go api", "go backend", "go server", "written in go"]
+}
