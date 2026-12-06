@@ -4,6 +4,7 @@
 import io
 import tarfile
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -497,3 +498,116 @@ def test_accepting_a_release_deploys_it(app, client, shop):
     # Accepting it again does not deploy it again.
     client.post(f"{portal}/releases/1/accept", json={})
     assert db_session.query(FactoryDeployment).count() == 1
+
+
+# --- for real: Docker on this machine, and a server over SSH ---------------------------------
+
+
+def _docker_or_skip():
+    import shutil
+    import subprocess
+
+    if shutil.which("docker") is None:
+        pytest.skip("Docker is not installed")
+    if subprocess.run(["docker", "info"], capture_output=True, check=False).returncode != 0:
+        pytest.skip("The Docker daemon is not running")
+
+
+@pytest.mark.live
+def test_live_a_server_app_is_hosted_in_docker(app, client, team):
+    """Builds the FastAPI release's own image, runs it as a deployed app and opens it through
+    the deploy proxy; then replaces it with release 2 and takes it down."""
+    import os
+    import subprocess
+
+    from ymer.factory.apps.docker import DockerAppHost
+
+    _docker_or_skip()
+    network = os.environ.get("YMER_TEST_IMAGE_NETWORK", "default")
+    host = DockerAppHost(build_network=network)
+    _use(app, host, factory_image_network=network)
+    _released(app, client, team, count=2)
+    h = team.editor.headers
+    client.put(f"{team.url}/deploy/target", json={"kind": "hosted", "name": "live-api"}, headers=h)
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert work_deploys_once(app) is True
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"] and state["live"]["status"] == "live", state["history"][0]
+    first = db_session.query(FactoryDeployment).filter_by(status="live").one()
+    base = "http://live-api.app.test"
+    docs = app.test_client().get("/docs", base_url=base)
+    assert docs.status_code == 200 and b"swagger" in docs.data.lower()
+
+    def inspect(name: str, fmt: str) -> str:
+        return subprocess.run(
+            ["docker", "inspect", "--format", fmt, name], capture_output=True, text=True
+        ).stdout.strip()
+
+    assert inspect(first.handle, "{{.HostConfig.RestartPolicy.Name}}") == "unless-stopped"
+    assert "/data" in inspect(first.handle, "{{range .Mounts}}{{.Destination}}{{end}}")
+
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    assert work_deploys_once(app) is True
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["release_number"] == 2, state["history"][0]
+    assert inspect(first.handle, "{{.State.Running}}") == ""  # removed
+    assert app.test_client().get("/docs", base_url=base).status_code == 200
+
+    second = db_session.query(FactoryDeployment).filter_by(status="live").one()
+    client.delete(f"{team.url}/deploy", headers=h)
+    assert inspect(second.handle, "{{.State.Running}}") == ""
+    assert app.test_client().get("/docs", base_url=base).status_code == 404
+    subprocess.run(
+        ["docker", "volume", "rm", "-f", f"ymer-deploy-{first.factory_id.hex[:12]}-data"]
+    )
+
+
+@pytest.mark.live
+def test_live_deploy_to_a_server_over_ssh(app, client, team):
+    """YMER_TEST_SSH_DEPLOY=user@host:port and YMER_TEST_SSH_KEY_FILE: a server with Docker
+    that accepts that key. Deploys a static app twice (the second replaces the first),
+    checks it answers on the server, then takes it down."""
+    import os
+    import subprocess
+    import urllib.request
+
+    where = os.environ.get("YMER_TEST_SSH_DEPLOY")
+    key_file = os.environ.get("YMER_TEST_SSH_KEY_FILE")
+    if not where or not key_file:
+        pytest.skip("Set YMER_TEST_SSH_DEPLOY and YMER_TEST_SSH_KEY_FILE")
+    user, _, rest = where.partition("@")
+    host, _, port = rest.partition(":")
+    _use(app, factory_deploy_ssh_allow_private=True)
+    _released(app, client, team, stack="static-web", count=2)
+    h = team.editor.headers
+    public_port = int(os.environ.get("YMER_TEST_SSH_PUBLIC_PORT", "18080"))
+    body = {
+        "kind": "ssh",
+        "host": host,
+        "port": int(port or 22),
+        "user": user,
+        "public_port": public_port,
+        "private_key": Path(key_file).read_text(),
+    }
+    resp = client.put(f"{team.url}/deploy/target", json=body, headers=h)
+    assert resp.status_code == 200, resp.get_json()
+    check = client.post(f"{team.url}/deploy/check", headers=h).get_json()
+    assert check["ok"], check
+
+    for number in (1, 2):
+        client.post(f"{team.url}/releases/{number}/deploy", headers=h)
+        assert work_deploys_once(app) is True
+        state = client.get(f"{team.url}/deploy", headers=h).get_json()
+        assert state["live"] and state["live"]["release_number"] == number, state["history"][0]
+    assert state["target"]["host_key"]  # pinned on the first deploy
+    assert "answered 200" in state["history"][0]["log"]
+    if host in ("127.0.0.1", "localhost"):
+        with urllib.request.urlopen(f"http://127.0.0.1:{public_port}/") as page:
+            assert page.status == 200 and b"<" in page.read()
+    target = db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+    container, _repo, volume = names(target)
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+    if host in ("127.0.0.1", "localhost"):
+        gone = subprocess.run(["docker", "inspect", container], capture_output=True)
+        assert gone.returncode != 0
+        subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)

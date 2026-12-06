@@ -261,7 +261,7 @@ class ParamikoRemote:
     def run(self, command: str, *, stdin: bytes | None = None, timeout: int = 120):
         transport = self.client.get_transport()
         channel = transport.open_session(timeout=CONNECT_TIMEOUT)
-        channel.set_combined_stderr(True)
+        channel.set_combine_stderr(True)
         channel.settimeout(timeout)
         deadline = time.monotonic() + timeout
         chunks: list[bytes] = []
