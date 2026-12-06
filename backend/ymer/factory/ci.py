@@ -28,14 +28,17 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ymer.ai.generate import add_rows, create_database
+from ymer.ai.generate import _options, add_rows, create_database
 from ymer.charts import ChartConfig
 from ymer.config import Settings
 from ymer.databases import properties_of
+from ymer.factory.apps import AppHost
 from ymer.factory.budget import remaining
 from ymer.factory.build import DONE, log_event, read_tasks
 from ymer.factory.changes import append_tasks, next_number
 from ymer.factory.ci_scripts import STEPS, ci_files, step_command
+from ymer.factory.container import STEP as CONTAINER_STEP
+from ymer.factory.container import check_container
 from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
 from ymer.factory.packs import PackError, pack_for
 from ymer.factory.releases import current_files, recorded_pack
@@ -46,6 +49,7 @@ from ymer.models import (
     ChangeStatus,
     CiStatus,
     CiTrigger,
+    DatabaseProperty,
     DatabaseRow,
     DatabaseView,
     FactoryChange,
@@ -175,7 +179,12 @@ def after_build(session: Session, run_id: uuid.UUID) -> uuid.UUID | None:
 
 
 def execute_ci(
-    session: Session, ci_id: uuid.UUID, *, sandbox: Sandbox | None, settings: Settings
+    session: Session,
+    ci_id: uuid.UUID,
+    *,
+    sandbox: Sandbox | None,
+    settings: Settings,
+    apphost: AppHost | None = None,
 ) -> uuid.UUID | None:
     """Run every step, record the result, and open a fix on failure.
 
@@ -198,7 +207,7 @@ def execute_ci(
             seconds=settings.factory_lease_seconds,
             stall_seconds=settings.factory_stall_seconds,
         ):
-            return _execute_ci(session, ci, sandbox=sandbox, settings=settings)
+            return _execute_ci(session, ci, sandbox=sandbox, settings=settings, apphost=apphost)
     except LeaseLost:
         session.rollback()
         log.warning("Factory checks %s lost their lease; recovery took over", ci_id)
@@ -206,7 +215,12 @@ def execute_ci(
 
 
 def _execute_ci(
-    session: Session, ci: FactoryCiRun, *, sandbox: Sandbox | None, settings: Settings
+    session: Session,
+    ci: FactoryCiRun,
+    *,
+    sandbox: Sandbox | None,
+    settings: Settings,
+    apphost: AppHost | None = None,
 ) -> uuid.UUID | None:
     ci_id = ci.id
     project = session.get(FactoryProject, ci.factory_id)
@@ -243,7 +257,14 @@ def _execute_ci(
             )
             ci.steps = list(steps)  # a new list, so the JSON column is saved
             session.commit()  # the page follows along step by step
-        failed = [s["name"] for s in steps if s["status"] != "passed"]
+        # Stacks delivered as a container: build the image they ship, and try it.
+        container = check_container(apphost, ci.factory_id, files, stack, settings)
+        if container is not None:
+            ci.simulated = ci.simulated or bool(container.pop("simulated", False))
+            steps.append(container)
+            ci.steps = list(steps)
+            session.commit()
+        failed = [s["name"] for s in steps if s["status"] == "failed"]
         if failed:
             status = CiStatus.FAILED
             summary = f"Failed: {', '.join(failed)}."
@@ -297,7 +318,7 @@ def fix_detail(ci: FactoryCiRun) -> str:
         "Run a check yourself with run_command, e.g. `sh .ymer-ci/lint.sh`."
     ]
     for step in ci.steps:
-        if step["status"] == "passed":
+        if step["status"] != "failed":
             continue
         output = step.get("output") or ""
         if len(output) > FIX_OUTPUT:
@@ -315,7 +336,7 @@ def _set_task_detail(session: Session, tasks_page_id: uuid.UUID, row_id: str, te
 
 def open_fix(session: Session, project: FactoryProject, ci: FactoryCiRun) -> FactoryChange:
     """Open (or refresh) the change request for failing checks, and its fix task."""
-    failed = [s["name"] for s in ci.steps if s["status"] != "passed"]
+    failed = [s["name"] for s in ci.steps if s["status"] == "failed"]
     title = f"Fix failing checks: {', '.join(failed)}"[:200]
     detail = fix_detail(ci)
     change = session.scalars(
@@ -459,8 +480,16 @@ def auto_fix(
 
 # --- history database ------------------------------------------------------------------
 
-STEP_OPTIONS = ["Passed", "Failed", "Not run"]
-COLORS = {"Passed": "green", "Failed": "red", "Error": "orange", "Not run": "gray"}
+STEP_OPTIONS = ["Passed", "Failed", "Skipped", "Not run"]
+# The columns of the history: the sandbox steps, then the container check.
+HISTORY_STEPS = (*STEPS, CONTAINER_STEP)
+COLORS = {
+    "Passed": "green",
+    "Failed": "red",
+    "Error": "orange",
+    "Skipped": "gray",
+    "Not run": "gray",
+}
 TRIGGERS = {CiTrigger.BUILD.value: "After build", CiTrigger.MANUAL.value: "Manual"}
 
 
@@ -471,7 +500,10 @@ def history_spec() -> dict:
             {"name": "Status", "type": "select", "options": ["Passed", "Failed", "Error"]},
             {"name": "Trigger", "type": "select", "options": list(TRIGGERS.values())},
             {"name": "Date", "type": "date"},
-            *({"name": name, "type": "select", "options": STEP_OPTIONS} for _k, name in STEPS),
+            *(
+                {"name": name, "type": "select", "options": STEP_OPTIONS}
+                for _k, name in HISTORY_STEPS
+            ),
             {"name": "Seconds", "type": "number"},
             {"name": "Files", "type": "number"},
             {"name": "Summary", "type": "text"},
@@ -483,6 +515,7 @@ def history_spec() -> dict:
 def _history_page(session: Session, project: FactoryProject, user_id: uuid.UUID | None) -> Page:
     page = session.get(Page, project.checks_page_id) if project.checks_page_id else None
     if page is not None:
+        _add_missing_columns(session, page)
         return page
     factory = session.get(Page, project.page_id)
     page = Page(
@@ -524,6 +557,31 @@ def _history_page(session: Session, project: FactoryProject, user_id: uuid.UUID 
     return page
 
 
+def _add_missing_columns(session: Session, page: Page) -> None:
+    """Checks pages made before the container check get its column."""
+    props = list(properties_of(session, page.id))
+    names = {p.name for p in props}
+    for _key, name in HISTORY_STEPS:
+        if name in names:
+            continue
+        session.add(
+            DatabaseProperty(
+                workspace_id=page.workspace_id,
+                database_id=page.id,
+                name=name,
+                type=PropertyType.SELECT,
+                position=max((p.position for p in props), default=0) + 1,
+                config={
+                    "options": [
+                        {**o, "color": COLORS.get(o["name"], o.get("color"))}
+                        for o in _options(STEP_OPTIONS)
+                    ],
+                },
+            )
+        )
+        session.flush()
+
+
 def record_history(session: Session, project: FactoryProject, ci: FactoryCiRun) -> None:
     page = _history_page(session, project, ci.started_by_id)
     by_key = {s["key"]: s for s in ci.steps}
@@ -537,7 +595,7 @@ def record_history(session: Session, project: FactoryProject, ci: FactoryCiRun) 
         {"property": "Files", "value": str(ci.file_count)},
         {"property": "Summary", "value": ci.summary or ""},
     ]
-    for key, name in STEPS:
+    for key, name in HISTORY_STEPS:
         step = by_key.get(key)
         values.append(
             {"property": name, "value": step["status"].capitalize() if step else "Not run"}
@@ -586,7 +644,7 @@ def release_blocker(session: Session, project: FactoryProject, files: dict[str, 
     if ci is None:
         return "Run the checks on this build before releasing it."
     if ci.status == CiStatus.FAILED.value:
-        failed = ", ".join(s["name"] for s in ci.steps if s["status"] != "passed")
+        failed = ", ".join(s["name"] for s in ci.steps if s["status"] == "failed")
         return (
             f"The checks failed on this build (checks #{ci.number}: {failed}). "
             "Build the fix task, then release."

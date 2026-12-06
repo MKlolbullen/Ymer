@@ -169,6 +169,10 @@ YMER_AI_EMBEDDING_PROVIDER=fake
 YMER_FACTORY_SANDBOX=fake
 # MODAL_TOKEN_ID=
 # MODAL_TOKEN_SECRET=
+# Live previews of built web apps and APIs, each at <name>.YMER_PREVIEW_DOMAIN (needs
+# YMER_DOMAIN, and a wildcard DNS record *.apps.example.com pointing at this server).
+# With YMER_FACTORY_SANDBOX=modal the apps run on Modal; with fake they are demo pages.
+# YMER_PREVIEW_DOMAIN=apps.example.com
 
 # Logs: text for reading in a terminal, json for a log pipeline.
 YMER_LOG_FORMAT=$log_format

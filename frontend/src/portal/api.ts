@@ -8,7 +8,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api, ApiError } from "@/lib/api";
-import { factoryKey } from "@/factory/api";
+import { factoryKey, previewStarting, type LivePreview } from "@/factory/api";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
@@ -51,6 +51,7 @@ export type PortalRelease = {
   notes: string | null;
   created_at: string;
   preview: boolean;
+  preview_kind: "static" | "live" | null;
   requests: { number: number; title: string }[];
   decision: "accepted" | "changes" | null;
 };
@@ -156,9 +157,29 @@ export function usePortalActions(token: string) {
       ...settle,
     }),
     preview: useMutation({
-      mutationFn: (number: number) => publicApi<{ url: string }>(`${base}/releases/${number}/preview`, { method: "POST", json: {} }),
+      mutationFn: (number: number) =>
+        publicApi<{ kind: "static"; url: string } | { kind: "live"; preview: LivePreview }>(`${base}/releases/${number}/preview`, {
+          method: "POST",
+          json: {},
+        }),
+      onSuccess: (r) => {
+        if (r.kind === "live") qc.setQueryData(livePreviewKey(token), r.preview);
+      },
     }),
   };
+}
+
+const livePreviewKey = (token: string) => ["portal-live-preview", token] as const;
+
+/** The project's live preview (a server app running for the customer to try). */
+export function usePortalLivePreview(token: string, enabled: boolean) {
+  return useQuery({
+    queryKey: livePreviewKey(token),
+    queryFn: () => publicApi<{ preview: LivePreview | null }>(`/portal/${token}/preview`).then((r) => r.preview),
+    enabled,
+    refetchInterval: (q) => (previewStarting(q.state.data) ? 2_000 : 30_000),
+    retry: false,
+  });
 }
 
 export const portalDownloadUrl = (token: string, number: number) => `${API_BASE}/portal/${token}/releases/${number}/download`;

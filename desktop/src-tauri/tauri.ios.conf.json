@@ -16,7 +16,7 @@
   "bundle": {
     "iOS": {
       "minimumSystemVersion": "15.0",
-      "bundleVersion": "0.1.900"
+      "bundleVersion": "1.0.301"
     }
   }
 }

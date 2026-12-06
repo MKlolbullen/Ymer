@@ -72,7 +72,22 @@
         }
       }
     },
-    "preview": { "enum": ["static"], "description": "Releases can be opened in the browser as they are." },
+    "preview": {
+      "enum": ["static", "container"],
+      "description": "static: a release opens in the browser as it is. container: the delivered container is started and served at a preview address (needs container.port)."
+    },
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The Dockerfile the app ships and how Ymer tries it: the checks build the image, then wait for the server on port to answer, or run the tool with args. Exactly one of port and args.",
+      "properties": {
+        "dockerfile": { "type": "string", "default": "Dockerfile", "description": "App path of the Dockerfile; must be one of deliver.files." },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "path": { "type": "string", "default": "/", "description": "Where a preview opens, and what the smoke run asks for." },
+        "ready_seconds": { "type": "integer", "minimum": 5, "maximum": 600, "default": 60 },
+        "args": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 100 } }
+      }
+    },
     "reference": {
       "type": "string",
       "description": "Folder with a small app that passes the pack's checks. {{app}} is replaced with the app's name."

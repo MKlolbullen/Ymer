@@ -3,6 +3,7 @@ import { useState, type FormEvent, type JSX } from "react";
 import { useParams } from "react-router";
 
 import { Icon } from "@/components/icons";
+import { LivePreviewPanel } from "@/factory/LivePreviewPanel";
 import { formatDateTime, timeAgo } from "@/lib/format";
 
 import {
@@ -10,12 +11,14 @@ import {
   portalDownloadUrl,
   problem,
   usePortalActions,
+  usePortalLivePreview,
   usePortalProject,
   type CustomerEvent,
   type PortalProject,
   type PortalQuestion,
   type PortalRelease,
 } from "./api";
+
 import { field, PortalShell } from "./IntakePage";
 
 const button = "rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-on-brand hover:bg-brand-700 disabled:opacity-50";
@@ -182,11 +185,11 @@ function Release({ token, release, latest, canChange }: { token: string; release
         </ul>
       )}
       <div className="mt-3 flex flex-wrap gap-2">
-        {release.preview && (
+        {release.preview_kind === "static" && (
           <button
             className={plain}
             disabled={preview.isPending}
-            onClick={() => preview.mutate(release.number, { onSuccess: (r) => window.open(r.url, "_blank", "noopener,noreferrer") })}
+            onClick={() => preview.mutate(release.number, { onSuccess: (r) => r.kind === "static" && window.open(r.url, "_blank", "noopener,noreferrer") })}
           >
             <Icon icon={ExternalLink} size={14} className="mr-1 inline-block align-[-2px]" />Try it
           </button>
@@ -201,6 +204,7 @@ function Release({ token, release, latest, canChange }: { token: string; release
         )}
         {canChange && !asking && <button className={plain} onClick={() => setAsking(true)}>Ask for changes</button>}
       </div>
+      {release.preview_kind === "live" && <PortalLivePreview token={token} release={release.number} />}
       {asking && (
         <form onSubmit={send} className="mt-3 space-y-2">
           <input className={field} placeholder="What should change?" aria-label="What should change?" value={title} onChange={(e) => setTitle(e.target.value)} required maxLength={200} />
@@ -215,6 +219,24 @@ function Release({ token, release, latest, canChange }: { token: string; release
         <p key={i} className="mt-2 text-sm text-rose-600">{problem(e)}</p>
       ))}
     </li>
+  );
+}
+
+function PortalLivePreview({ token, release }: { token: string; release: number }) {
+  const live = usePortalLivePreview(token, true);
+  const { preview } = usePortalActions(token);
+  return (
+    <LivePreviewPanel
+      release={release}
+      preview={live.data}
+      onStart={() => preview.mutate(release)}
+      busy={preview.isPending}
+      error={problem(preview.error)}
+      frame={false}
+      buttonClass={plain}
+      quietClass={plain}
+      startLabel="Try it"
+    />
   );
 }
 

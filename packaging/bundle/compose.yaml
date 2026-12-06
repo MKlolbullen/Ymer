@@ -163,6 +163,7 @@ services:
     environment:
       YMER_DOMAIN: ${YMER_DOMAIN:-}
       YMER_ACME_EMAIL: ${YMER_ACME_EMAIL:-}
+      YMER_PREVIEW_DOMAIN: ${YMER_PREVIEW_DOMAIN:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
