@@ -11,6 +11,7 @@ under the factory, each edited with the tools people already know:
   as a board by Status (``tasks_database_spec``).
 """
 
+import re
 from typing import Any
 
 from ymer.factory.brief import PRIORITIES
@@ -23,6 +24,10 @@ STATUSES = ("To do", "In progress", "Done")
 MAX_COMPONENTS = 12
 MAX_ENTITIES = 20
 MAX_TASKS = 60
+NEUTRALS = ("cool", "neutral", "warm")
+CORNERS = ("sharp", "soft", "round")
+DENSITIES = ("comfortable", "compact")
+MAX_SCREENS = 12
 
 ARCHITECTURE_SYSTEM = """You are the architecture stage of a software factory. From an
 approved product brief you design how the app is built, so that later stages (agents
@@ -33,8 +38,15 @@ chose), and keep the design as small as the brief allows: few components, a plai
 model, and tasks a developer could finish in under a day each (S: an hour or two, M:
 half a day, L: a day). Tasks name the component they belong to, list the tasks they
 depend on by title, and together cover every must-have feature, plus project setup and
-tests. Do not add features the brief does not ask for. Reply with JSON matching the
-schema."""
+tests. Do not add features the brief does not ask for.
+For a stack with a user interface, also give the design direction, so the app looks made
+for this product rather than generic: its personality in a few words (for example "calm,
+trustworthy, clinical" or "playful and bold"), an accent colour as #rrggbb that fits the
+product and is dark enough to read as text on white, cool, neutral or warm greys, the
+corner style, the density (compact for data-heavy tools, comfortable otherwise) and the
+key screens with what each is for and the states it must handle (empty, loading, error).
+For a stack without a user interface, leave the design fields empty.
+Reply with JSON matching the schema."""
 
 
 def _obj(properties: dict) -> dict:
@@ -94,6 +106,19 @@ def architecture_schema() -> dict:
                 ),
             },
             "risks": _STRS,
+            "design": _obj(
+                {
+                    "personality": _STR,
+                    "accent_color": _STR,
+                    "neutrals": {"type": "string", "enum": ["", *NEUTRALS]},
+                    "corners": {"type": "string", "enum": ["", *CORNERS]},
+                    "density": {"type": "string", "enum": ["", *DENSITIES]},
+                    "screens": {
+                        "type": "array",
+                        "items": _obj({"name": _STR, "purpose": _STR, "states": _STR}),
+                    },
+                }
+            ),
         }
     )
 
@@ -210,6 +235,7 @@ def clean_architecture(spec: Any, chosen_stack: str | None = None) -> dict:
 
     return {
         "stack": stack,
+        "design": clean_design(spec.get("design"), stack),
         "stack_reason": _text(spec.get("stack_reason"), 600),
         "overview": _text(spec.get("overview"), 2000),
         "components": components,
@@ -218,6 +244,59 @@ def clean_architecture(spec: Any, chosen_stack: str | None = None) -> dict:
         "tasks": tasks,
         "risks": _texts(spec.get("risks"), 400, 20),
     }
+
+
+def clean_design(value: Any, stack: str) -> dict:
+    """The design direction; empty for stacks without a designed UI."""
+    empty = {
+        "personality": "",
+        "accent_color": "",
+        "neutrals": "",
+        "corners": "",
+        "density": "",
+        "screens": [],
+    }
+    if not isinstance(value, dict) or not STACKS[stack].design:
+        return empty
+    accent = _text(value.get("accent_color"), 7).lower()
+    screens = []
+    for item in _dicts(value.get("screens"))[:MAX_SCREENS]:
+        if name := _text(item.get("name"), 80):
+            screens.append(
+                {
+                    "name": name,
+                    "purpose": _text(item.get("purpose"), 300),
+                    "states": _text(item.get("states"), 300),
+                }
+            )
+
+    def pick(key: str, options: tuple[str, ...]) -> str:
+        v = str(value.get(key) or "").lower()
+        return v if v in options else ""
+
+    return {
+        "personality": _text(value.get("personality"), 200),
+        "accent_color": accent if re.fullmatch(r"#[0-9a-f]{6}", accent) else "",
+        "neutrals": pick("neutrals", NEUTRALS),
+        "corners": pick("corners", CORNERS),
+        "density": pick("density", DENSITIES),
+        "screens": screens,
+    }
+
+
+def design_lines(design: dict) -> list[str]:
+    lines = []
+    if design.get("personality"):
+        lines.append(f"Personality: {design['personality']}")
+    if design.get("accent_color"):
+        lines.append(f"Accent colour: {design['accent_color']}")
+    if design.get("neutrals"):
+        lines.append(f"Greys: {design['neutrals']}")
+    if design.get("corners"):
+        lines.append(f"Corners: {design['corners']}")
+    if design.get("density"):
+        lines.append(f"Density: {design['density']}")
+    return lines
 
 
 KIND_LABELS = {
@@ -273,6 +352,30 @@ def architecture_blocks(arch: dict, brief: tuple | None) -> list[Block]:
                 ]
             ),
         ]
+    design = arch.get("design") or {}
+    if stack.design and (design_lines(design) or design.get("screens")):
+        blocks += [
+            heading("Design direction"),
+            paragraph(
+                "The build follows the stack's design guide and starts from its design "
+                "system, tuned to this direction."
+            ),
+        ]
+        if lines := design_lines(design):
+            blocks.append(bullets(lines))
+        if design.get("screens"):
+            blocks.append(heading("Key screens", 3))
+            blocks.append(
+                bullets(
+                    [
+                        f"{sc['name']}: {sc['purpose']}"
+                        + (f" States: {sc['states']}" if sc["states"] else "")
+                        if sc["purpose"]
+                        else sc["name"]
+                        for sc in design["screens"]
+                    ]
+                )
+            )
     if arch["risks"]:
         blocks += [heading("Risks and open points"), bullets(arch["risks"])]
     if arch["tasks"]:

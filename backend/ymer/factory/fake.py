@@ -267,8 +267,39 @@ def fake_architecture(payload: dict) -> str:
             "interfaces": interfaces,
             "tasks": tasks,
             "risks": constraints + [f"Decided: {d}" for d in decisions],
+            "design": _fake_design(pack, features),
         }
     )
+
+
+def _fake_design(pack, features: list[tuple[str, str, str]]) -> dict:
+    """A plain design direction for stacks with a designed UI (empty otherwise)."""
+    if not pack.design:
+        return {
+            "personality": "",
+            "accent_color": "",
+            "neutrals": "",
+            "corners": "",
+            "density": "",
+            "screens": [],
+        }
+    screens = [
+        {
+            "name": name[:1].upper() + name[1:],
+            "purpose": detail or name,
+            "states": "empty, loading and error",
+        }
+        for name, detail, _p in features
+        if re.search(UI_WORDS, name.lower())
+    ][:6]
+    return {
+        "personality": "clear, calm and trustworthy",
+        "accent_color": "#4f46e5",
+        "neutrals": "cool",
+        "corners": "soft",
+        "density": "comfortable",
+        "screens": screens,
+    }
 
 
 STACKS_NAMES = {

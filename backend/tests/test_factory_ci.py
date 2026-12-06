@@ -139,7 +139,9 @@ class LocalSandbox:
 
 
 def _app_files(stack: str) -> dict[str, str]:
-    files = task_files(stack, "Set up the project skeleton", "", setup=True, app="Demo")
+    # A build adds the stack's starter design system before its first task.
+    files = dict(STACKS[stack].design_files())
+    files |= task_files(stack, "Set up the project skeleton", "", setup=True, app="Demo")
     files |= task_files(stack, "Monthly totals", "Totals per month", setup=False, app="Demo")
     return files
 
