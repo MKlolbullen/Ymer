@@ -1,0 +1,31 @@
+# Written by Ymer Factory: the checks Ymer runs before every release (lint, build,
+# tests and a smoke run that starts the app), using the scripts in .ymer-ci/, then
+# unsigned Linux installers. Edit freely.
+stages:
+  - checks
+  - package
+
+ymer-checks:
+  stage: checks
+  image: node:22-bookworm
+  timeout: 20 minutes
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 libxtst6
+    - if [ -f package-lock.json ]; then npm ci; else npm install; fi
+  script:
+    - sh .ymer-ci/lint.sh
+    - sh .ymer-ci/build.sh
+    - sh .ymer-ci/test.sh
+    - sh .ymer-ci/smoke.sh
+
+linux-installers:
+  stage: package
+  image: electronuserland/builder:20
+  timeout: 30 minutes
+  script:
+    - if [ -f package-lock.json ]; then npm ci; else npm install; fi
+    - npx electron-builder --linux --publish never
+  artifacts:
+    paths:
+      - dist/*.AppImage
+      - dist/*.deb
