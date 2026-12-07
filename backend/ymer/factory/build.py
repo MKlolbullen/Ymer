@@ -284,6 +284,17 @@ class Workbench:
             row.content, row.run_id = content, self.run.id
         self.files[path] = content
 
+    def add_design_system(self) -> list[str]:
+        """Add the pack's starter design system to an app that does not have it yet (the
+        first build of a stack with a designed UI). Files the app already has are kept:
+        the build may have tuned the palette to the product."""
+        added = []
+        for path, content in self.stack.design_files().items():
+            if path not in self.files:
+                self._save(path, content)
+                added.append(path)
+        return added
+
     def _exec(self, command: str) -> tuple[bool, str]:
         result = self.sandbox.run(
             dict(self.files),
@@ -378,11 +389,17 @@ def _stop_requested(session: Session, run: FactoryRun) -> bool:
 def run_context(ctx: dict, stack: Pack | None = None) -> str:
     """``stack`` is the run's resolved pack; without it, the pin in ``ctx`` is resolved."""
     stack = stack or catalog().resolve(ctx.get("stack_pack"), ctx.get("stack"))
+    design = (
+        f"<design_guide>\n{stack.design_guide().strip()}\n</design_guide>\n\n"
+        if stack.design
+        else ""
+    )
     return (
         f"App: {ctx.get('app') or 'Untitled'}\n"
         f"Stack: {stack.name} ({stack.languages}).\n"
         f"Layout: {stack.layout}\n"
         f"Tests run with: {stack.sandbox_test}\n\n"
+        f"{design}"
         f"<brief>\n{ctx.get('brief', '')}\n</brief>\n\n"
         f"<architecture>\n{ctx.get('architecture', '')}\n</architecture>"
     )
@@ -612,6 +629,15 @@ def _execute_run(
             raise RunFailed("There are no tasks to build. Design the architecture first.")
         bench = Workbench(session, run, sandbox, budgets)
         context = run_context(run.context, bench.stack)
+        if added := bench.add_design_system():
+            log_event(
+                session,
+                run,
+                "file",
+                "Added the design system",
+                "Starter design tokens and base styles: " + ", ".join(added),
+            )
+        starter = set(bench.stack.design_files())
         log_event(
             session,
             run,
@@ -639,7 +665,7 @@ def _execute_run(
                     "stack": bench.stack.key,
                     "stack_pack": bench.stack.pin,
                     "app": run.context.get("app"),
-                    "setup": _is_setup(task, index, len(bench.files)),
+                    "setup": _is_setup(task, index, len(set(bench.files) - starter)),
                 },
             )
             bench.tests_passed = False

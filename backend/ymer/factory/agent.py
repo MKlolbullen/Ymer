@@ -98,6 +98,9 @@ How to work on a task:
 - Look at the existing files first; keep to the layout and the code already there.
 - Write small, plain, readable code and a test for what you add. Every task ends with the
   whole test suite passing.
+- When the app has a user interface, its design is part of the product: follow the
+  design guide, build every screen from the app's design system, and finish each screen's
+  loading, empty and error states.
 - Only build what the current task asks for. Later tasks are listed so you can leave room
   for them, not so you do them now.
 - When the tests pass, call finish_task with outcome "done". If the task cannot be done

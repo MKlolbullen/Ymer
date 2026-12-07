@@ -88,6 +88,22 @@
         "args": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 100 } }
       }
     },
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["system", "guide", "starter", "tokens"],
+      "description": "For stacks with a user interface: the design rules the build agent follows, the starter design system added to the app before its first task, and the file whose colour tokens the design check measures for contrast.",
+      "properties": {
+        "system": { "enum": ["web", "native"], "description": "web: CSS custom properties (--color-...). native: a theme module with light and dark palettes." },
+        "guide": { "type": "string", "description": "Pack file with the design guide, given to the build agent (at most 8000 characters)." },
+        "starter": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "App path -> pack file, added to the app before the first task unless the app has that file."
+        },
+        "tokens": { "type": "string", "description": "The starter app path holding the colour tokens." }
+      }
+    },
     "reference": {
       "type": "string",
       "description": "Folder with a small app that passes the pack's checks. {{app}} is replaced with the app's name."

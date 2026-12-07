@@ -6,7 +6,7 @@ import { Icon, type LucideIcon } from "@/components/icons";
 import { inputClass, MenuItem, Popover } from "@/components/Popover";
 import { ApiError } from "@/lib/api";
 
-import { assist, textToContent, useAiStatus, type AssistAction } from "./api";
+import { assist, textToContent, useAiStatus, useAskSettings, type AssistAction } from "./api";
 
 type Range = { from: number; to: number; text: string };
 type Request = { action: AssistAction; instruction?: string };
@@ -46,6 +46,8 @@ export function AssistMenu({
   canEdit: boolean;
 }) {
   const status = useAiStatus();
+  const settings = useAskSettings();
+  const [localProvider, setLocalProvider] = useState("");
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [range, setRange] = useState<Range | null>(null);
@@ -73,7 +75,7 @@ export function AssistMenu({
     setError(null);
     setResult(null);
     try {
-      const out = await assist(workspaceId, pageId, { ...req, text: range?.text ?? "" });
+      const out = await assist(workspaceId, pageId, { ...req, text: range?.text ?? "", ...(localProvider ? { local_provider_id: localProvider } : {}) });
       setResult({ text: out.text, demo: out.demo });
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "The AI request failed.");
@@ -131,6 +133,12 @@ export function AssistMenu({
                     ? "Select text to rewrite it, or summarize the whole page."
                     : "Summarize the whole page."}
               </p>
+              {!!settings.data?.local_providers?.length && <label className="block px-2 py-1 text-xs">Model
+                <select value={localProvider} onChange={(e) => setLocalProvider(e.target.value)} className={inputClass}>
+                  <option value="">Account default</option>
+                  {settings.data.local_providers.map((entry) => <option key={entry.id} value={entry.id}>Local: {entry.label}</option>)}
+                </select>
+              </label>}
               {range && canEdit ? (
                 <>
                   {ACTIONS.map((a) => (

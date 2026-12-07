@@ -47,16 +47,23 @@ def task_files(
 ) -> dict[str, str]:
     """``pack`` is the run's pinned pack; without it, the newest pack of ``stack``."""
     name = slug(title)
+    own = pack if pack is not None and pack.key == stack else STACKS.get(stack)
+    # Packs with a design system get it before the first task; link it only then.
+    theme = '  <link rel="stylesheet" href="theme.css">\n' if own and own.design else ""
     if stack == "static-web":
         if setup:
             return {
                 "index.html": (
                     '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n'
-                    f'  <title>{app}</title>\n  <link rel="stylesheet" href="styles.css">\n'
-                    '</head>\n<body>\n  <main id="app"></main>\n'
+                    '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+                    f"  <title>{escape(app)}</title>\n{theme}"
+                    '  <link rel="stylesheet" href="styles.css">\n'
+                    '</head>\n<body>\n  <main class="app-main container container-narrow">\n'
+                    f'    <h1>{escape(app)}</h1>\n    <div id="app" class="card"></div>\n'
+                    "  </main>\n"
                     '  <script type="module" src="src/main.mjs"></script>\n</body>\n</html>\n'
                 ),
-                "styles.css": "body { font-family: system-ui, sans-serif; margin: 2rem; }\n",
+                "styles.css": "/* The app's own styles, built from the tokens in theme.css. */\n",
                 "src/main.mjs": f"document.querySelector('#app').textContent = {app!r};\n",
                 "tests/setup.test.mjs": (
                     "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n"
@@ -213,11 +220,16 @@ def task_files(
             ),
             "frontend/index.html": (
                 f'<!doctype html>\n<html lang="en">\n<head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
                 f"<title>{escape(app)}</title></head>\n<body>\n<h1>{escape(app)}</h1>\n"
                 '<p id="status">Checking the API...</p>\n<script>\n'
                 "fetch('/api/health').then((r) => r.json()).then((d) => {\n"
                 "  document.getElementById('status').textContent = 'API: ' + d.status;\n"
                 "});\n</script>\n</body>\n</html>\n"
+            ),
+            "frontend/src/main.tsx": (
+                ("import './theme.css';\n" if theme else "")
+                + "import App from './App';\n\nexport default App;\n"
             ),
             "frontend/src/App.tsx": (
                 f"export default function App() {{\n  return <h1>{app}</h1>;\n}}\n"

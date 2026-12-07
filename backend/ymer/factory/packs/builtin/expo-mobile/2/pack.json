@@ -1,0 +1,74 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "expo-mobile",
+  "version": 2,
+  "status": "experimental",
+  "name": "Mobile app (Expo, React Native)",
+  "summary": "An Android and iOS app from one TypeScript code base, with Expo and React Native.",
+  "good_for": "Phone apps: lists, forms, simple tracking and companion apps that people carry with them.",
+  "languages": "TypeScript, React Native 0.88, Expo SDK 58, Jest with jest-expo",
+  "kind": "mobile",
+  "platforms": [
+    "android",
+    "ios"
+  ],
+  "test_command": "npm test (Jest with jest-expo)",
+  "delivers": "An Expo project, with CI that type checks, tests and builds an Android APK (and an iOS simulator build on request)",
+  "layout": "package.json (main index.ts, jest preset jest-expo) and app.json (expo.name, expo.slug, expo.android.package and expo.ios.bundleIdentifier). index.ts registers App with registerRootComponent; App.tsx is the root component; screens and components in src/screens/ and src/components/ (.tsx, React Native core components only: View, Text, Pressable, TextInput, FlatList, ScrollView, StyleSheet); app logic as plain TypeScript in src/lib/ with no React Native imports. Tests in __tests__/*.test.ts(x): logic tests import from ../src/lib, screen tests use @testing-library/react-native (await render(...), screen.getByRole, fireEvent). State with React hooks; no other npm packages (the build has no network): no navigation library, no AsyncStorage, no icons or images. src/theme.ts is the design system (palettes, spacing, radius, type, useTheme()); screens and components take every colour and size from it.",
+  "sandbox": {
+    "image": "ymer-factory/expo-mobile:1",
+    "test": "sh /opt/ymer/run-tests.sh"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "design": {
+    "system": "native",
+    "guide": "design/GUIDE.md",
+    "starter": {
+      "src/theme.ts": "design/theme.ts"
+    },
+    "tokens": "src/theme.ts"
+  },
+  "reference": "reference",
+  "feature": {
+    "src/lib/{{name}}.ts": "feature/feature.ts",
+    "__tests__/{{name}}.test.ts": "feature/feature.test.ts"
+  },
+  "components": [
+    {
+      "name": "Screens",
+      "kind": "ui",
+      "detail": "React Native screens and components for every feature."
+    },
+    {
+      "name": "App logic",
+      "kind": "library",
+      "detail": "The rules of the app in plain TypeScript, tested without a phone."
+    },
+    {
+      "name": "Local state",
+      "kind": "storage",
+      "detail": "React state for the session; nothing leaves the phone."
+    }
+  ],
+  "keywords": [
+    "mobile app",
+    "phone app",
+    "android",
+    "ios",
+    "iphone",
+    "ipad",
+    "react native",
+    "expo",
+    "smartphone"
+  ]
+}
