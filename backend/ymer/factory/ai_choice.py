@@ -85,7 +85,13 @@ def ai_json(project: FactoryProject) -> dict[str, Any]:
     by_id = {o["id"]: o for o in offered}
     user = current_user()
     personal = None
-    if user.ai_provider and get_ai().chat is not None:
+    if user.ai_local_provider_id and get_ai().chat is not None:
+        personal = by_id.get(user.ai_local_provider_id) or {
+            "id": user.ai_local_provider_id,
+            "label": "Your local model (no longer offered)",
+            "missing": True,
+        }
+    elif user.ai_provider and get_ai().chat is not None:
         profile = db_session.get(UserAiProfile, (user.id, user.ai_provider))
         if profile is not None:
             personal = {

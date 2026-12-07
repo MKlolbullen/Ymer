@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 
-import { aiKeys } from "@/ai/api";
+import { aiKeys, type LocalProvider } from "@/ai/api";
 import { api } from "@/lib/api";
 import { useSession } from "@/lib/auth";
 
@@ -18,6 +18,8 @@ type Settings = {
   active: Provider | null;
   profiles: Partial<Record<Provider, string>>;
   server_model: string | null;
+  local_provider_id?: string | null;
+  local_providers?: LocalProvider[];
 };
 
 const path = "/settings/ai";
@@ -34,7 +36,7 @@ export function AiSettingsPage() {
         <h1 className="text-2xl font-semibold tracking-tight">AI settings</h1>
         <p className={muted}>Choose the chat model you use across your workspaces.</p>
       </header>
-      {query.data ? <SettingsForm key={id} id={id} settings={query.data} /> : query.isError ? (
+      {query.data ? <><SettingsForm key={id} id={id} settings={query.data} /><LocalModels id={id} settings={query.data} /></> : query.isError ? (
         <p role="alert">Could not load your settings. <button className="underline" onClick={() => void query.refetch()}>Try again</button></p>
       ) : <p role="status">Loading settings…</p>}
     </section>
@@ -95,7 +97,7 @@ function SettingsForm({ id, settings }: { id: string; settings: Settings }) {
     <form onSubmit={submit} className="rounded-xl border border-zinc-200 p-5 dark:border-zinc-700 sm:p-6">
       <fieldset disabled={busy} className="space-y-5">
         <legend className="mb-3 font-semibold">Chat provider</legend>
-        <p className={muted}>Currently active · {settings.active ? providers[settings.active] : "Server default"}{activeModel && ` · ${activeModel}`}</p>
+        <p className={muted}>Currently active · {settings.local_provider_id ? "Local: " + (settings.local_providers?.find((p) => p.id === settings.local_provider_id)?.label ?? "Unavailable") : <>{settings.active ? providers[settings.active] : "Server default"}{activeModel && ` · ${activeModel}`}</>}</p>
         {!settings.server_model && <p className={muted}>The administrator has disabled chat on this server. You can still manage your saved keys.</p>}
         <label className="block text-sm font-medium">Provider
           <select className={field} value={provider} onChange={(e) => select(e.target.value as Selection)}>
@@ -129,4 +131,58 @@ function SettingsForm({ id, settings }: { id: string; settings: Settings }) {
       {error && <p className="mt-3 text-sm" role="alert">{error}</p>}
     </form>
   );
+}
+
+
+type Probe = { healthy: boolean; chat_ok: boolean; embed_ok: boolean | null; tool_calling: boolean | null; context_length: number | null; latency_ms: number; models: string[] };
+
+function LocalModels({ id, settings }: { id: string; settings: Settings }) {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [probes, setProbes] = useState<Record<string, Probe>>({});
+  const [error, setError] = useState("");
+  async function probe(entry: LocalProvider) {
+    setBusy(entry.id);
+    setError("");
+    try {
+      const result = await api<Probe>("/ai/providers/" + entry.id + "/probe", { method: "POST" });
+      setProbes((old) => ({ ...old, [entry.id]: result }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Local connection check failed.");
+    } finally { setBusy(null); }
+  }
+  async function select(entry: LocalProvider) {
+    setBusy(entry.id);
+    setError("");
+    try {
+      const data = await api<Settings>(path, { method: "PUT", json: { local_provider_id: entry.id } });
+      await qc.cancelQueries({ queryKey: settingsKey(id) });
+      qc.setQueryData(settingsKey(id), data);
+      void qc.invalidateQueries({ queryKey: aiKeys.status });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not select the local model.");
+    } finally { setBusy(null); }
+  }
+  return <section className="space-y-3 rounded-xl border border-zinc-200 p-5 dark:border-zinc-700">
+    <h2 className="font-semibold">Local models</h2>
+    <p className={muted}>Connect Ollama or vLLM through administrator-configured endpoints. Embeddings are shared installation settings, not account preferences.</p>
+    {!settings.local_providers?.length && <p className={muted}>No local endpoints configured. Ask the server administrator to add one in YMER_AI_MODELS.</p>}
+    {settings.local_providers?.map((entry) => {
+      const result = probes[entry.id];
+      return <div key={entry.id} className="space-y-2 rounded-lg border p-3 dark:border-zinc-700">
+        <p className="font-medium">{entry.label} <span className="text-xs text-zinc-500">Local</span></p>
+        <p className={muted}>{entry.model}{entry.embed_model && " · Embeddings: " + entry.embed_model}</p>
+        {result && <div role="status" className="text-sm space-y-1">
+          <p>{result.healthy ? "Connection passed" : "Connection incomplete"} · {result.latency_ms} ms total</p>
+          <p>Chat: {result.chat_ok ? "passed" : "failed"} · Tools: {result.tool_calling === null ? "unknown" : result.tool_calling ? "passed" : "failed"} · Embeddings: {result.embed_ok === null ? "not configured" : result.embed_ok ? "passed" : "failed"}</p>
+          {result.models.length > 0 && <p className="break-words text-xs">Discovered: {result.models.join(", ")}</p>}
+        </div>}
+        <div className="flex flex-wrap gap-3 text-sm">
+          <button type="button" disabled={busy !== null || !settings.server_model} onClick={() => void probe(entry)} className="rounded border px-3 py-1 disabled:opacity-50">{busy === entry.id ? "Working…" : "Test connection"}</button>
+          <button type="button" disabled={busy !== null || !settings.server_model || settings.local_provider_id === entry.id} onClick={() => void select(entry)} className="rounded border px-3 py-1 disabled:opacity-50">{settings.local_provider_id === entry.id ? "Account default" : "Set as default"}</button>
+        </div>
+      </div>;
+    })}
+    {error && <p role="alert" className="text-sm text-rose-600">{error}</p>}
+  </section>;
 }

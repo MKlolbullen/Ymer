@@ -10,7 +10,8 @@ from werkzeug.exceptions import NotFound, ServiceUnavailable
 
 from ymer import audit
 from ymer.ai import get_ai
-from ymer.ai.catalog import DEFAULT_ID, chat_for_entry, find
+from ymer.ai.catalog import DEFAULT_ID, LOCAL, catalog_for, chat_for_entry, find
+from ymer.ai.local import LocalProvider
 from ymer.api.ai import ai_endpoint
 from ymer.app import settings_for
 from ymer.auth import current_user, login_required
@@ -18,6 +19,41 @@ from ymer.factory.agent import check_tools
 from ymer.factory.ai_choice import options
 
 bp = Blueprint("ai_models", __name__, url_prefix="/ai/models")
+providers_bp = Blueprint("ai_providers", __name__, url_prefix="/ai/providers")
+
+
+@providers_bp.get("")
+@login_required
+def local_providers():
+    response = jsonify(providers=[
+        entry.public()
+        for entry in catalog_for(settings_for(current_app))
+        if entry.provider == LOCAL
+    ])
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@providers_bp.post("/<provider_id>/probe")
+@ai_endpoint
+def probe_provider(provider_id: str):
+    get_ai().require_chat()
+    settings = settings_for(current_app)
+    entry = find(settings, provider_id)
+    if entry is None or entry.provider != LOCAL:
+        raise NotFound("This server does not offer that local endpoint.")
+    chat = chat_for_entry(entry, settings)
+    assert isinstance(chat, LocalProvider)
+    result = chat.health_check(entry.embed_model)
+    audit.record(
+        "ai.local_probe",
+        actor=current_user(),
+        details={"provider_id": provider_id, "healthy": result["healthy"]},
+        commit=True,
+    )
+    response = jsonify(id=provider_id, **result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @bp.get("")

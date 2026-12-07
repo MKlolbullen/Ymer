@@ -85,10 +85,31 @@ def profile_chat(
     )
 
 
+def local_ai(provider_id: str) -> AiServices:
+    from ymer.ai.catalog import LOCAL, chat_for_entry, find
+
+    default = get_ai()
+    default.require_chat()
+    settings = settings_for(current_app)
+    entry = find(settings, provider_id)
+    if entry is None or entry.provider != LOCAL:
+        raise AiError("That local endpoint is no longer offered. Select another model.")
+    return AiServices(chat=chat_for_entry(entry, settings), embedder=default.embedder)
+
+
 def user_ai() -> AiServices:
     default = get_ai()
     user = current_user()
-    if default.chat is None or user.ai_provider is None:
+    if default.chat is None:
+        return default
+    if user.ai_local_provider_id:
+        if "personal_ai" not in g:
+            try:
+                g.personal_ai = local_ai(user.ai_local_provider_id)
+            except AiError as exc:
+                raise ServiceUnavailable(str(exc)) from exc
+        return g.personal_ai
+    if user.ai_provider is None:
         return default
     if "personal_ai" not in g:
         profile = db_session.get(UserAiProfile, (user.id, user.ai_provider))

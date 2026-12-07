@@ -18,6 +18,7 @@ from flask import Flask, current_app
 from werkzeug.exceptions import ServiceUnavailable
 
 from ymer.ai.fake import FakeChat, HashEmbedder
+from ymer.ai.local import LocalEmbedder, LocalProvider
 from ymer.ai.providers import (
     AiError,
     AiRefused,
@@ -79,6 +80,15 @@ def build_services(settings: Settings) -> AiServices:
                 timeout=settings.ai_timeout,
                 fallbacks=settings.ai_fallbacks,
             )
+        case "local":
+            if not settings.ai_base_url:
+                raise RuntimeError("YMER_AI_PROVIDER=local needs YMER_AI_BASE_URL.")
+            chat = LocalProvider(
+                model=settings.ai_model,
+                base_url=settings.ai_base_url,
+                api_key=settings.ai_api_key,
+                timeout=settings.ai_timeout,
+            )
         case "openai":
             if not settings.ai_base_url:
                 raise RuntimeError("YMER_AI_PROVIDER=openai needs YMER_AI_BASE_URL.")
@@ -93,6 +103,28 @@ def build_services(settings: Settings) -> AiServices:
     match settings.ai_embedding_provider:
         case "fake":
             embedder = HashEmbedder(settings.ai_embedding_model)
+        case "local":
+            base_url = settings.ai_embedding_base_url or settings.ai_base_url
+            key = settings.ai_embedding_api_key or (
+                settings.ai_api_key if not settings.ai_embedding_base_url else None
+            )
+            model = settings.ai_embedding_model
+            if settings.ai_local_embedding_id:
+                import os
+
+                from ymer.ai.catalog import LOCAL, find
+
+                entry = find(settings, settings.ai_local_embedding_id)
+                if entry is None or entry.provider != LOCAL or not entry.embed_model:
+                    raise RuntimeError("Select a local catalog entry with embed_model.")
+                base_url = entry.base_url
+                model = entry.embed_model
+                key = os.environ.get(entry.api_key_env) if entry.api_key_env else None
+            if not base_url:
+                raise RuntimeError("Local embeddings need an inference endpoint.")
+            embedder = LocalEmbedder(
+                model=model, base_url=base_url, api_key=key, timeout=settings.ai_timeout
+            )
         case "openai":
             base_url = settings.ai_embedding_base_url or settings.ai_base_url
             if not base_url:

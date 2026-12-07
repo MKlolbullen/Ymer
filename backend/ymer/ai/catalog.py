@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from ymer.ai.local import LocalProvider, normalize_url
 from ymer.ai.providers import (
     ENDPOINTS,
     AiError,
@@ -41,7 +42,8 @@ from ymer.config import Settings
 
 DEFAULT_ID = "default"
 COMPATIBLE = "openai-compatible"
-PROVIDERS = (*ENDPOINTS, COMPATIBLE)
+LOCAL = "local"
+PROVIDERS = (*ENDPOINTS, COMPATIBLE, LOCAL)
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _ENV = re.compile(r"^[A-Z_][A-Z0-9_]{0,99}$")
 _FIELDS = {
@@ -53,6 +55,7 @@ _FIELDS = {
     "api_key_env",
     "effort",
     "max_output_tokens",
+    "embed_model",
 }
 PROVIDER_LABELS = {
     "anthropic": "Anthropic",
@@ -61,6 +64,7 @@ PROVIDER_LABELS = {
     "gemini": "Google Gemini",
     "venice": "Venice",
     COMPATIBLE: "OpenAI-compatible",
+    LOCAL: "Local",
     "fake": "Demo",
 }
 
@@ -79,6 +83,7 @@ class ModelEntry:
     api_key_env: str | None = None
     effort: str | None = None
     max_output_tokens: int | None = None
+    embed_model: str | None = None
 
     def public(self) -> dict[str, Any]:
         """What the browser may see: no key, no variable name, no internal URL."""
@@ -88,6 +93,7 @@ class ModelEntry:
             "provider": self.provider,
             "provider_label": PROVIDER_LABELS.get(self.provider, self.provider),
             "model": self.model,
+            **({"embed_model": self.embed_model} if self.provider == LOCAL else {}),
         }
 
 
@@ -113,7 +119,7 @@ def parse_catalog(raw: str | None, environ: dict[str, str] | None = None) -> lis
         for key in ("id", "provider", "model"):
             if not isinstance(item.get(key), str) or not item[key].strip():
                 raise CatalogError(f"{where} needs {key!r}.")
-        for key in ("label", "base_url", "api_key_env", "effort"):
+        for key in ("label", "base_url", "api_key_env", "effort", "embed_model"):
             if item.get(key) is not None and not isinstance(item[key], str):
                 raise CatalogError(f"{where}: {key!r} must be a string.")
         entry_id, provider = item["id"].strip(), item["provider"].strip()
@@ -128,14 +134,24 @@ def parse_catalog(raw: str | None, environ: dict[str, str] | None = None) -> lis
         if provider not in PROVIDERS:
             raise CatalogError(f"{where}: provider must be one of {', '.join(PROVIDERS)}.")
         base_url = (item.get("base_url") or "").strip().rstrip("/") or None
-        if provider == COMPATIBLE and not base_url:
-            raise CatalogError(f"{where}: an openai-compatible model needs base_url.")
+        if provider in (COMPATIBLE, LOCAL) and not base_url:
+            raise CatalogError(f"{where}: this model needs base_url.")
+        if provider == LOCAL:
+            try:
+                base_url = normalize_url(base_url or "")
+            except ValueError as exc:
+                raise CatalogError(f"{where}: invalid local inference URL.") from exc
+        embed_model = (item.get("embed_model") or "").strip() or None
+        if embed_model and (
+            provider != LOCAL or len(embed_model) > 200 or not embed_model.isprintable()
+        ):
+            raise CatalogError(f"{where}: embed_model requires a valid local model ID.")
         if base_url and not re.match(r"^https?://[^\s/]+", base_url):
             raise CatalogError(f"{where}: base_url must be an http(s) URL.")
         key_env = (item.get("api_key_env") or "").strip() or None
         if key_env is not None and not _ENV.match(key_env):
             raise CatalogError(f"{where}: api_key_env must be an environment variable name.")
-        if provider != COMPATIBLE and key_env is None:
+        if provider not in (COMPATIBLE, LOCAL) and key_env is None:
             raise CatalogError(f"{where}: a hosted provider needs api_key_env.")
         if key_env is not None and not environ.get(key_env):
             raise CatalogError(f"{where}: the environment variable {key_env} is not set.")
@@ -159,6 +175,7 @@ def parse_catalog(raw: str | None, environ: dict[str, str] | None = None) -> lis
                 api_key_env=key_env,
                 effort=(item.get("effort") or "").strip() or None,
                 max_output_tokens=limit,
+                embed_model=embed_model,
             )
         )
     return entries
@@ -186,6 +203,13 @@ def chat_for_entry(entry: ModelEntry, settings: Settings) -> ChatProvider:
             timeout=settings.ai_timeout,
             fallbacks=False,
             follow_redirects=False,
+        )
+    elif entry.provider == LOCAL:
+        chat = LocalProvider(
+            model=entry.model,
+            base_url=entry.base_url or "",
+            api_key=key,
+            timeout=settings.ai_timeout,
         )
     else:
         hosted = entry.provider != COMPATIBLE

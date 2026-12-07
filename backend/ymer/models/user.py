@@ -31,6 +31,7 @@ class User(TimestampMixin, Base):
     )
 
     ai_provider: Mapped[str | None] = mapped_column(String(20))
+    ai_local_provider_id: Mapped[str | None] = mapped_column(String(40))
 
     memberships: Mapped[list["WorkspaceMember"]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
