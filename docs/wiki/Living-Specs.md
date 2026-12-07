@@ -10,7 +10,8 @@ remains pending until an editor reviews it. Preview the actual Markdown or
 old/new title; optionally edit the title/content and add a review comment.
 Accept creates or renames the page; reject changes no page. The queue retains
 accepted and rejected records, including reviewer, source run and resulting
-page links when visible. The most recent 100 visible records per status are shown.
+page links when visible. Edited acceptance preserves both the original draft and
+reviewed payload. The most recent 100 visible records per status are shown.
 
 ## API
 

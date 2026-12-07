@@ -23,6 +23,7 @@ def upgrade() -> None:
         sa.Column("kind", sa.String(30), nullable=False),
         sa.Column("status", sa.String(20), nullable=False),
         sa.Column("payload", JSONB(), nullable=False),
+        sa.Column("reviewed_payload", JSONB(), nullable=True),
         sa.Column("expected_title", sa.String(500), nullable=True),
         sa.Column("actor_id", sa.UUID(), nullable=True),
         sa.Column("source_run_id", sa.UUID(), nullable=True),

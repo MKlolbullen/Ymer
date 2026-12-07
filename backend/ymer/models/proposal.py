@@ -42,6 +42,7 @@ class Proposal(TimestampMixin, Base):
     kind: Mapped[str] = mapped_column(String(30))
     status: Mapped[str] = mapped_column(String(20), default="pending")
     payload: Mapped[dict] = mapped_column(JSONB)
+    reviewed_payload: Mapped[dict | None] = mapped_column(JSONB)
     expected_title: Mapped[str | None] = mapped_column(String(500))
     actor_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")

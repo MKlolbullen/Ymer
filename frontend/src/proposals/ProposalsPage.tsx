@@ -13,7 +13,7 @@ type Kind = "create_page" | "create_database" | "rename_page";
 type Status = "pending" | "accepted" | "rejected";
 type Proposal = {
   id: string; kind: Kind; status: Status; anchor_page_id: string | null;
-  payload: { title: string; content_md: string }; expected_title: string | null;
+  payload: { title: string; content_md: string }; reviewed_payload: { title: string; content_md: string } | null; expected_title: string | null;
   source_run_id: string | null; result_page_id: string | null;
   review_note: string | null; created_at: string;
 };
@@ -109,6 +109,7 @@ function ReviewCard({ proposal, root, workspaceId, anchorTitle, onSaved }: { pro
       <div className="flex flex-wrap gap-2"><button className={primary} disabled={review.isPending || (editing && !title.trim())} onClick={() => review.mutate("accept")}>Accept{editing ? " edited draft" : ""}</button><button className={secondary} disabled={review.isPending} onClick={() => setEditing(!editing)}>{editing ? "Cancel edit" : "Edit before accepting"}</button><button className={secondary} disabled={review.isPending} onClick={() => review.mutate("reject")}>Reject</button></div>
     </>}
     {review.isError && <p role="alert" className="text-sm text-rose-600">{review.error.message}</p>}
+    {proposal.reviewed_payload && (proposal.reviewed_payload.title !== proposal.payload.title || proposal.reviewed_payload.content_md !== proposal.payload.content_md) && <div className="space-y-2 border-t pt-3"><p className="text-sm font-medium">Accepted revision: {proposal.reviewed_payload.title}</p>{proposal.reviewed_payload.content_md && <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded bg-zinc-100 p-3 text-sm dark:bg-zinc-900">{proposal.reviewed_payload.content_md}</pre>}</div>}
     {proposal.review_note && <p className="text-sm">Review: {proposal.review_note}</p>}
     {proposal.result_page_id && <Link className="text-sm underline" to={`/w/${workspaceId}/p/${proposal.result_page_id}`}>Open resulting page</Link>}
   </article>;

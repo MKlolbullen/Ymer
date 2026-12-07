@@ -226,8 +226,8 @@ def review_proposal(
                 index_document(session, page, state)
         mark_dirty(session, [page.id])
         proposal.result_page_id = page.id
-        # The accepted payload records the reviewed revision, not the unapproved draft.
-        proposal.payload = payload
+        # Preserve the original agent/human draft for provenance and call replay.
+        proposal.reviewed_payload = payload
     proposal.status = status
     proposal.reviewer_id = scope.user.id
     proposal.review_note = review.comment.strip() or None

@@ -26,6 +26,7 @@ def render(proposal: Proposal) -> dict:
         "status": proposal.status,
         "anchor_page_id": str(proposal.anchor_page_id) if proposal.anchor_page_id else None,
         "payload": proposal.payload,
+        "reviewed_payload": proposal.reviewed_payload,
         "expected_title": proposal.expected_title,
         "actor_id": str(proposal.actor_id) if proposal.actor_id else None,
         "source_run_id": str(proposal.source_run_id) if proposal.source_run_id else None,

@@ -63,6 +63,8 @@ def test_accept_edit_and_replay(app, db, client, actors):
     assert accepted.status_code == 200
     data = accepted.json["proposal"]
     assert data["status"] == "accepted"
+    assert data["payload"]["title"] == "Draft title"
+    assert data["reviewed_payload"]["title"] == "Reviewed"
     assert data["reviewer_id"] == str(owner.id)
     page_id = uuid.UUID(data["result_page_id"])
     page = db_session.get(Page, page_id)
