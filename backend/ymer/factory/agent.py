@@ -87,7 +87,14 @@ TOOLS: list[dict] = [
         ["outcome", "summary"],
     ),
 ]
-TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
+WORKSPACE_TOOL = _tool(
+    "propose_document",
+    "Propose a new Markdown document inside this Factory project for human review. "
+    "This does not create or edit a page until a person accepts it.",
+    {"title": {"type": "string"}, "content_md": {"type": "string"}},
+    ["title", "content_md"],
+)
+TOOLS_BY_NAME = {t["name"]: t for t in [*TOOLS, WORKSPACE_TOOL]}
 
 AGENT_SYSTEM = """You are the build stage of a software factory. You write a working app,
 one task at a time, following an approved brief and architecture. You work only through
@@ -174,7 +181,10 @@ class AgentSession(Protocol):
 class AnthropicAgent:
     """Tool use over the Messages API, one request per step, streamed."""
 
-    def __init__(self, provider: Any, *, system: str, context: str, first: str) -> None:
+    def __init__(
+        self, provider: Any, *, system: str, context: str, first: str,
+        workspace_tools: bool = False,
+    ) -> None:
         self.provider = provider
         # The run's context (brief, architecture) is the same for every task of a run,
         # so it sits in the system prompt behind a cache breakpoint.
@@ -183,7 +193,8 @@ class AnthropicAgent:
             {"type": "text", "text": context, "cache_control": {"type": "ephemeral"}},
         ]
         self.messages: list[dict] = [{"role": "user", "content": first}]
-        self.tools = [{**t, "eager_input_streaming": True} for t in TOOLS]
+        tools = [*TOOLS, WORKSPACE_TOOL] if workspace_tools else TOOLS
+        self.tools = [{**t, "eager_input_streaming": True} for t in tools]
         self.tools[-1] = {**self.tools[-1], "cache_control": {"type": "ephemeral"}}
 
     def step(self) -> AgentTurn:
@@ -267,7 +278,7 @@ CACHED_TOKEN_WEIGHT = 10
 DEFAULT_COMPATIBLE_OUTPUT = 16_000
 
 
-def function_tools() -> list[dict]:
+def function_tools(workspace_tools: bool = False) -> list[dict]:
     """The build tools in the Chat Completions ``tools`` format."""
     return [
         {
@@ -278,7 +289,7 @@ def function_tools() -> list[dict]:
                 "parameters": t["input_schema"],
             },
         }
-        for t in TOOLS
+        for t in ([*TOOLS, WORKSPACE_TOOL] if workspace_tools else TOOLS)
     ]
 
 
@@ -297,7 +308,8 @@ class ChatCompletionsAgent:
     """
 
     def __init__(
-        self, provider: OpenAICompatibleProvider, *, system: str, context: str, first: str
+        self, provider: OpenAICompatibleProvider, *, system: str, context: str, first: str,
+        workspace_tools: bool = False,
     ) -> None:
         self.provider = provider
         # The context sits at the start of the system message, which stays the same for
@@ -306,7 +318,7 @@ class ChatCompletionsAgent:
             {"role": "system", "content": f"{system}\n\n{context}"},
             {"role": "user", "content": first},
         ]
-        self.tools = function_tools()
+        self.tools = function_tools(workspace_tools)
         self.max_tokens = getattr(provider, "max_output_tokens", None) or (
             32_000 if provider.hosted else DEFAULT_COMPATIBLE_OUTPUT
         )
@@ -400,13 +412,18 @@ class ChatCompletionsAgent:
 
 
 def start_session(
-    chat: ChatProvider, *, context: str, first: str, script: dict[str, Any]
+    chat: ChatProvider, *, context: str, first: str, script: dict[str, Any],
+    workspace_tools: bool = False,
 ) -> AgentSession:
     """A conversation for one task. ``script`` drives the fake provider only."""
     if chat.name == "anthropic":
-        return AnthropicAgent(chat, system=AGENT_SYSTEM, context=context, first=first)
+        return AnthropicAgent(
+            chat, system=AGENT_SYSTEM, context=context, first=first, workspace_tools=workspace_tools
+        )
     if isinstance(chat, OpenAICompatibleProvider):
-        return ChatCompletionsAgent(chat, system=AGENT_SYSTEM, context=context, first=first)
+        return ChatCompletionsAgent(
+            chat, system=AGENT_SYSTEM, context=context, first=first, workspace_tools=workspace_tools
+        )
     if chat.name == "fake":
         from ymer.factory.fake_agent import FakeAgent
 

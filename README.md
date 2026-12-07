@@ -167,6 +167,8 @@ brought over is listed when the import finishes.
 
 ### AI layer
 
+**Local AI:** administrators can register named Ollama/vLLM OpenAI-compatible endpoints in `YMER_AI_MODELS` with `provider: "local"`. Accounts choose them in AI settings, probe chat/embedding/tool calling, or override the model in Ask AI and writing assist. Factory roles use the same catalog; embeddings remain server-wide, with explicit failure rather than cloud fallback. See [Local AI wiki](docs/wiki/Local-AI.md).
+
 Open **AI settings** beside your account name in the workspace sidebar. Choose Anthropic,
 OpenAI, xAI, Gemini or Venice.ai, enter the exact chat model ID available to your account,
 and save your API key. Your choice follows you across workspaces. Each provider remembers its
@@ -180,7 +182,7 @@ Factory worker. Otherwise Ymer derives the key from `YMER_SECRET_KEY` (minimum 3
 Back up the secret separately from the database. Changing it requires users to re-enter their keys.
 Existing installations need the database migration (`make migrate`). Embeddings use the server
 configuration. Setting `YMER_AI_PROVIDER=off` disables chat for everyone. Factory code builds
-support Anthropic and the server demo. Structured generation requires a compatible model.
+support Anthropic, compatible function-calling providers (including configured local models), and the server demo. Structured generation requires a compatible model.
 
 | Feature | What you get |
 |---|---|
@@ -526,6 +528,14 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 .github/     Release workflow: a v<version> tag builds and drafts a GitHub release (see CHANGELOG.md)
 ```
 
+## Living specifications and agent proposals
+
+The workspace **Proposals** queue lets editors draft documents, databases and title changes without applying them. Reviewers can inspect Markdown or the old/new title, edit the draft, accept or reject. Accepted changes are audited; Factory can optionally submit document proposals inside its own project (`YMER_FACTORY_WORKSPACE_PROPOSALS=true`). No agent may directly modify live document content. See [Living Specs wiki](docs/wiki/Living-Specs.md).
+
+## Documentation wiki
+
+The versioned [documentation wiki](docs/wiki/Home.md) covers the existing workspace, local AI, Factory and proposal workflows. The original screenshots and logo assets remain in `docs/assets/`.
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -549,6 +559,10 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 | **R. Beta release** | One version for every package, Docker images on GHCR, a Compose bundle with `ymerctl`, a `.deb` with a systemd service, a Windows installer, a desktop client for Windows, macOS and Linux, all built and drafted as a GitHub release from a version tag | ✅ Done |
 | **N. Native phone apps** | iOS and Android apps (Tauri) that bundle the web app and reach the server through a local relay, so they start and edit offline; Android built and signed in CI, iOS opt-in on macOS | ✅ Done |
 | **5. Polish** | Exports, presence, public snapshots, row notes, live databases, personal dashboard, AI and Factory workbench | Release acceptance in progress — see [1.0 release candidate checklist](docs/engineering/release-candidate.md) |
+| **LA-01. Local AI** | Named local inference, account selection, probes, shared embeddings, Factory model catalog | Implemented; live endpoint verification pending |
+| **LS-01. Living Specs** | Durable human-reviewed document/database creation and title changes, optional Factory proposal tool | Initial implementation; CI and runtime verification pending |
+| **LS-02 / SM-01** | Lineage graph, page-scoped shared memory and permission-aware context | Planned |
+| **CB-01 / CB-02** | Versioned interactive blocks and isolated Factory embeds | Planned |
 
 ### Data model
 

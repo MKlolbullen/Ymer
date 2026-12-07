@@ -64,3 +64,14 @@ requires source-window binding rather than trusting "null" origin. Default deny
 network and unsupported methods; explicit read-only SDK. Release path traversal,
 navigation, cross-embed confused deputy, revocation and malicious content tests.
 Feature flags default off until isolation and compatibility gates pass.
+
+
+## LS-01 implementation checkpoint
+
+Migration 0026 and the Proposals queue implement create_page, create_database
+(empty default schema) and rename_page with stale-title checks. The optional
+Factory propose_document tool is bound to the initiating actor and project,
+with run/call deduplication and a bounded queue. Existing live-document body
+updates are explicitly deferred until the collaboration authority can apply
+safe versioned patches. Source run and result page are durable provenance
+references, not yet the general LS-02 lineage graph.

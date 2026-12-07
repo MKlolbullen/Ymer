@@ -96,6 +96,9 @@ export function AppShell({ workspace, workspaces, header, searchOpen, setSearchO
         <NavLink end to={`/w/${workspace.id}`} className={navClass} onClick={() => setMenuOpen(false)}>
           <Icon icon={House} /> Home
         </NavLink>
+        <NavLink to={`/w/${workspace.id}/proposals`} className={navClass} onClick={() => setMenuOpen(false)}>
+          <Icon icon={Inbox} /> Proposals
+        </NavLink>
         <button
           onClick={() => {
             setMenuOpen(false);

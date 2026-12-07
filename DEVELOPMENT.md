@@ -1270,3 +1270,26 @@ then ai-worker after changing the embedding configuration. Local vector spaces
 are distinguished by endpoint and model; if weights change behind the same
 endpoint/model, use a new model ID and reindex. The local adapter uses no HTTP
 proxy/redirect or automatic retry; model capability probes use synthetic input.
+
+
+### Living Specs LS-01 — proposal-only workspace tools
+
+Migration 0026 adds a durable review queue. Workspace editors (or guests with
+editor access to the selected parent/target) can submit typed proposals for new
+documents, empty databases and page-title changes. Review checks both the current
+reviewer and initiating actor. Proposal acceptance locks the proposal and
+applies a single transaction; duplicate acceptance does not create another page.
+Rename proposals record the original title and reject stale edits. Existing
+document bodies are never replaced out of band from Yjs.
+
+Set YMER_FACTORY_WORKSPACE_PROPOSALS=true on API/Factory workers to expose
+propose_document to real build agents. The worker binds the source run and actor
+itself and can only propose documents directly inside its Factory page; proposal
+and audit are persisted by the fenced worker transaction. Replays of the same
+call ID are deduplicated and a run is capped at 20 proposals. The demo agent does
+not generate these calls. The review queue checks current permissions and is
+excluded from offline disk caches. No direct-write mode is implemented.
+
+See [Living Specs](docs/wiki/Living-Specs.md) for user and API details. Full
+lineage edges, shared memory, database row changes, mind-map/link tools and
+live-document patches remain future increments.

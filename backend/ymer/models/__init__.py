@@ -43,6 +43,7 @@ from ymer.models.portal import (
     CustomerStatus,
     IntakePortal,
 )
+from ymer.models.proposal import Proposal
 from ymer.models.role import Role
 from ymer.models.user import User
 from ymer.models.workspace import Workspace, WorkspaceMember
@@ -91,6 +92,7 @@ __all__ = [
     "PersonalPage",
     "LIVE_PAGE_TYPES",
     "PropertyType",
+    "Proposal",
     "PreviewStatus",
     "QuestionStatus",
     "Role",

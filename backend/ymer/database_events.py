@@ -10,7 +10,7 @@ from flask import current_app
 from ymer.app import settings_for
 
 log = logging.getLogger(__name__)
-_MUTATION_GROUPS = {"databases", "pages", "templates", "files", "workspaces"}
+_MUTATION_GROUPS = {"databases", "pages", "templates", "files", "workspaces", "proposals"}
 
 
 def workspace_change(endpoint: str | None, method: str, args: dict | None) -> uuid.UUID | None:
