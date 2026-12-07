@@ -34,9 +34,7 @@ def test_lineage_from_agent_proposal_and_release(app, db, client):
     project = FactoryProject(page_id=factory.id)
     db_session.add(project)
     db_session.flush()
-    run = FactoryRun(
-        factory_id=factory.id, started_by_id=editor.id, status=RunStatus.PASSED.value
-    )
+    run = FactoryRun(factory_id=factory.id, started_by_id=editor.id, status=RunStatus.PASSED.value)
     db_session.add(run)
     db_session.flush()
     record_passed_run(db_session, run)
@@ -49,9 +47,7 @@ def test_lineage_from_agent_proposal_and_release(app, db, client):
     db_session.commit()
     run_id, release_id, proposal_id = str(run.id), str(release.id), str(proposal.id)
     path = f"/api/workspaces/{ws.id}"
-    accepted = client.post(
-        f"{path}/proposals/{proposal_id}/accept", headers=owner.headers, json={}
-    )
+    accepted = client.post(f"{path}/proposals/{proposal_id}/accept", headers=owner.headers, json={})
     assert accepted.status_code == 200
     page_id = accepted.json["proposal"]["result_page_id"]
 
