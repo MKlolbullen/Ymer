@@ -39,6 +39,10 @@ from ymer.factory.budget import remaining
 from ymer.factory.build import DONE, log_event, read_tasks
 from ymer.factory.changes import append_tasks, next_number
 from ymer.factory.ci_scripts import STEPS, ci_files, step_command
+from ymer.factory.container import STEP as CONTAINER_STEP
+from ymer.factory.container import check_container
+from ymer.factory.design import STEP as DESIGN_STEP
+from ymer.factory.design import check_design
 from ymer.factory.lease import (
     DEFAULT_LEASE_SECONDS,
     LeaseLost,
@@ -47,11 +51,6 @@ from ymer.factory.lease import (
     holding,
     take_lease,
 )
-from ymer.factory.container import STEP as CONTAINER_STEP
-from ymer.factory.container import check_container
-from ymer.factory.design import STEP as DESIGN_STEP
-from ymer.factory.design import check_design
-from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
 from ymer.factory.packs import PackError, pack_for
 from ymer.factory.releases import current_files, recorded_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
@@ -205,11 +204,18 @@ def execute_ci(
     with executing_here(FactoryCiRun, ci_id) as mine:
         if not mine:
             return None  # another thread of this process is running them already
-        return _claim_and_execute_ci(session, ci_id, sandbox=sandbox, settings=settings)
+        return _claim_and_execute_ci(
+            session, ci_id, sandbox=sandbox, settings=settings, apphost=apphost
+        )
 
 
 def _claim_and_execute_ci(
-    session: Session, ci_id: uuid.UUID, *, sandbox: Sandbox | None, settings: Settings
+    session: Session,
+    ci_id: uuid.UUID,
+    *,
+    sandbox: Sandbox | None,
+    settings: Settings,
+    apphost: AppHost | None,
 ) -> uuid.UUID | None:
     ci = session.get(FactoryCiRun, ci_id, populate_existing=True)
     if ci is None or ci.status not in ACTIVE_CI:
