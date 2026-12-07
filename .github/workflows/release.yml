@@ -615,31 +615,51 @@ jobs:
           build || { echo "::warning::Android build failed, retrying once in 60 s"; sleep 60; build; }
       - name: Check and collect the packages
         run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
           mkdir -p dist
           out=desktop/src-tauri/gen/android/app/build/outputs
           apk=$(find "$out/apk" -type f -name '*-release.apk' -print -quit)
           aab=$(find "$out/bundle" -type f -name '*-release.aab' -print -quit)
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
-          test -n "$apk"
-          test -n "$aab"
-          test -n "$tools"
-          set -euo pipefail
-          expected="$(cat "$RUNNER_TEMP/android-cert.sha256")"
-          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
-          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-signers.txt"
-          # Exactly one signing identity, matching the keystore used for this run.
-          test "$(grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signers.txt")" -eq 1
-          grep -Fqx "Signer #1 certificate SHA-256 digest: $expected" "$RUNNER_TEMP/apk-signers.txt"
-          LC_ALL=C jarsigner -verify "$aab" > "$RUNNER_TEMP/aab-verification.txt"
-          grep -Fxq 'jar verified.' "$RUNNER_TEMP/aab-verification.txt"
-          aab_cert="$(keytool -printcert -rfc -jarfile "$aab" | openssl x509 -outform DER | sha256sum | cut -d' ' -f1)"
-          test "$aab_cert" = "$expected"
+          [[ -n "$apk" && -n "$aab" ]] || fail "Could not locate both release packages."
+          [[ -x "$tools/apksigner" && -x "$tools/aapt2" ]] || fail "Android SDK Build Tools are incomplete."
+          expected="$(cat "$RUNNER_TEMP/android-cert.sha256")" || fail "Expected signing certificate digest file is missing."
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "Expected signing certificate digest is invalid."
+
+          echo "Checking APK signature."
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-signers.txt" ||
+            fail "apksigner could not verify the APK signature."
+          # The signer label depends on the Build Tools version: older apksigner prints
+          # "Signer #1 certificate SHA-256 digest: <hex>", Build Tools 37 prints one line
+          # per scheme such as "V3.0 Signer: certificate SHA-256 digest: <hex>". Read
+          # every signer digest whatever the label (source stamps are not signers).
+          apk_certs="$({ grep -v '^Source Stamp' "$RUNNER_TEMP/apk-signers.txt" || true; } |
+            sed -nE 's/^.*[Ss]igner.* certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' | sort -u)"
+          apk_cert_count="$(printf '%s' "$apk_certs" | grep -c . || true)"
+          if [[ "$apk_cert_count" != 1 ]]; then
+            echo "apksigner reported:"; grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signers.txt" || true
+            fail "Expected exactly one APK signing certificate; found $apk_cert_count."
+          fi
+          [[ "$apk_certs" == "$expected" ]] ||
+            fail "APK signer certificate $apk_certs does not match the configured certificate $expected."
+
+          echo "Checking AAB signature."
+          LC_ALL=C jarsigner -verify "$aab" > "$RUNNER_TEMP/aab-verification.txt" ||
+            fail "jarsigner could not verify the AAB signature."
+          grep -Fxq 'jar verified.' "$RUNNER_TEMP/aab-verification.txt" ||
+            fail "jarsigner did not confirm a verified signed AAB."
+          aab_cert="$(keytool -printcert -rfc -jarfile "$aab" | openssl x509 -outform DER | sha256sum | cut -d' ' -f1)" ||
+            fail "Could not extract the AAB signing certificate."
+          [[ "$aab_cert" == "$expected" ]] || fail "AAB signer certificate does not match the configured certificate."
           echo "APK and AAB signatures verified against the configured certificate."
-          "$tools/aapt2" dump badging "$apk" > badging.txt
+
+          echo "Checking APK package ID and version code."
+          "$tools/aapt2" dump badging "$apk" > badging.txt || fail "aapt2 could not read APK metadata."
           head -n3 badging.txt
-          grep -q "package: name='app.ymer.mobile'" badging.txt
-          code=$(python3 scripts/version.py android-code)
-          grep -q "versionCode='$code'" badging.txt
+          grep -q "package: name='app.ymer.mobile'" badging.txt || fail "APK package ID is not app.ymer.mobile."
+          code=$(python3 scripts/version.py android-code) || fail "Could not calculate the expected Android version code."
+          grep -q "versionCode='$code'" badging.txt || fail "APK version code does not match expected value $code."
           cp "$apk" "dist/Ymer-Android-$VERSION.apk"
           cp "$aab" "dist/Ymer-Android-$VERSION.aab"
           ls -l dist
