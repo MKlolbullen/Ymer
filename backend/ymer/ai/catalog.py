@@ -18,6 +18,8 @@ The server's default chat model (``YMER_AI_PROVIDER``) is always offered as ``de
 - ``api_key_env`` names the environment variable that holds the key. The key itself never
   sits in the list, in the database or in any answer to the browser. A hosted provider
   needs one, and a missing variable stops the server at start, not a build hours later.
+- ``local`` is a first-class administrator-configured inference endpoint using the
+  OpenAI-compatible API. Optional ``embed_model`` names a model for the shared index.
 - ``effort`` (Claude only) and ``max_output_tokens`` (per model reply) are optional.
 
 Builds need a model that calls tools; ``POST /api/ai/models/<id>/check`` asks the model

@@ -106,7 +106,9 @@ def build_services(settings: Settings) -> AiServices:
         case "local":
             base_url = settings.ai_embedding_base_url or settings.ai_base_url
             key = settings.ai_embedding_api_key or (
-                settings.ai_api_key if not settings.ai_embedding_base_url else None
+                settings.ai_api_key
+                if settings.ai_provider == "local" and not settings.ai_embedding_base_url
+                else None
             )
             model = settings.ai_embedding_model
             if settings.ai_local_embedding_id:

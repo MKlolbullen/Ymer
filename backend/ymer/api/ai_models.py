@@ -25,11 +25,13 @@ providers_bp = Blueprint("ai_providers", __name__, url_prefix="/ai/providers")
 @providers_bp.get("")
 @login_required
 def local_providers():
-    response = jsonify(providers=[
-        entry.public()
-        for entry in catalog_for(settings_for(current_app))
-        if entry.provider == LOCAL
-    ])
+    response = jsonify(
+        providers=[
+            entry.public()
+            for entry in catalog_for(settings_for(current_app))
+            if entry.provider == LOCAL
+        ]
+    )
     response.headers["Cache-Control"] = "no-store"
     return response
 

@@ -10,6 +10,7 @@ import math
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -82,9 +83,7 @@ def request_json(
 class LocalProvider(OpenAICompatibleProvider):
     """Reuse the chat/structured output and Factory tool-call contract."""
 
-    def __init__(
-        self, *, model: str, base_url: str, api_key: str | None, timeout: float
-    ) -> None:
+    def __init__(self, *, model: str, base_url: str, api_key: str | None, timeout: float) -> None:
         super().__init__(
             name="local",
             model=model,
@@ -104,24 +103,29 @@ class LocalProvider(OpenAICompatibleProvider):
         )
 
     def list_models(self) -> list[str]:
-        data = request_json(
-            self.base_url, "/models", self.api_key, min(self.timeout, 5)
-        )
+        data = request_json(self.base_url, "/models", self.api_key, min(self.timeout, 5))
         items = data.get("data")
         if not isinstance(items, list):
             raise AiError("Local model catalog returned an invalid response.")
-        return sorted({
-            item["id"]
-            for item in items[:1000]
-            if isinstance(item, dict)
-            and isinstance(item.get("id"), str)
-            and 0 < len(item["id"]) <= 200
-            and item["id"].isprintable()
-        })
+        return sorted(
+            {
+                item["id"]
+                for item in items[:1000]
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and 0 < len(item["id"]) <= 200
+                and item["id"].isprintable()
+            }
+        )
+
+    def supports_tools(self) -> bool:
+        """A real synthetic function-call test, not a model-name heuristic."""
+        from ymer.factory.agent import check_tools
+
+        return bool(check_tools(self)["ok"])
 
     def health_check(self, embedding_model: str | None = None) -> dict:
         from ymer.ai.providers import ChatRequest
-        from ymer.factory.agent import check_tools
 
         started = time.monotonic()
         result: dict[str, Any] = {
@@ -134,31 +138,37 @@ class LocalProvider(OpenAICompatibleProvider):
         }
         # Limit the interactive probe independently of long-running generation.
         probe = LocalProvider(
-            model=self.model, base_url=self.base_url, api_key=self.api_key,
+            model=self.model,
+            base_url=self.base_url,
+            api_key=self.api_key,
             timeout=min(self.timeout, 10),
         )
-        try:
+        # Some compatible gateways do not implement model enumeration.
+        with suppress(AiError):
             result["models"] = probe.list_models()
-        except AiError:
-            pass  # Some compatible gateways do not implement model enumeration.
         try:
-            answer = probe.complete(ChatRequest(
-                task="probe", system="Reply with OK.",
-                messages=[{"role": "user", "content": "Connection check"}],
-                max_tokens=16,
-            ))
-            result["chat_ok"] = bool(answer.strip())
+            answer = probe.complete(
+                ChatRequest(
+                    task="probe",
+                    system="Reply with OK.",
+                    messages=[{"role": "user", "content": "Connection check"}],
+                    max_tokens=16,
+                )
+            )
+            result["chat_ok"] = isinstance(answer, str) and bool(answer.strip())
         except AiError:
             pass
         if result["chat_ok"]:
             try:
-                result["tool_calling"] = bool(check_tools(probe)["ok"])
+                result["tool_calling"] = probe.supports_tools()
             except (AiError, KeyError, TypeError, ValueError):
                 result["tool_calling"] = False
         if embedding_model:
             try:
                 LocalEmbedder(
-                    model=embedding_model, base_url=self.base_url, api_key=self.api_key,
+                    model=embedding_model,
+                    base_url=self.base_url,
+                    api_key=self.api_key,
                     timeout=probe.timeout,
                 ).embed(["Ymer connection check"])
                 result["embed_ok"] = True
@@ -172,9 +182,7 @@ class LocalProvider(OpenAICompatibleProvider):
 class LocalEmbedder:
     name = "local"
 
-    def __init__(
-        self, *, model: str, base_url: str, api_key: str | None, timeout: float
-    ) -> None:
+    def __init__(self, *, model: str, base_url: str, api_key: str | None, timeout: float) -> None:
         self.remote_model = model
         self.base_url = normalize_url(base_url)
         self.api_key = api_key
@@ -188,7 +196,10 @@ class LocalEmbedder:
         if not texts:
             return []
         data = request_json(
-            self.base_url, "/embeddings", self.api_key, self.timeout,
+            self.base_url,
+            "/embeddings",
+            self.api_key,
+            self.timeout,
             {"model": self.remote_model, "input": texts},
         )
         try:
