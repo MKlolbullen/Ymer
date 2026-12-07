@@ -630,10 +630,19 @@ jobs:
           echo "Checking APK signature."
           "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-signers.txt" ||
             fail "apksigner could not verify the APK signature."
-          apk_cert_count="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ { n++ } END { print n+0 }' "$RUNNER_TEMP/apk-signers.txt")"
-          [[ "$apk_cert_count" == 1 ]] || fail "Expected exactly one APK signer digest; found $apk_cert_count."
-          grep -Fqx "Signer #1 certificate SHA-256 digest: $expected" "$RUNNER_TEMP/apk-signers.txt" ||
-            fail "APK signer certificate does not match the configured certificate."
+          # The signer label depends on the Build Tools version: older apksigner prints
+          # "Signer #1 certificate SHA-256 digest: <hex>", Build Tools 37 prints one line
+          # per scheme such as "V3.0 Signer: certificate SHA-256 digest: <hex>". Read
+          # every signer digest whatever the label (source stamps are not signers).
+          apk_certs="$({ grep -v '^Source Stamp' "$RUNNER_TEMP/apk-signers.txt" || true; } |
+            sed -nE 's/^.*[Ss]igner.* certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' | sort -u)"
+          apk_cert_count="$(printf '%s' "$apk_certs" | grep -c . || true)"
+          if [[ "$apk_cert_count" != 1 ]]; then
+            echo "apksigner reported:"; grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signers.txt" || true
+            fail "Expected exactly one APK signing certificate; found $apk_cert_count."
+          fi
+          [[ "$apk_certs" == "$expected" ]] ||
+            fail "APK signer certificate $apk_certs does not match the configured certificate $expected."
 
           echo "Checking AAB signature."
           LC_ALL=C jarsigner -verify "$aab" > "$RUNNER_TEMP/aab-verification.txt" ||
