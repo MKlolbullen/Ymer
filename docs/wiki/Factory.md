@@ -19,4 +19,4 @@ its source run. Enable YMER_FACTORY_WORKSPACE_PROPOSALS=true explicitly.
 ![Factory delivery](../assets/screenshots/factory-deliver.png)
 
 See [development](../../DEVELOPMENT.md) for worker, sandbox, stack and deployment
-configuration. General lineage, memory and composable embeds are roadmap work.
+configuration. The Lineage panel on the Factory page and inspected build connects passed runs, approved releases and accepted agent documents. Shared memory and composable embeds remain roadmap work.

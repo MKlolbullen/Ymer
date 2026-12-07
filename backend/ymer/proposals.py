@@ -20,6 +20,7 @@ from ymer.content import index_document
 from ymer.databases import create_default_schema
 from ymer.documents import save_state
 from ymer.importing.markdown import markdown_to_state
+from ymer.lineage import record_proposal
 from ymer.models import AuditEvent, FactoryRun, Page, PageType, Proposal, Role, User
 from ymer.permissions import WorkspaceScope
 
@@ -233,4 +234,6 @@ def review_proposal(
     proposal.review_note = review.comment.strip() or None
     proposal.reviewed_at = datetime.now(UTC)
     event(session, proposal, scope.user, f"proposal.{status}")
+    if accept:
+        record_proposal(session, proposal)
     return proposal

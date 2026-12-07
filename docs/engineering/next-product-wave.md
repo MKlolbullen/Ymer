@@ -75,3 +75,11 @@ with run/call deduplication and a bounded queue. Existing live-document body
 updates are explicitly deferred until the collaboration authority can apply
 safe versioned patches. Source run and result page are durable provenance
 references, not yet the general LS-02 lineage graph.
+
+
+## LS-02 implementation checkpoint
+
+Migration 0027 records and backfills verified proposal, build and release
+relationships. The permission-filtered read-only lineage API and page/run
+panels expose the graph. No arbitrary edge creation is supported. Shared
+memory (SM-01) remains the next independent increment.
