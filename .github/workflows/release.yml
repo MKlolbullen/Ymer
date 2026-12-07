@@ -729,7 +729,7 @@ jobs:
   evidence:
     name: Assemble release evidence
     if: >-
-      always() && needs.version.result == 'success' && needs.test.result == 'success'
+      !cancelled() && needs.version.result == 'success' && needs.test.result == 'success'
       && needs.build.result == 'success' && needs.server-packages.result == 'success'
       && needs.images.result == 'success' && needs.smoke.result == 'success'
       && needs.windows-setup.result == 'success'
@@ -781,7 +781,10 @@ jobs:
   attest:
     name: Sign release evidence
     needs: [version, evidence]
-    if: needs.evidence.result == 'success' && needs.version.outputs.release_tag != ''
+    # Override the implicit success() check: optional iOS can be skipped upstream.
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.evidence.result == 'success' && needs.version.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -899,7 +902,10 @@ jobs:
   promote:
     name: Promote signed images
     needs: [version, evidence, attest]
-    if: needs.attest.result == 'success' && needs.version.outputs.release_tag != ''
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.evidence.result == 'success' && needs.attest.result == 'success'
+      && needs.version.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -934,7 +940,10 @@ jobs:
   release:
     name: Draft GitHub release
     needs: [version, evidence, attest, promote]
-    if: needs.promote.result == 'success' && needs.version.outputs.release_tag != ''
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.evidence.result == 'success' && needs.attest.result == 'success'
+      && needs.promote.result == 'success' && needs.version.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
