@@ -104,5 +104,7 @@ the committed lockfile delta, rerun locked builds and the live audit.
 The supply-chain workflow can also be called by Release with an exact source
 SHA; tag builds cannot publish staging images or sign release evidence unless
 it succeeds. The existing negative control, all-ref history scan and strict
-audit status handling are retained. Historical findings require private
+audit status handling are retained. Separate source-history and all-ref counts
+distinguish the selected source's ancestry from other fetched refs without
+printing finding locations or bypassing either scan. Historical findings require private
 classification/rotation/cleanup, not a workflow suppression.

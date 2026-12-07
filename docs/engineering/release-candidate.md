@@ -120,6 +120,9 @@ or drafting a release. Untagged manual rehearsals may run from a selected
 branch with the tag field blank; no signing/promotion occurs. Frontend and
 collab-only changes also trigger release rehearsals. Tagged Android builds
 require the stable keystore, alias and password; untagged builds use test
-keys, and temporary signing material is removed. iOS remains opt-in.
+keys. Both APK and AAB signatures must match the signing certificate used by
+the build. Temporary signing material is removed. iOS remains opt-in.
+A manual dispatch with a blank tag never publishes, even when the selected
+workflow ref is a tag.
 Do not retag an existing published version. Prepare the next unused version
 with scripts/version.py, merge, audit, then create the matching tag.

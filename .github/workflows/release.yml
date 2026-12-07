@@ -80,8 +80,8 @@ concurrency:
 
 env:
   SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
-  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
-  IS_RELEASE: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
+  RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
+  IS_RELEASE: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || inputs.tag != '' }}
 
 jobs:
   version:
@@ -598,6 +598,11 @@ jobs:
               -dname "CN=Ymer test build"
           fi
           printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/upload.jks" "$alias" "$pass" > keystore.properties
+          # Record the expected public certificate digest, not credentials.
+          export YMER_SIGNING_PASSWORD="$pass"
+          keytool -exportcert -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
+            -storepass:env YMER_SIGNING_PASSWORD | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/android-cert.sha256"
+          unset YMER_SIGNING_PASSWORD
       - name: Build
         working-directory: desktop
         run: |
@@ -618,8 +623,18 @@ jobs:
           test -n "$apk"
           test -n "$aab"
           test -n "$tools"
-          "$tools/apksigner" verify --print-certs "$apk"
-          jarsigner -verify "$aab" >/dev/null
+          set -euo pipefail
+          expected="$(cat "$RUNNER_TEMP/android-cert.sha256")"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-signers.txt"
+          # Exactly one signing identity, matching the keystore used for this run.
+          test "$(grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signers.txt")" -eq 1
+          grep -Fqx "Signer #1 certificate SHA-256 digest: $expected" "$RUNNER_TEMP/apk-signers.txt"
+          LC_ALL=C jarsigner -verify "$aab" > "$RUNNER_TEMP/aab-verification.txt"
+          grep -Fxq 'jar verified.' "$RUNNER_TEMP/aab-verification.txt"
+          aab_cert="$(keytool -printcert -rfc -jarfile "$aab" | openssl x509 -outform DER | sha256sum | cut -d' ' -f1)"
+          test "$aab_cert" = "$expected"
+          echo "APK and AAB signatures verified against the configured certificate."
           "$tools/aapt2" dump badging "$apk" > badging.txt
           head -n3 badging.txt
           grep -q "package: name='app.ymer.mobile'" badging.txt
@@ -635,7 +650,7 @@ jobs:
           retention-days: 7
       - name: Remove temporary signing material
         if: always()
-        run: rm -f "$RUNNER_TEMP/upload.jks" desktop/src-tauri/gen/android/keystore.properties
+        run: rm -f "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/android-cert.sha256" "$RUNNER_TEMP/apk-signers.txt" "$RUNNER_TEMP/aab-verification.txt" desktop/src-tauri/gen/android/keystore.properties
 
   ios:
     name: iOS app
