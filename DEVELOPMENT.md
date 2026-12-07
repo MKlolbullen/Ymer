@@ -1293,3 +1293,16 @@ excluded from offline disk caches. No direct-write mode is implemented.
 See [Living Specs](docs/wiki/Living-Specs.md) for user and API details. Full
 lineage edges, shared memory, database row changes, mind-map/link tools and
 live-document patches remain future increments.
+
+
+### LS-02 — Living specification lineage
+
+Migration 0027 stores typed lineage_edges with indexed source/target endpoints
+and foreign keys to the supporting page, proposal, run and release. Writes are
+server-derived, idempotent and transactional with accepted proposals, passed
+runs and approved releases. Existing recorded relationships are backfilled.
+The read API checks current visibility of both endpoints before its 100-edge
+limit; proposal nodes require review access. No agent-supplied edge endpoint,
+raw prompt, payload, build context or public link is exposed. Page and Factory
+run panels show the graph. Deleting a supporting entity cascades its edges.
+This records provenance, not a claim that every spec has been implemented.

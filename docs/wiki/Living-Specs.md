@@ -43,8 +43,12 @@ protocol before they can be enabled. Proposal payloads are not offline-cached.
 Database backups include the proposal table; workspace-specific import/export
 is not implemented yet.
 
+## LS-02 — Specification lineage
+
+Open Lineage on a page or inspected Factory run. Edges connect resulting pages to accepted proposals, agent-generated pages to their source run, Factory pages to passed builds, and approved releases to their project and run. The server records them in the same transaction as the underlying operation; migration 0027 backfills relationships from existing records. No client or agent can create arbitrary edges. Both endpoints must be visible; proposal nodes require review permissions. The read-only endpoint `/api/workspaces/{workspace_id}/lineage` accepts exactly one of `page_id`, `run_id`, `release_id`, or `proposal_id`. It returns up to 100 recent authorized edges and a truncation flag, with no draft content or run context.
+
 ## Next phases
 
-General lineage edges, page-scoped memory and bounded agent context injection,
+Page-scoped memory and bounded agent context injection,
 additional typed tools, and safe Yjs content updates are not implemented here.
 Composable blocks and sandboxed release embeds follow those milestones.

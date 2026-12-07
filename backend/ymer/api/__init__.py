@@ -19,6 +19,7 @@ from ymer.api.factory_ci import ci_bp
 from ymer.api.factory_deliver import deliver_bp, preview_bp
 from ymer.api.files import files_bp
 from ymer.api.health import health_bp
+from ymer.api.lineage import lineage_bp
 from ymer.api.live_preview import host_bp as preview_host_bp
 from ymer.api.pages import pages_bp
 from ymer.api.polish import polish_bp
@@ -73,6 +74,7 @@ api_bp.register_blueprint(workspaces_bp)
 api_bp.register_blueprint(pages_bp)
 api_bp.register_blueprint(polish_bp)
 api_bp.register_blueprint(proposals_bp)
+api_bp.register_blueprint(lineage_bp)
 api_bp.register_blueprint(documents_bp)
 api_bp.register_blueprint(files_bp)
 api_bp.register_blueprint(databases_bp)

@@ -39,6 +39,7 @@ from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_l
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
+from ymer.lineage import record_passed_run
 from ymer.models import (
     ChangeStatus,
     DatabaseProperty,
@@ -735,6 +736,7 @@ def _execute_run(
             )
         ):
             change.status = ChangeStatus.BUILT.value
+        record_passed_run(session, run)
     session.commit()
     log_event(
         session,
