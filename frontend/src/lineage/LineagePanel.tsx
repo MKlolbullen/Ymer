@@ -17,7 +17,7 @@ function destination(workspace: string, node: Node): string {
   if (node.type === "proposal") return root + "/proposals?status=accepted&proposal=" + node.id;
   const page = root + "/p/" + node.page_id;
   if (node.type === "run") return page + "?run=" + node.id + "#factory-step-5";
-  if (node.type === "release") return page + "#factory-step-7";
+  if (node.type === "release") return page + "?release=" + node.id + "#factory-step-7";
   return page;
 }
 

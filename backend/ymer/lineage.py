@@ -156,7 +156,12 @@ def node_json(scope: WorkspaceScope, kind: str, node_id: uuid.UUID) -> dict:
         from ymer.proposals import require_review_access
 
         proposal = session.get(Proposal, node_id)
-        if proposal is not None and proposal.workspace_id == scope.workspace.id:
+        if (
+            proposal is not None
+            and proposal.workspace_id == scope.workspace.id
+            and proposal.status == "accepted"
+            and proposal.result_page_id is not None
+        ):
             require_review_access(scope, proposal)
             return {
                 **node,

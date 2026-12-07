@@ -70,6 +70,13 @@ def list_proposals(workspace_id: uuid.UUID):
         .order_by(Proposal.created_at.desc(), Proposal.id)
         .limit(100)
     )
+    if raw_id := request.args.get("proposal_id"):
+        try:
+            proposal_id = uuid.UUID(raw_id)
+        except ValueError as exc:
+            raise UnprocessableEntity("Invalid proposal ID.") from exc
+        # Apply the same visibility predicate, then select the requested record.
+        stmt = stmt.where(Proposal.id == proposal_id)
     return response(proposals=[render(item) for item in db_session.scalars(stmt)])
 
 

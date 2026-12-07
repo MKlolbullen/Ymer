@@ -65,6 +65,11 @@ def test_accept_edit_and_replay(app, db, client, actors):
     assert data["status"] == "accepted"
     assert data["payload"]["title"] == "Draft title"
     assert data["reviewed_payload"]["title"] == "Reviewed"
+    lineage_path = f"/api/workspaces/{ws.id}/lineage?page_id={data['result_page_id']}"
+    lineage = client.get(lineage_path, headers=owner.headers).json
+    assert len(lineage["edges"]) == 1
+    assert lineage["edges"][0]["to"]["id"] == proposal["id"]
+    assert client.get(lineage_path, headers=viewer.headers).json["edges"] == []
     assert data["reviewer_id"] == str(owner.id)
     page_id = uuid.UUID(data["result_page_id"])
     page = db_session.get(Page, page_id)
@@ -73,6 +78,7 @@ def test_accept_edit_and_replay(app, db, client, actors):
     assert "Accepted text" in outline(state.state, page.type)
     again = client.post(endpoint, headers=owner.headers, json={}).json["proposal"]
     assert again["result_page_id"] == data["result_page_id"]
+    assert len(client.get(lineage_path, headers=owner.headers).json["edges"]) == 1
     assert len(db_session.scalars(select(Page).where(Page.parent_id == parent.id)).all()) == 1
     rejected = client.post(f"{path}/{proposal['id']}/reject", headers=owner.headers, json={})
     assert rejected.status_code == 409

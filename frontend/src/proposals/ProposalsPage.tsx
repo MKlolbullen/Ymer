@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 
 import { api } from "@/lib/api";
 import { useSession } from "@/lib/auth";
@@ -33,19 +33,24 @@ function Queue() {
   const online = useOnline();
   const qc = useQueryClient();
   const pages = usePages(workspace.id);
-  const [status, setStatus] = useState<Status>("pending");
+  const [params, setParams] = useSearchParams();
+  const rawStatus = params.get("status");
+  const status: Status = rawStatus === "accepted" || rawStatus === "rejected" ? rawStatus : "pending";
+  const proposalId = params.get("proposal");
+  const setStatus = (next: Status) => setParams({ status: next }, { replace: true });
   const [draft, setDraft] = useState(false);
   const root = "/workspaces/" + workspace.id + "/proposals";
   const key = ["proposals", workspace.id, user];
   const query = useQuery({
-    queryKey: [...key, status],
-    queryFn: ({ signal }) => api<{ proposals: Proposal[] }>(root + "?status=" + status, { signal }),
+    queryKey: [...key, status, proposalId],
+    queryFn: ({ signal }) => api<{ proposals: Proposal[] }>(root + "?" + new URLSearchParams({ status, ...(proposalId ? { proposal_id: proposalId } : {}) }), { signal }),
     enabled: !!user && online, refetchInterval: 15000,
   });
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: key });
     void qc.invalidateQueries({ queryKey: ["pages", workspace.id] });
     void qc.invalidateQueries({ queryKey: ["dashboard", workspace.id] });
+    void qc.invalidateQueries({ queryKey: ["lineage", workspace.id] });
   };
   const editable = (pages.data ?? []).filter((p) => atLeast(p.my_role, "editor"));
   const rootAllowed = workspace.role !== null && atLeast(workspace.role, "editor");
@@ -60,6 +65,7 @@ function Queue() {
     <div className="flex gap-2" aria-label="Proposal status">
       {(["pending", "accepted", "rejected"] as Status[]).map((value) => <button key={value} aria-pressed={status === value} onClick={() => setStatus(value)} className={status === value ? primary : secondary}>{value}</button>)}
     </div>
+    {proposalId && <button className="text-sm underline" onClick={() => setStatus(status)}>Show all {status} proposals</button>}
     {online && query.isError && <p role="alert">Could not load proposals. <button className="underline" onClick={() => void query.refetch()}>Retry</button></p>}
     {online && query.isLoading && <p role="status">Loading proposals…</p>}
     {online && query.data?.proposals.length === 0 && <p className="rounded-lg border p-6 text-sm text-zinc-500">No {status} proposals you can review.</p>}
