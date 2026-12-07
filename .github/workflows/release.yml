@@ -530,13 +530,39 @@ jobs:
           npx tauri build --ci ${{ matrix.args }}
       - name: Collect the installers
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.name }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \
-            \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
-            -exec cp {} dist/ \;
-          # "Ymer Desktop_0.1.0-beta.1_x64-setup.exe" -> "Ymer-Desktop-0.1.0-beta.1_x64-setup.exe"
-          cd dist && for f in *; do mv "$f" "Ymer-Desktop-${f#*_}"; done && ls -l
+          if [[ "$MATRIX_OS" == Linux ]]; then
+            # linuxdeploy tools also end in .AppImage; only collect Tauri's versioned outputs.
+            for format in appimage deb rpm; do
+              extension="$format"
+              if [[ "$format" == appimage ]]; then extension=AppImage; fi
+              pattern="Ymer Desktop_${VERSION}_*.$extension"
+              if [[ "$format" == rpm ]]; then pattern="Ymer Desktop-${VERSION}-*.rpm"; fi
+              mapfile -d '' -t installers < <(
+                find desktop/src-tauri/target -type f -path "*/release/bundle/$format/*" \
+                  -name "$pattern" -print0
+              )
+              if [[ "${#installers[@]}" -ne 1 ]]; then
+                echo "::error::Expected one Ymer Linux $extension installer; found ${#installers[@]}."
+                exit 1
+              fi
+              filename="$(basename "${installers[0]}")"
+              filename="Ymer-Desktop-${filename#Ymer Desktop[ _-]}"
+              cp "${installers[0]}" "dist/$filename"
+            done
+          else
+            find desktop/src-tauri/target -path '*/release/bundle/*' -type f \
+              \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' \) \
+              -exec cp {} dist/ \;
+            # Keep desktop package names stable on the other platforms.
+            for f in dist/*; do mv "$f" "dist/Ymer-Desktop-${f#*_}"; done
+          fi
+          ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.IS_RELEASE == 'true' && matrix.name == 'Windows' && 'unsigned-desktop-Windows' || format('dist-desktop-{0}', matrix.name) }}
