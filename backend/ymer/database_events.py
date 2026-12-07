@@ -21,6 +21,10 @@ def workspace_change(endpoint: str | None, method: str, args: dict | None) -> uu
         return None
     if endpoint == "api.databases.chart":
         return None  # POST, but a read-only aggregation
+    if parts[1] == "proposals" and (
+        endpoint != "api.proposals.decide" or args.get("decision") != "accept"
+    ):
+        return None
     workspace_id = args.get("workspace_id")
     return workspace_id if isinstance(workspace_id, uuid.UUID) else None
 

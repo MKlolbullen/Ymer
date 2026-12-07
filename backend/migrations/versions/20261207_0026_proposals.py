@@ -39,27 +39,38 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_proposals")),
         sa.ForeignKeyConstraint(
-            ["workspace_id"], ["workspaces.id"],
-            name=op.f("fk_proposals_workspace_id_workspaces"), ondelete="CASCADE",
+            ["workspace_id"],
+            ["workspaces.id"],
+            name=op.f("fk_proposals_workspace_id_workspaces"),
+            ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["anchor_page_id", "workspace_id"], ["pages.id", "pages.workspace_id"],
+            ["anchor_page_id", "workspace_id"],
+            ["pages.id", "pages.workspace_id"],
             name="fk_proposals_anchor_same_workspace", ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["actor_id"], ["users.id"], name=op.f("fk_proposals_actor_id_users"),
+            ["actor_id"],
+            ["users.id"],
+            name=op.f("fk_proposals_actor_id_users"),
             ondelete="SET NULL",
         ),
         sa.ForeignKeyConstraint(
-            ["reviewer_id"], ["users.id"], name=op.f("fk_proposals_reviewer_id_users"),
+            ["reviewer_id"],
+            ["users.id"],
+            name=op.f("fk_proposals_reviewer_id_users"),
             ondelete="SET NULL",
         ),
         sa.ForeignKeyConstraint(
-            ["source_run_id"], ["factory_runs.id"],
-            name=op.f("fk_proposals_source_run_id_factory_runs"), ondelete="CASCADE",
+            ["source_run_id"],
+            ["factory_runs.id"],
+            name=op.f("fk_proposals_source_run_id_factory_runs"),
+            ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["result_page_id"], ["pages.id"], name=op.f("fk_proposals_result_page_id_pages"),
+            ["result_page_id"],
+            ["pages.id"],
+            name=op.f("fk_proposals_result_page_id_pages"),
             ondelete="SET NULL",
         ),
         sa.CheckConstraint(
@@ -69,7 +80,8 @@ def upgrade() -> None:
         sa.UniqueConstraint("source_run_id", "call_key", name="uq_proposals_run_call"),
     )
     op.create_index(
-        "ix_proposals_workspace_status_created", "proposals",
+        "ix_proposals_workspace_status_created",
+        "proposals",
         ["workspace_id", "status", "created_at"],
     )
 

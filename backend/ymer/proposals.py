@@ -121,8 +121,14 @@ def create_proposal(
     return proposal
 
 
-def propose_factory_document(session: Session, run: FactoryRun, call_id: str, data: dict) -> Proposal:
-    actor = session.get(User, run.started_by_id, populate_existing=True) if run.started_by_id else None
+def propose_factory_document(
+    session: Session, run: FactoryRun, call_id: str, data: dict
+) -> Proposal:
+    actor = (
+        session.get(User, run.started_by_id, populate_existing=True)
+        if run.started_by_id
+        else None
+    )
     factory = session.get(Page, run.factory_id)
     if actor is None or not actor.is_active or factory is None:
         raise Forbidden("The initiating account or project is unavailable.")
@@ -215,7 +221,10 @@ def review_proposal(
             elif payload["content_md"]:
                 state = markdown_to_state(payload["content_md"]).state
                 save_state(
-                    session, page.id, state, user_id=scope.user.id,
+                    session,
+                    page.id,
+                    state,
+                    user_id=scope.user.id,
                     version_interval=version_interval,
                 )
                 index_document(session, page, state)

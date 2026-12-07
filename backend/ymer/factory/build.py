@@ -52,7 +52,6 @@ from ymer.models import (
     PropertyType,
     RunStatus,
 )
-
 from ymer.proposals import propose_factory_document
 
 log = logging.getLogger(__name__)

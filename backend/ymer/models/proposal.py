@@ -29,9 +29,7 @@ class Proposal(TimestampMixin, Base):
             name="fk_proposals_anchor_same_workspace",
             ondelete="CASCADE",
         ),
-        CheckConstraint(
-            "status IN ('pending', 'accepted', 'rejected')", name="proposal_status"
-        ),
+        CheckConstraint("status IN ('pending', 'accepted', 'rejected')", name="proposal_status"),
         UniqueConstraint("source_run_id", "call_key", name="uq_proposals_run_call"),
         Index("ix_proposals_workspace_status_created", "workspace_id", "status", "created_at"),
     )

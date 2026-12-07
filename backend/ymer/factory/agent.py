@@ -182,7 +182,12 @@ class AnthropicAgent:
     """Tool use over the Messages API, one request per step, streamed."""
 
     def __init__(
-        self, provider: Any, *, system: str, context: str, first: str,
+        self,
+        provider: Any,
+        *,
+        system: str,
+        context: str,
+        first: str,
         workspace_tools: bool = False,
     ) -> None:
         self.provider = provider
@@ -308,7 +313,12 @@ class ChatCompletionsAgent:
     """
 
     def __init__(
-        self, provider: OpenAICompatibleProvider, *, system: str, context: str, first: str,
+        self,
+        provider: OpenAICompatibleProvider,
+        *,
+        system: str,
+        context: str,
+        first: str,
         workspace_tools: bool = False,
     ) -> None:
         self.provider = provider
@@ -412,7 +422,11 @@ class ChatCompletionsAgent:
 
 
 def start_session(
-    chat: ChatProvider, *, context: str, first: str, script: dict[str, Any],
+    chat: ChatProvider,
+    *,
+    context: str,
+    first: str,
+    script: dict[str, Any],
     workspace_tools: bool = False,
 ) -> AgentSession:
     """A conversation for one task. ``script`` drives the fake provider only."""
