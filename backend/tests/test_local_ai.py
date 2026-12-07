@@ -125,9 +125,12 @@ def test_local_embeddings_namespace_and_order(endpoint):
     assert isinstance(services.chat, LocalProvider)
     embedder = services.require_embedder()
     assert embedder.embed(["a", "b"]) == [[1.0, 1.0], [1.0, 2.0]]
-    assert embedder.model != LocalEmbedder(
-        model="nomic", base_url="http://other:11434", api_key=None, timeout=1
-    ).model
+    assert (
+        embedder.model
+        != LocalEmbedder(
+            model="nomic", base_url="http://other:11434", api_key=None, timeout=1
+        ).model
+    )
 
 
 def test_local_redirect_fails_without_fallback(endpoint):

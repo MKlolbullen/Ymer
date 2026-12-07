@@ -116,15 +116,17 @@ def test_local_catalog_preference_and_probe(app, client, accounts, monkeypatch):
 
     alice, bob = accounts
     settings = settings_for(app)
-    settings.ai_models = json.dumps([
-        {
-            "id": "local-test",
-            "provider": "local",
-            "model": "qwen",
-            "base_url": "http://gpu.internal:11434",
-            "embed_model": "nomic",
-        }
-    ])
+    settings.ai_models = json.dumps(
+        [
+            {
+                "id": "local-test",
+                "provider": "local",
+                "model": "qwen",
+                "base_url": "http://gpu.internal:11434",
+                "embed_model": "nomic",
+            }
+        ]
+    )
     monkeypatch.setattr(
         LocalProvider,
         "health_check",
