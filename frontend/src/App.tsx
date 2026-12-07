@@ -12,6 +12,7 @@ import { UpdatePrompt } from "./offline/UpdatePrompt";
 import { MembersPage } from "./pages/MembersPage";
 import { PageView } from "./pages/PageView";
 import { PublicPage } from "./pages/PublicPage";
+import { ProposalsPage } from "./proposals/ProposalsPage";
 import { IntakePage } from "./portal/IntakePage";
 import { PortalPage } from "./portal/PortalPage";
 import { PortalSettingsPage } from "./portal/PortalSettingsPage";
@@ -55,6 +56,7 @@ export function AppRoutes() {
         <Route path="settings" element={<AiSettingsPage />} />
         <Route path="members" element={<MembersPage />} />
         <Route path="activity" element={<AuditPage />} />
+        <Route path="proposals" element={<ProposalsPage />} />
         <Route path="portal" element={<PortalSettingsPage />} />
         <Route path="ask" element={<AskPage />} />
         <Route path="ask/:conversationId" element={<AskPage />} />

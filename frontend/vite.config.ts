@@ -131,7 +131,7 @@ const pwa = VitePWA({
           !url.pathname.startsWith("/api/public/") &&
           // Customer portal links are credentials: never keep their answers offline.
           !/^\/api\/(portal|intake)\//.test(url.pathname) &&
-          !/^\/api\/workspaces\/[^/]+\/(dashboard|ai)(?:\/|$)/.test(url.pathname) &&
+          !/^\/api\/workspaces\/[^/]+\/(dashboard|ai|proposals)(?:\/|$)/.test(url.pathname) &&
           !/^\/api\/settings\/ai(?:\/|$)/.test(url.pathname) &&
           !/\/(download|content)$/.test(url.pathname),
         handler: "NetworkFirst",
