@@ -942,6 +942,8 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
     if choice is not None:
         # The worker builds the provider again from the catalog, key and all.
         run.context = {**run.context, "model_choice": choice}
+    elif current_user().ai_local_provider_id:
+        run.context = {**run.context, "model_choice": current_user().ai_local_provider_id}
     elif current_user().ai_provider:
         run.context = {**run.context, "personal_provider": current_user().ai_provider}
     audit.record(

@@ -128,6 +128,7 @@ export function AskPage() {
   const pages = usePages(workspace.id);
   const online = useOnline();
   const [provider, setProvider] = useState<SavedProvider | "server" | "">("");
+  const [localProvider, setLocalProvider] = useState("");
   const [model, setModel] = useState("");
   const [context, setContext] = useState<string[]>([]);
   const [contextSearch, setContextSearch] = useState("");
@@ -149,8 +150,8 @@ export function AskPage() {
     const q = text.trim();
     if (!q || ask.isPending || !online || (conversationId && (!thread.data || thread.isError))) return;
     const options: AskOptions = {
-      ...(provider ? { provider } : {}),
-      ...(provider && provider !== "server" && model.trim() ? { model: model.trim() } : {}),
+      ...(localProvider ? { local_provider_id: localProvider } : provider ? { provider } : {}),
+      ...(!localProvider && provider && provider !== "server" && model.trim() ? { model: model.trim() } : {}),
       ...(context.length ? { context_page_ids: context } : {}),
     };
     setPending(q);
@@ -283,14 +284,15 @@ export function AskPage() {
           <div ref={bottom} />
         </div>
         <form onSubmit={submit} className="sticky bottom-0 bg-white pt-2 pb-1 dark:bg-zinc-950">
-          {((status.data?.demo && !provider) || (provider === "server" && settings.data?.server_model === "ymer-demo")) && <DemoNote className="mb-1.5" />}
+          {!localProvider && ((status.data?.demo && !provider) || (provider === "server" && settings.data?.server_model === "ymer-demo")) && <DemoNote className="mb-1.5" />}
           {!online && <p className="mb-2 text-xs text-zinc-500">Reconnect to ask AI.</p>}
           <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
             <label className="flex items-center gap-1">Model
-              <select aria-label="Provider for this question" disabled={ask.isPending} value={provider} onChange={(e) => { const next = e.target.value as typeof provider; setProvider(next); setModel(next && next !== "server" ? settings.data?.profiles[next] ?? "" : ""); }} className="max-w-52 rounded border bg-transparent px-2 py-1">
+              <select aria-label="Provider for this question" disabled={ask.isPending} value={localProvider ? "local:" + localProvider : provider} onChange={(e) => { const value = e.target.value; if (value.startsWith("local:")) { setLocalProvider(value.slice(6)); setProvider(""); setModel(""); } else { setLocalProvider(""); const next = value as typeof provider; setProvider(next); setModel(next && next !== "server" ? settings.data?.profiles[next] ?? "" : ""); } }} className="max-w-52 rounded border bg-transparent px-2 py-1">
                 <option value="">Account default ({status.data?.model ?? "loading"})</option>
                 {settings.data?.server_model && <option value="server">Server: {settings.data.server_model}</option>}
                 {Object.entries(settings.data?.profiles ?? {}).map(([key, value]) => <option key={key} value={key}>{key}: {value}</option>)}
+                {(settings.data?.local_providers ?? []).map((entry) => <option key={entry.id} value={"local:" + entry.id}>Local: {entry.label}</option>)}
               </select>
             </label>
             {provider && provider !== "server" && <input aria-label="Model ID override" value={model} onChange={(e) => setModel(e.target.value)} maxLength={200} disabled={ask.isPending} className="min-w-0 rounded border bg-transparent px-2 py-1" placeholder="Saved model ID" />}

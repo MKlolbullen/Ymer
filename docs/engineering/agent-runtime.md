@@ -104,5 +104,5 @@ The fake-model eval in CI is unchanged (22/22, same token counts).
 - Skills: `YMER_FACTORY_SKILLS=false`. Builds get the 1.0.0-rc.1 tool list and prompt.
 - Connectors: remove an entry from `YMER_MCP_SERVERS` (or empty it) and restart. A
   factory that had it on simply no longer gets it.
-- Migration 0025 only adds the nullable `factory_projects.agent_tools` column; its
+- Migration 0026 only adds the nullable `factory_projects.agent_tools` column; its
   downgrade drops it.

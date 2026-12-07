@@ -26,3 +26,14 @@ it("clears an unsaved key when switching providers and reuses the selected provi
   await screen.findByText("Settings saved.");
   expect(api).toHaveBeenLastCalledWith("/settings/ai", { method: "PUT", json: { provider: "gemini", model: "saved-gemini" } });
 });
+
+
+it("selects an administrator-configured local model without requesting a key", async () => {
+  const local_providers = [{ id: "local-qwen", label: "Local Qwen", model: "qwen", embed_model: "nomic" }];
+  vi.mocked(api).mockResolvedValueOnce({ active: null, profiles: {}, server_model: "demo", local_providers })
+    .mockResolvedValueOnce({ active: null, profiles: {}, server_model: "demo", local_providers, local_provider_id: "local-qwen" });
+  render(<QueryClientProvider client={new QueryClient()}><AiSettingsPage /></QueryClientProvider>);
+  fireEvent.click(await screen.findByText("Set as default"));
+  await screen.findByText("Account default");
+  expect(api).toHaveBeenLastCalledWith("/settings/ai", { method: "PUT", json: { local_provider_id: "local-qwen" } });
+});

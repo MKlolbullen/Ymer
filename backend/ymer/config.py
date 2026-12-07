@@ -117,7 +117,7 @@ class Settings(BaseSettings):
     #   anthropic  Claude through the Anthropic API (key: ANTHROPIC_API_KEY or YMER_AI_API_KEY)
     #   openai     any OpenAI-compatible endpoint (Ollama, vLLM, LM Studio...) at YMER_AI_BASE_URL
     #   off        AI features are hidden and their routes answer 503
-    ai_provider: Literal["fake", "anthropic", "openai", "off"] = "fake"
+    ai_provider: Literal["fake", "anthropic", "openai", "local", "off"] = "fake"
     ai_model: str = "claude-opus-5-5"
     # Effort for Claude (low / medium / high / xhigh / max). Editor assists are short tasks.
     ai_effort: str = "medium"
@@ -133,7 +133,8 @@ class Settings(BaseSettings):
     # Embeddings for semantic search and Q&A. Claude has no embeddings API, so this is
     # separate: "fake" (hashed bag of words, no network) or "openai" (an OpenAI-compatible
     # /embeddings endpoint, e.g. Ollama with nomic-embed-text).
-    ai_embedding_provider: Literal["fake", "openai", "off"] = "fake"
+    ai_embedding_provider: Literal["fake", "openai", "local", "off"] = "fake"
+    ai_local_embedding_id: str | None = None
     ai_embedding_model: str = "hash-256"
     ai_embedding_base_url: str | None = None
     ai_embedding_api_key: str | None = None
