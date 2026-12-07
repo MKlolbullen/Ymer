@@ -107,3 +107,53 @@ def test_switch_rotate_remove_and_disable(app, client, accounts):
     assert client.get("/api/ai/status", headers=alice.headers).json["enabled"] is False
     deleted = client.delete(PATH + "/gemini", headers=alice.headers).json
     assert deleted["active"] is None and deleted["profiles"] == {}
+
+
+def test_local_catalog_preference_and_probe(app, client, accounts, monkeypatch):
+    import json
+
+    from ymer.ai.local import LocalProvider
+
+    alice, bob = accounts
+    settings = settings_for(app)
+    settings.ai_models = json.dumps(
+        [
+            {
+                "id": "local-test",
+                "provider": "local",
+                "model": "qwen",
+                "base_url": "http://gpu.internal:11434",
+                "embed_model": "nomic",
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        LocalProvider,
+        "health_check",
+        lambda self, embedding_model: {
+            "healthy": True,
+            "chat_ok": True,
+            "embed_ok": embedding_model == "nomic",
+            "tool_calling": False,
+            "context_length": None,
+            "latency_ms": 1,
+            "models": ["qwen"],
+        },
+    )
+    response = client.get("/api/ai/providers", headers=alice.headers)
+    assert response.status_code == 200
+    assert response.json["providers"][0]["id"] == "local-test"
+    assert "gpu.internal" not in response.text
+    response = client.post("/api/ai/providers/local-test/probe", headers=alice.headers)
+    assert response.json["healthy"] and response.json["embed_ok"]
+    response = client.put(PATH, headers=alice.headers, json={"local_provider_id": "local-test"})
+    assert response.status_code == 200
+    assert response.json["local_provider_id"] == "local-test"
+    assert client.get(PATH, headers=bob.headers).json["local_provider_id"] is None
+    status = client.get("/api/ai/status", headers=alice.headers).json
+    assert (status["provider"], status["model"], status["demo"]) == ("local", "qwen", False)
+    assert client.get("/api/ai/status", headers=bob.headers).json["demo"]
+    response = client.put(PATH, headers=alice.headers, json={"local_provider_id": "missing"})
+    assert response.status_code == 422
+    response = client.put(PATH, headers=alice.headers, json={"provider": None})
+    assert response.json["local_provider_id"] is None

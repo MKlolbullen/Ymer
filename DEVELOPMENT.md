@@ -1249,3 +1249,24 @@ existing runner and does not change task, approval, budget or release policies.
 ### Release acceptance (YM-05-09)
 
 The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.
+
+
+### Local AI Phase 1 (LA-01)
+
+Use a server default `YMER_AI_PROVIDER=local` with `YMER_AI_BASE_URL` and
+`YMER_AI_MODEL`, or register named entries with `provider: "local"` in the
+existing `YMER_AI_MODELS` catalog. Ollama/vLLM must expose the OpenAI-compatible
+/v1 API, including chat/completions, models and (for embedding) embeddings.
+Local model keys remain in server environment variables referenced by api_key_env.
+Account settings, Ask AI, writing assist and Factory planning/building can select
+these entries. No arbitrary user-supplied outbound URLs or silent cloud fallback.
+
+Embeddings remain installation-wide to preserve one consistent workspace vector
+index. Set YMER_AI_EMBEDDING_PROVIDER=local and optionally
+YMER_AI_LOCAL_EMBEDDING_ID to a local catalog entry with embed_model. Alternatively
+configure AI_EMBEDDING_BASE_URL and AI_EMBEDDING_MODEL through the existing YMER_
+settings. Restart API and workers together and run flask --app wsgi ai-reindex
+then ai-worker after changing the embedding configuration. Local vector spaces
+are distinguished by endpoint and model; if weights change behind the same
+endpoint/model, use a new model ID and reindex. The local adapter uses no HTTP
+proxy/redirect or automatic retry; model capability probes use synthetic input.
