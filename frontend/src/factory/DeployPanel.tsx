@@ -263,7 +263,7 @@ function TargetForm({
 function SshSetup({ page, state }: { page: Page; state: DeployState }) {
   const t = state.target!;
   const { check, saveTarget } = useDeployActions(page.workspace_id, page.id);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"no" | "yes" | "failed">("no");
   const result = check.data;
   return (
     <div className="space-y-2 rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
@@ -284,11 +284,22 @@ function SshSetup({ page, state }: { page: Page; state: DeployState }) {
               type="button"
               className={quiet}
               onClick={() => {
-                void navigator.clipboard?.writeText(t.public_key ?? "");
-                setCopied(true);
+                const write = navigator.clipboard?.writeText(t.public_key ?? "");
+                if (!write) {
+                  setCopied("failed");
+                  return;
+                }
+                write.then(
+                  () => setCopied("yes"),
+                  () => setCopied("failed"),
+                );
               }}
             >
-              {copied ? "Copied" : "Copy"}
+              {copied === "yes"
+                ? "Copied"
+                : copied === "failed"
+                  ? "Copy failed: select the key and copy it"
+                  : "Copy"}
             </button>
           </div>
         </>
@@ -416,9 +427,8 @@ export function DeployPanel({
   const actions = useDeployActions(page.workspace_id, page.id);
   const [editing, setEditing] = useState(false);
   const state = deploy.data;
-  if (!release.deployable) return null;
   if (!state) {
-    if (!deploy.isError) return null; // still loading
+    if (!release.deployable || !deploy.isError) return null; // still loading
     return (
       <div className="mt-5">
         <h3 className="mb-1 text-sm font-medium">Deploy</h3>
@@ -434,15 +444,18 @@ export function DeployPanel({
   const t = state.target;
   const live = state.live;
   const going = state.deploying;
-  const failure = actions.deploy.error ?? actions.takeDown.error;
+  // A release that cannot be deployed (a tool, a mobile app) still shows an app that is
+  // live from an earlier release, with its take-down.
+  if (!release.deployable && !live && !going) return null;
 
   return (
     <div className="mt-5">
       <h3 className="mb-1 text-sm font-medium">Deploy</h3>
       <p className="mb-2 text-xs text-zinc-500">
-        Put a release live at an address that stays the same. A new release
-        takes over only once it answers, so a broken one never replaces a
-        working one.
+        Put a release live at an address that stays the same. Hosted here, a
+        new release takes over only once it answers. On your own server the app
+        is briefly down while the new release starts, and if it fails the one
+        before it is started again.
       </p>
 
       {live && (
@@ -524,20 +537,28 @@ export function DeployPanel({
           )}
           {f.can_edit && (
             <div className="flex flex-wrap gap-2">
-              <button
-                onClick={() => actions.deploy.mutate(release.number)}
-                disabled={actions.deploy.isPending || !!going || !!t.problem}
-                className={primary}
-              >
-                {actions.deploy.isPending
-                  ? "Starting…"
-                  : live?.release_number === release.number
-                    ? `Deploy release ${release.number} again`
-                    : `Deploy release ${release.number}`}
-              </button>
-              {live && (
+              {release.deployable && (
                 <button
-                  onClick={() => actions.takeDown.mutate()}
+                  onClick={() => {
+                    actions.takeDown.reset();
+                    actions.deploy.mutate(release.number);
+                  }}
+                  disabled={actions.deploy.isPending || !!going || !!t.problem}
+                  className={primary}
+                >
+                  {actions.deploy.isPending
+                    ? "Starting…"
+                    : live?.release_number === release.number
+                      ? `Deploy release ${release.number} again`
+                      : `Deploy release ${release.number}`}
+                </button>
+              )}
+              {(live || going) && (
+                <button
+                  onClick={() => {
+                    actions.deploy.reset();
+                    actions.takeDown.mutate();
+                  }}
                   disabled={actions.takeDown.isPending}
                   className={quiet}
                 >
@@ -552,9 +573,14 @@ export function DeployPanel({
       ) : (
         <p className="text-sm text-zinc-500">No deploy target is set yet.</p>
       )}
-      {failure && (
+      {actions.deploy.isError && (
         <p role="alert" className="mt-2 text-sm text-rose-600">
-          {errorText(failure, "The deploy could not start.")}
+          {errorText(actions.deploy.error, "The deploy could not start.")}
+        </p>
+      )}
+      {actions.takeDown.isError && (
+        <p role="alert" className="mt-2 text-sm text-rose-600">
+          {errorText(actions.takeDown.error, "The app could not be taken down.")}
         </p>
       )}
       <History rows={state.history} />

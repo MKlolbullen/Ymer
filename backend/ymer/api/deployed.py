@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import mimetypes
 import posixpath
+from urllib.parse import quote
 
 from flask import Flask
 from sqlalchemy import select
@@ -52,7 +53,7 @@ def _static(req: Request, row: FactoryDeployment) -> Response:
         if not (req.path or "").endswith("/"):
             # /docs -> /docs/, so the page's relative links resolve inside docs/.
             query = req.query_string.decode("latin-1")
-            location = f"/{path}/" + (f"?{query}" if query else "")
+            location = f"/{quote(path)}/" + (f"?{query}" if query else "")
             return Response(status=301, headers={"Location": location})
         path = f"{path}/index.html"
     if path not in files:

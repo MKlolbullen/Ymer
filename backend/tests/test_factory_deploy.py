@@ -80,7 +80,9 @@ def _released(app, client, team, stack="python-api", count=1):
 
 
 def test_hosted_addresses_and_names(app):
-    settings = app.extensions["ymer_settings"].model_copy(update={"factory_deploy_url": None})
+    settings = app.extensions["ymer_settings"].model_copy(
+        update={"factory_deploy_url": None, "deploy_domain": None, "cookie_domain": None}
+    )
     assert deploy.hosted_pattern(settings) is None
     on = settings.model_copy(update={"deploy_domain": "example.app"})
     assert deploy.hosted_url(on, "shop") == "https://shop.example.app"
@@ -91,6 +93,17 @@ def test_hosted_addresses_and_names(app):
     # Deployed apps are public and previews private: they never share a domain.
     same = on.model_copy(update={"preview_domain": "example.app"})
     assert deploy.hosted_pattern(same) is None
+    # Nor a domain Ymer's session cookies cover: they would reach every deployed app.
+    for cookie in ("example.app", ".example.app"):
+        assert deploy.hosted_pattern(on.model_copy(update={"cookie_domain": cookie})) is None
+    assert deploy.hosted_pattern(on.model_copy(update={"cookie_domain": "ymer.test"}))
+    # Ymer's own address is never taken for a deployed app.
+    own = on.model_copy(update={"cors_origins": ["https://shop.example.app"]})
+    assert deploy.name_from_host(own, "shop.example.app") is None
+    # A public URL is kept as given (its path and query may matter).
+    assert deploy.check_public_url("https://a.test/open?next=/docs/") == (
+        "https://a.test/open?next=/docs/"
+    )
     assert deploy.check_name(" My-Shop ".lower()) == "my-shop"
     for bad in ("ab", "-shop", "shop-", "my--shop", "www", "api", "a" * 43, "shöp"):
         with pytest.raises(ValueError):
@@ -277,7 +290,7 @@ def test_a_server_app_is_hosted_in_its_container(app, client, team, echo, monkey
 
 
 def test_hosting_needs_an_address_and_containers(app, client, team, echo):
-    _use(app, DeployHost(echo), factory_deploy_url=None)
+    _use(app, DeployHost(echo), factory_deploy_url=None, deploy_domain=None)
     _released(app, client, team)
     h = team.editor.headers
     client.put(f"{team.url}/deploy/target", json={"kind": "hosted", "name": "shop-one"}, headers=h)
@@ -340,27 +353,56 @@ class FakeClock:
 
 
 class FakeServer:
+    """A Docker host that keeps track of its containers by name and whether they run."""
+
     def __init__(self) -> None:
         self.commands: list[str] = []
         self.uploads: list[bytes] = []
         self.asked: list[tuple[int, str]] = []
         self.closed = 0
         self.status: int | None = 200
-        self.running = False
+        self.containers: dict[str, bool] = {}  # name -> running
         self.build_fails = False
 
+    @property
+    def running(self) -> bool:
+        return any(self.containers.values())
+
     def answer(self, command: str) -> tuple[int, str]:
+        words = command.split()
         if command.startswith("docker version"):
             return 0, "27.3.1\n"
         if command.startswith("docker build"):
             return (1, "npm ERR!") if self.build_fails else (0, "Successfully built")
         if command.startswith("docker container inspect"):
-            return (0, "[]") if self.running else (1, "No such container")
+            return (0, "[]") if words[-1] in self.containers else (1, "No such container")
         if command.startswith("docker run"):
-            self.running = True
+            name = words[words.index("--name") + 1]
+            if name in self.containers:
+                return 125, "Conflict. The container name is already in use"
+            self.containers[name] = True
             return 0, "abc123"
         if command.startswith("docker inspect"):
-            return 0, "true\n" if self.running else "false\n"
+            return 0, "true\n" if self.containers.get(words[-1]) else "false\n"
+        if command.startswith("docker rm -f"):
+            self.containers.pop(words[-1], None)
+            return 0, ""
+        if command.startswith("docker stop"):
+            if words[-1] not in self.containers:
+                return 1, "No such container"
+            self.containers[words[-1]] = False
+            return 0, ""
+        if command.startswith("docker rename"):
+            old, new = words[-2], words[-1]
+            if old not in self.containers or new in self.containers:
+                return 1, "Error response from daemon: rename failed"
+            self.containers[new] = self.containers.pop(old)
+            return 0, ""
+        if command.startswith("docker start"):
+            if words[-1] not in self.containers:
+                return 1, "No such container"
+            self.containers[words[-1]] = True
+            return 0, ""
         if command.startswith("docker image ls"):
             return 0, ""
         return 0, ""
@@ -441,7 +483,7 @@ def test_deploying_to_a_server_over_ssh(app, client, team, monkeypatch):
     # Taking it down removes the container on the server (its data volume stays).
     server.commands.clear()
     client.delete(f"{team.url}/deploy", headers=h)
-    assert server.commands == [f"docker rm -f {container}"]
+    assert server.commands == [f"docker rm -f {container}", f"docker rm -f {container}-previous"]
 
 
 def test_ssh_failures_say_what_to_do(app, client, team):
@@ -499,43 +541,67 @@ def test_the_host_key_is_pinned_even_when_the_deploy_fails(app, client, team):
 
 
 class BrokenServer(FakeServer):
-    """A server where one command times out (raises) or fails."""
+    """A server where, once armed, one command times out (raises) or fails."""
 
     def __init__(self, raises: str = "", fails: str = "") -> None:
         super().__init__()
-        self.running = True
-        self.raises, self.fails = raises, fails
+        self.raises, self.fails, self.armed = raises, fails, False
 
     def answer(self, command):
-        if self.raises and command.startswith(self.raises):
+        if self.armed and self.raises and command.startswith(self.raises):
             raise deploy.DeployError("A command on the server took longer than 120s.")
-        if self.fails and command.startswith(self.fails):
+        if self.armed and self.fails and command.startswith(self.fails):
             return 1, "port is already allocated"
         return super().answer(command)
 
 
-def test_ssh_brings_the_previous_release_back_when_cutover_raises(app, client, team):
-    server = BrokenServer(raises="docker run")
+def _live_then_armed(app, client, team, server):
+    """Release 1 live on the server, then the server armed for the second deploy."""
     _ssh(app, server)
     _released(app, client, team)
     container, _repo, _volume = names(_ssh_target(client, team))
     client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
     work_deploys_once(app)
-    row = db_session.query(FactoryDeployment).one()
-    assert row.status == "failed" and "running again" in row.error
-    assert f"docker rename {container}-previous {container}" in server.commands
-    assert server.commands[-1] == f"docker start {container}"
+    server.armed = True
+    server.commands.clear()
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    rows = db_session.query(FactoryDeployment).order_by(FactoryDeployment.created_at).all()
+    return container, rows
+
+
+def test_ssh_brings_the_previous_release_back_when_cutover_raises(app, client, team):
+    server = BrokenServer(raises="docker run")
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "running again" in second.error
+    assert first.status == "live"
+    assert server.containers == {container: True}
+
+
+def test_ssh_brings_it_back_when_the_stop_itself_fails(app, client, team):
+    server = BrokenServer(raises="docker rename")
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "running again" in second.error
+    assert server.containers == {container: True}
 
 
 def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
     server = BrokenServer(raises="docker run", fails="docker start")
-    _ssh(app, server)
-    _released(app, client, team)
-    container, _repo, _volume = names(_ssh_target(client, team))
+    container, (_first, second) = _live_then_armed(app, client, team, server)
+    assert "failed" in second.error and f"kept on the server as {container}" in second.error
+    assert server.containers == {container: False}
+
+
+def test_ssh_puts_a_release_left_aside_back_before_the_next_deploy(app, client, team):
+    server = BrokenServer()
+    container, _rows = _live_then_armed(app, client, team, server)
+    # As if a deploy died between setting the old release aside and starting the new.
+    server.containers = {f"{container}-previous": False}
+    server.commands.clear()
     client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
     work_deploys_once(app)
-    row = db_session.query(FactoryDeployment).one()
-    assert "failed too" in row.error and f"kept on the server as {container}" in row.error
+    assert f"docker rename {container}-previous {container}" in server.commands
+    assert server.containers == {container: True}
 
 
 def test_ssh_without_tunnels_asks_with_curl_on_the_server(app, client, team, monkeypatch):
@@ -571,7 +637,7 @@ def test_ssh_without_tunnels_asks_with_curl_on_the_server(app, client, team, mon
     assert "AllowTcpForwarding" in state["history"][0]["log"] + state["history"][0]["error"]
 
 
-def test_deploys_wait_their_turn_and_take_down_cancels_them(app, client, team):
+def test_deploys_wait_their_turn_and_take_down_waits_for_a_running_one(app, client, team):
     server = FakeServer()
     _ssh(app, server)
     _released(app, client, team, count=2)
@@ -583,39 +649,38 @@ def test_deploys_wait_their_turn_and_take_down_cancels_them(app, client, team):
     assert second.status_code == 202 and second.get_json()["deploying"]["id"] == first["id"]
     assert second.get_json()["deploying"]["release_number"] == 2
     # Once one runs, another waits behind it and is not claimed meanwhile.
-    running = deploy.claim_next(db_session)
+    held = deploy.claim_next(db_session)
     behind = client.post(f"{team.url}/releases/1/deploy", headers=h)
-    assert behind.status_code == 202 and behind.get_json()["deploying"]["id"] != str(running)
+    assert behind.status_code == 202
+    assert behind.get_json()["deploying"]["id"] != str(held.deployment_id)
     assert deploy.claim_next(db_session) is None
-
-    # Taking the app down while it builds cancels both; the running one, when it
-    # finishes, takes down what it started instead of going live.
+    # Only the worker holding the claim runs it.
     from ymer.factory.runner import deploy_targets_for
 
     targets = deploy_targets_for(app)
-    factory_id = uuid.UUID(team.factory["id"])
+    settings = app.extensions["ymer_settings"]
+    deploy.execute(db_session, held.deployment_id, targets, settings)  # not claimable
+    assert not server.commands
 
-    class TakenDownMeanwhile(FakeServer):
-        def answer(self, command):
-            if command.startswith("docker build"):
-                deploy.take_down(db_session, factory_id, targets)
-            return super().answer(command)
-
-    server.__class__ = TakenDownMeanwhile
-    deploy.execute(db_session, running, targets, app.extensions["ymer_settings"])
-    rows = db_session.query(FactoryDeployment).all()
-    assert {r.status for r in rows} == {"stopped"}
-    assert server.commands[-1].startswith("docker rm -f ymer-")
-    assert "taken down again" in db_session.get(FactoryDeployment, running).log
+    # Taking the app down waits for the running deploy (both would act on one container).
+    refused = client.delete(f"{team.url}/deploy", headers=h)
+    assert refused.status_code == 409 and "running" in refused.get_json()["message"]
+    deploy.execute(db_session, held, targets, settings)
+    statuses = {r.status for r in db_session.query(FactoryDeployment).all()}
+    assert statuses == {"live", "queued"}
+    # Then it takes the app down and cancels the one waiting.
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+    assert {r.status for r in db_session.query(FactoryDeployment).all()} == {"stopped"}
+    assert not server.running
 
 
-def test_a_stale_deploy_that_finishes_still_goes_live(app, client, team):
+def test_a_deploy_given_up_on_does_not_go_live_later(app, client, team):
     from ymer.factory.runner import deploy_targets_for
 
     class GivenUpMeanwhile(FakeServer):
         def answer(self, command):
             if command.startswith("docker build"):
-                row = db_session.get(FactoryDeployment, running)
+                row = db_session.get(FactoryDeployment, held.deployment_id)
                 row.status, row.stop_reason = "failed", "worker lost"
                 db_session.commit()
             return super().answer(command)
@@ -625,10 +690,26 @@ def test_a_stale_deploy_that_finishes_still_goes_live(app, client, team):
     _released(app, client, team)
     _ssh_target(client, team)
     client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
-    running = deploy.claim_next(db_session)
-    deploy.execute(db_session, running, deploy_targets_for(app), app.extensions["ymer_settings"])
-    row = db_session.get(FactoryDeployment, running)
-    assert row.status == "live" and row.error is None
+    held = deploy.claim_next(db_session)
+    deploy.execute(db_session, held, deploy_targets_for(app), app.extensions["ymer_settings"])
+    row = db_session.get(FactoryDeployment, held.deployment_id)
+    assert row.status == "failed" and "given up on" in row.log
+
+
+def test_a_factory_with_a_running_app_cannot_be_deleted(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    page_url = f"{team.base}/pages/{team.factory['id']}"
+    refused = client.delete(page_url, headers=team.owner.headers)
+    assert refused.status_code == 409 and "Take it down" in refused.get_json()["message"]
+    assert client.delete(team.base, headers=team.owner.headers).status_code == 409
+    client.delete(f"{team.url}/deploy", headers=h)
+    assert client.delete(page_url, headers=team.owner.headers).status_code == 204
 
 
 def test_the_public_port_cannot_change_under_a_live_app(app, client, team):
@@ -643,20 +724,27 @@ def test_the_public_port_cannot_change_under_a_live_app(app, client, team):
     assert client.put(f"{team.url}/deploy/target", json=body, headers=h).status_code == 409
 
 
-def test_deploy_keys_survive_a_secret_rotation(app):
+def test_deploy_keys_survive_a_secret_rotation(app, client, team):
     settings = app.extensions["ymer_settings"].model_copy(
         update={"ai_credential_secret": None, "secret_key": "a" * 40}
     )
-    target = FactoryDeployTarget(factory_id=uuid.uuid4(), kind="ssh")
+    target = FactoryDeployTarget(factory_id=uuid.UUID(team.factory["id"]), kind="ssh")
     key = secrets.generate()
     target.ssh_key_encrypted = secrets.encrypt(settings, target.factory_id, key)
+    db_session.add(target)
+    db_session.commit()
     rotated = settings.model_copy(update={"secret_key": "b" * 40})
     with pytest.raises(deploy.DeployError, match="YMER_DEPLOY_SECRET_PREVIOUS"):
         secrets.decrypt(rotated, target)
     carried = rotated.model_copy(update={"deploy_secret_previous": "a" * 40})
+    before = target.ssh_key_encrypted
     assert secrets.decrypt(carried, target) == key
-    # Read once with the old secret, it is saved again with the new one.
-    assert secrets.decrypt(rotated, target) == key
+    assert target.ssh_key_encrypted == before  # reading never rewrites it
+    assert secrets.rekey(db_session, carried) == (1, 0)
+    db_session.expire_all()
+    target = db_session.get(FactoryDeployTarget, target.factory_id)
+    assert secrets.decrypt(rotated, target) == key  # saved with the new secret
+    assert secrets.rekey(db_session, carried) == (0, 0)
 
 
 # --- the customer accepts ----------------------------------------------------------------------
@@ -722,39 +810,53 @@ def test_live_a_server_app_is_hosted_in_docker(app, client, team):
     host = DockerAppHost(build_network=network)
     _use(app, host, factory_image_network=network)
     _released(app, client, team, count=2)
-    h = team.editor.headers
-    client.put(f"{team.url}/deploy/target", json={"kind": "hosted", "name": "live-api"}, headers=h)
-    client.post(f"{team.url}/releases/1/deploy", headers=h)
-    assert work_deploys_once(app) is True
-    state = client.get(f"{team.url}/deploy", headers=h).get_json()
-    assert state["live"] and state["live"]["status"] == "live", state["history"][0]
-    first = db_session.query(FactoryDeployment).filter_by(status="live").one()
-    base = "http://live-api.app.test"
-    docs = app.test_client().get("/docs", base_url=base)
-    assert docs.status_code == 200 and b"swagger" in docs.data.lower()
+    try:
+        h = team.editor.headers
+        client.put(
+            f"{team.url}/deploy/target", json={"kind": "hosted", "name": "live-api"}, headers=h
+        )
+        client.post(f"{team.url}/releases/1/deploy", headers=h)
+        assert work_deploys_once(app) is True
+        state = client.get(f"{team.url}/deploy", headers=h).get_json()
+        assert state["live"] and state["live"]["status"] == "live", state["history"][0]
+        first = db_session.query(FactoryDeployment).filter_by(status="live").one()
+        base = "http://live-api.app.test"
+        docs = app.test_client().get("/docs", base_url=base)
+        assert docs.status_code == 200 and b"swagger" in docs.data.lower()
 
-    def inspect(name: str, fmt: str) -> str:
-        return subprocess.run(
-            ["docker", "inspect", "--format", fmt, name], capture_output=True, text=True
-        ).stdout.strip()
+        def inspect(name: str, fmt: str) -> str:
+            return subprocess.run(
+                ["docker", "inspect", "--format", fmt, name], capture_output=True, text=True
+            ).stdout.strip()
 
-    assert inspect(first.handle, "{{.HostConfig.RestartPolicy.Name}}") == "unless-stopped"
-    assert "/data" in inspect(first.handle, "{{range .Mounts}}{{.Destination}}{{end}}")
+        assert inspect(first.handle, "{{.HostConfig.RestartPolicy.Name}}") == "unless-stopped"
+        assert "/data" in inspect(first.handle, "{{range .Mounts}}{{.Destination}}{{end}}")
 
-    client.post(f"{team.url}/releases/2/deploy", headers=h)
-    assert work_deploys_once(app) is True
-    state = client.get(f"{team.url}/deploy", headers=h).get_json()
-    assert state["live"]["release_number"] == 2, state["history"][0]
-    assert inspect(first.handle, "{{.State.Running}}") == ""  # removed
-    assert app.test_client().get("/docs", base_url=base).status_code == 200
+        client.post(f"{team.url}/releases/2/deploy", headers=h)
+        assert work_deploys_once(app) is True
+        state = client.get(f"{team.url}/deploy", headers=h).get_json()
+        assert state["live"]["release_number"] == 2, state["history"][0]
+        assert inspect(first.handle, "{{.State.Running}}") == ""  # removed
+        assert app.test_client().get("/docs", base_url=base).status_code == 200
 
-    second = db_session.query(FactoryDeployment).filter_by(status="live").one()
-    client.delete(f"{team.url}/deploy", headers=h)
-    assert inspect(second.handle, "{{.State.Running}}") == ""
-    assert app.test_client().get("/docs", base_url=base).status_code == 404
-    subprocess.run(
-        ["docker", "volume", "rm", "-f", f"ymer-deploy-{first.factory_id.hex[:12]}-data"]
-    )
+        second = db_session.query(FactoryDeployment).filter_by(status="live").one()
+        client.delete(f"{team.url}/deploy", headers=h)
+        assert inspect(second.handle, "{{.State.Running}}") == ""
+        assert app.test_client().get("/docs", base_url=base).status_code == 404
+    finally:
+        # Also when an assertion failed: no restartable container or volume is left.
+        names_left = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", "name=ymer-deploy-live-api-"],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        if names_left:
+            subprocess.run(["docker", "rm", "-f", *names_left], capture_output=True)
+        factory_hex = uuid.UUID(team.factory["id"]).hex[:12]
+        subprocess.run(
+            ["docker", "volume", "rm", "-f", f"ymer-deploy-{factory_hex}-data"],
+            capture_output=True,
+        )
 
 
 @pytest.mark.live
@@ -789,20 +891,27 @@ def test_live_deploy_to_a_server_over_ssh(app, client, team):
     check = client.post(f"{team.url}/deploy/check", headers=h).get_json()
     assert check["ok"], check
 
-    for number in (1, 2):
-        client.post(f"{team.url}/releases/{number}/deploy", headers=h)
-        assert work_deploys_once(app) is True
-        state = client.get(f"{team.url}/deploy", headers=h).get_json()
-        assert state["live"] and state["live"]["release_number"] == number, state["history"][0]
-    assert state["target"]["host_key"]  # pinned on the first deploy
-    assert "answered 200" in state["history"][0]["log"]
-    if host in ("127.0.0.1", "localhost"):
-        with urllib.request.urlopen(f"http://127.0.0.1:{public_port}/") as page:
-            assert page.status == 200 and b"<" in page.read()
     target = db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
     container, _repo, volume = names(target)
-    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
-    if host in ("127.0.0.1", "localhost"):
-        gone = subprocess.run(["docker", "inspect", container], capture_output=True)
-        assert gone.returncode != 0
-        subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)
+    try:
+        for number in (1, 2):
+            client.post(f"{team.url}/releases/{number}/deploy", headers=h)
+            assert work_deploys_once(app) is True
+            state = client.get(f"{team.url}/deploy", headers=h).get_json()
+            assert state["live"] and state["live"]["release_number"] == number, state["history"][0]
+        assert state["target"]["host_key"]  # pinned on the first deploy
+        assert "answered 200" in state["history"][0]["log"]
+        if host in ("127.0.0.1", "localhost"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{public_port}/") as page:
+                assert page.status == 200 and b"<" in page.read()
+        assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+        if host in ("127.0.0.1", "localhost"):
+            gone = subprocess.run(["docker", "inspect", container], capture_output=True)
+            assert gone.returncode != 0
+    finally:
+        if host in ("127.0.0.1", "localhost"):
+            # Also when an assertion failed: free the public port for the next run.
+            subprocess.run(
+                ["docker", "rm", "-f", container, f"{container}-previous"], capture_output=True
+            )
+            subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)

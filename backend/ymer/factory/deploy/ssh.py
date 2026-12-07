@@ -13,11 +13,12 @@ each deploy Ymer, over one SSH connection:
 4. asks the app for its health path through an SSH tunnel to that port on the server
    itself, so a firewall in front of the server does not matter (or with curl or wget on
    the server, when it allows no tunnels);
-5. removes the previous release once the new one answers, and older images but the
-   last three. If the new one does not answer, or anything after step 3 fails, it is
-   removed and the previous one is started again. (Between steps 3 and 4 the app is down
-   for as long as the new release takes to start, and requests may reach the new release
-   before it has been checked.)
+5. once the new one answers and is recorded as live, removes the previous release
+   (``retire``), and older images but the last three. If the new one does not answer, or
+   anything from the stop in step 3 on fails, it is removed and the previous one is
+   started again (over a new connection if the old one was lost). (Between steps 3 and 4
+   the app is down for as long as the new release takes to start, and requests may reach
+   the new release before it has been checked.)
 
 The server's host key is pinned on the first connection and checked on every one after.
 Commands are built only from values Ymer controls (names derived from the factory id,
@@ -152,28 +153,32 @@ class SshTarget:
             if code != 0:
                 raise DeployError("The app's image did not build on the server. Its log is below.")
             previous = f"{container}-previous"
+            self._recover(remote, container, previous, say)
             self._check(remote.run(f"docker rm -f {q(previous)}", timeout=60), "clear", previous)
             code, _ = remote.run(f"docker container inspect {q(container)}", timeout=30)
             had_previous = code == 0
-            if had_previous:
-                self._check(
-                    remote.run(f"docker stop -t 20 {q(container)}", timeout=90), "stop", container
-                )
-                self._check(
-                    remote.run(f"docker rename {q(container)} {q(previous)}", timeout=30),
-                    "set aside",
-                    container,
-                )
             try:
+                if had_previous:
+                    self._check(
+                        remote.run(f"docker stop -t 20 {q(container)}", timeout=90),
+                        "stop",
+                        container,
+                    )
+                    self._check(
+                        remote.run(f"docker rename {q(container)} {q(previous)}", timeout=30),
+                        "set aside",
+                        container,
+                    )
                 self._cut_over(remote, job, say, container, volume, tag, port, path)
             except BaseException as exc:
-                # The release before is set aside and stopped: whatever failed, start it
-                # again, and say so only when that worked.
-                restored = self._restore(remote, container, previous, had_previous)
+                # From the stop on, whatever failed: remove the new release and start the
+                # one before it again, and say so only when that worked.
+                restored = self._restore(target, remote, container, previous, had_previous)
                 if isinstance(exc, DeployError):
                     raise DeployError(f"{exc}\n{restored}") from exc
                 raise
-            remote.run(f"docker rm -f {q(previous)}", timeout=60)
+            # The release before stays on the server, stopped, as <name>-previous until
+            # this one is recorded as live (``retire`` removes it then).
             try:
                 self._prune(remote, repo, tag)
             except DeployError:
@@ -228,31 +233,97 @@ class SshTarget:
             say(clip(logs, 6000))
             raise DeployError("The new release started but did not answer. Its output is above.")
 
-    def _restore(self, remote: Remote, container: str, previous: str, had: bool) -> str:
-        """Remove the new release and start the one set aside again. Returns what happened,
-        for the log; never raises."""
+    def _recover(
+        self, remote: Remote, container: str, previous: str, say: Callable[[str], None]
+    ) -> None:
+        """A deploy that failed half-way may have left the app only as <name>-previous.
+        Put it back under its name before anything removes it."""
         q = shlex.quote
+        code, _ = remote.run(f"docker container inspect {q(container)}", timeout=30)
+        if code == 0:
+            return
+        code, _ = remote.run(f"docker container inspect {q(previous)}", timeout=30)
+        if code != 0:
+            return
+        say(f"Found the release before kept as {previous}; it is put back first.")
+        self._check(
+            remote.run(f"docker rename {q(previous)} {q(container)}", timeout=30),
+            "put back",
+            previous,
+        )
+
+    def _restore(
+        self,
+        target: FactoryDeployTarget,
+        remote: Remote,
+        container: str,
+        previous: str,
+        had: bool,
+    ) -> str:
+        """Remove the new release and start the one set aside again, looking at what is
+        on the server first (a command that timed out may still have taken effect). Uses
+        a new connection when the old one was lost. Returns what happened, for the log;
+        never raises."""
         try:
-            remote.run(f"docker rm -f {q(container)}", timeout=60)
-            if not had:
-                return "Nothing was running before, so nothing runs now."
-            kept = previous
-            code, out = remote.run(f"docker rename {q(previous)} {q(container)}", timeout=30)
-            if code == 0:
-                kept = container
-                code, out = remote.run(f"docker start {q(container)}", timeout=60)
-            if code == 0:
-                return "The release before it is running again."
+            return self._restore_on(remote, container, previous, had)
+        except DeployError:
+            pass
+        try:
+            fresh = self._open(target, None)
+        except DeployError as exc:
             return (
-                f"Starting the release before it again failed too; it is kept on the server "
-                f"as {kept}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
+                f"Ymer lost the connection and could not reconnect ({exc}), so it could not "
+                f"start the release before it again. It is kept on the server as {previous} "
+                f"or {container}; deploy again, or start it with docker start."
             )
+        try:
+            return self._restore_on(fresh, container, previous, had)
         except DeployError as exc:
             return (
                 f"Starting the release before it again failed ({exc}); it is kept on the "
                 f"server as {previous} or {container}. Deploy again, or start it with "
                 "docker start."
             )
+        finally:
+            fresh.close()
+
+    def _restore_on(self, remote: Remote, container: str, previous: str, had: bool) -> str:
+        q = shlex.quote
+
+        def exists(name: str) -> bool:
+            return remote.run(f"docker container inspect {q(name)}", timeout=30)[0] == 0
+
+        if had and not exists(previous):
+            # The stop or rename failed: the release before is still under its own name.
+            code, out = remote.run(f"docker start {q(container)}", timeout=60)
+            if code == 0:
+                return "The release before it is running again."
+            return (
+                f"Starting the release before it again failed; it is kept on the server as "
+                f"{container}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
+            )
+        code, out = remote.run(f"docker rm -f {q(container)}", timeout=60)
+        if code != 0 and "No such container" not in out:
+            return (
+                f"Removing the new release failed, so it may still run as {container}"
+                + (f"; the release before it is kept as {previous}" if had else "")
+                + f". Take the app down or deploy again.\n{clip(out, 1000)}"
+            )
+        if not had:
+            return "Nothing was running before, so nothing runs now."
+        code, out = remote.run(f"docker rename {q(previous)} {q(container)}", timeout=30)
+        if code != 0:
+            return (
+                f"Starting the release before it again failed; it is kept on the server as "
+                f"{previous}, and the next deploy puts it back first.\n{clip(out, 1000)}"
+            )
+        code, out = remote.run(f"docker start {q(container)}", timeout=60)
+        if code == 0:
+            return "The release before it is running again."
+        return (
+            f"Starting the release before it again failed; it is kept on the server as "
+            f"{container}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
+        )
 
     def _wait(
         self, remote: Remote, container: str, port: int, path: str, seconds: int
@@ -319,16 +390,26 @@ class SshTarget:
             remote.run(f"docker image rm {shlex.quote(old)}", timeout=60)
 
     def retire(self, old: FactoryDeployment, target: FactoryDeployTarget) -> None:
-        # The deploy itself replaced the container; nothing is left to clean up.
-        return None
+        """The new release is recorded as live: remove the one kept aside for a rollback.
+        A failure is retried (``retry_cleanups``); the next deploy also clears it."""
+        container, _repo, _volume = names(target)
+        previous = f"{container}-previous"
+        remote = self._open(target, None)
+        try:
+            code, out = remote.run(f"docker rm -f {shlex.quote(previous)}", timeout=90)
+            if code != 0 and "No such container" not in out:
+                raise DeployError(clip(out, 1000))
+        finally:
+            remote.close()
 
     def take_down(self, row: FactoryDeployment, target: FactoryDeployTarget) -> None:
         container, _repo, _volume = names(target)
         remote = self._open(target, None)
         try:
-            code, out = remote.run(f"docker rm -f {shlex.quote(container)}", timeout=90)
-            if code != 0 and "No such container" not in out:
-                raise DeployError(clip(out, 1000))
+            for name in (container, f"{container}-previous"):
+                code, out = remote.run(f"docker rm -f {shlex.quote(name)}", timeout=90)
+                if code != 0 and "No such container" not in out:
+                    raise DeployError(clip(out, 1000))
         finally:
             remote.close()
 

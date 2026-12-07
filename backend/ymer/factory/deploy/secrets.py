@@ -62,9 +62,8 @@ def encrypt(settings: Settings, factory_id: uuid.UUID, private_key: str) -> byte
     return nonce + _cipher(settings).encrypt(nonce, private_key.encode(), _aad(factory_id))
 
 
-def decrypt(settings: Settings, target: FactoryDeployTarget) -> str:
-    """The target's private key. One saved with an older secret is saved again with the
-    current one (the caller commits)."""
+def _read(settings: Settings, target: FactoryDeployTarget) -> tuple[str, bool]:
+    """(private key, whether it was saved with an older secret)."""
     data = target.ssh_key_encrypted
     if not data:
         raise DeployError("There is no deploy key. Save the server settings again.")
@@ -73,30 +72,47 @@ def decrypt(settings: Settings, target: FactoryDeployTarget) -> str:
             text = cipher.decrypt(data[:12], data[12:], _aad(target.factory_id)).decode()
         except (InvalidTag, ValueError):
             continue
-        if index:
-            target.ssh_key_encrypted = encrypt(settings, target.factory_id, text)
-        return text
+        return text, index > 0
     raise DeployError(
         "The deploy key cannot be read (the server's secret changed). Set the old secret as "
         "YMER_DEPLOY_SECRET_PREVIOUS on the server, or make a new key in the server settings."
     )
 
 
+def decrypt(settings: Settings, target: FactoryDeployTarget) -> str:
+    """The target's private key. Reading never changes what is stored; ``rekey`` saves
+    keys again with the current secret."""
+    return _read(settings, target)[0]
+
+
 def rekey(session, settings: Settings) -> tuple[int, int]:
-    """Save every deploy key again with the current secret. Returns (rekeyed, unreadable)."""
-    from sqlalchemy import select
+    """Save every deploy key read with an older secret again with the current one.
+    Returns (rekeyed, unreadable). A key an editor replaced meanwhile is left as it is:
+    the update only applies while the stored ciphertext is the one that was read."""
+    from sqlalchemy import select, update
 
     done = bad = 0
     for target in session.scalars(
         select(FactoryDeployTarget).where(FactoryDeployTarget.ssh_key_encrypted.is_not(None))
-    ):
+    ).all():
         before = target.ssh_key_encrypted
         try:
-            decrypt(settings, target)
+            text, old = _read(settings, target)
         except DeployError:
             bad += 1
             continue
-        done += target.ssh_key_encrypted != before
+        if not old:
+            continue
+        result = session.execute(
+            update(FactoryDeployTarget)
+            .where(
+                FactoryDeployTarget.factory_id == target.factory_id,
+                FactoryDeployTarget.ssh_key_encrypted == before,
+            )
+            .values(ssh_key_encrypted=encrypt(settings, target.factory_id, text))
+            .execution_options(synchronize_session=False)
+        )
+        done += result.rowcount
     session.commit()
     return done, bad
 
@@ -128,7 +144,7 @@ def load(private_key: str):
             raise ValueError(
                 "This key has a passphrase. Use a key without one, made only for deploys."
             ) from exc
-        except (paramiko.SSHException, ValueError, TypeError):
+        except (paramiko.SSHException, ValueError, TypeError, IndexError):
             continue
     raise ValueError("This is not a private key Ymer can use (Ed25519, ECDSA or RSA).")
 

@@ -854,20 +854,32 @@ hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migrati
   its data changes must keep working for the release before it (add tables and columns;
   rename or drop them in a later release), or a release that then fails leaves the live
   one with data it cannot read.
-- **When things go wrong**: the deploy holds its claim (`claimed_at`) and checks it again,
-  locked, before it goes live. A deploy that finishes after a person took the app down
-  takes down what it started; one that `fail_stale` gave up on goes live if nothing newer
-  runs. A hosted container's name is saved the moment it starts, so one a lost worker
-  left behind is removed. A replaced release whose clean-up failed keeps the reason
-  `replaced, cleaning up` and is retried by the worker. The SSH host key is pinned as
-  soon as the first connection succeeds, and the server's address is resolved once and
-  checked before connecting (no DNS rebinding to a private address).
-- **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server),
-  cancels a queued or running deploy, and keeps the data volume. Deploying an earlier release is the rollback.
+- **When things go wrong**: a worker runs a deploy only with the claim it got
+  (`deploy.Claim`: id and `claimed_at`) and checks it again, locked, before going live.
+  One that `fail_stale` gave up on never goes live later: a hosted container it started
+  is removed (by its own name), and over SSH the server is left alone for the next
+  deploy. A hosted container's name is saved, together with a place under
+  `YMER_FACTORY_DEPLOY_MAX` (counted under an advisory lock), before it starts, so a
+  failed or lost deploy's container is found and removed. Clean-ups that fail keep the
+  reason `cleaning up` and are retried by the worker. Over SSH, if anything from the
+  stop on fails, Ymer looks at what is on the server (over a new connection if the old
+  one was lost) and starts the release before again; a release left as
+  `<name>-previous` is put back before the next deploy; `-previous` is removed only once
+  the new release is recorded as live. The SSH host key is pinned as soon as the first
+  connection succeeds (only for the server that deploy reached), and the server's
+  address is resolved once and checked before connecting (no DNS rebinding to a private
+  address).
+- **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server, and
+  `-previous` there), cancels a queued deploy, and keeps the data volume. While a deploy
+  is running it answers 409: both would act on the same container. A page or workspace
+  with a deployed (or deploying) app with a container cannot be deleted until it is
+  taken down, since Ymer would forget how to reach it. Deploying an earlier release is the rollback.
 - **TLS**: `GET /api/factory-preview-host?domain=` also answers 200 for names with a live
   hosted deploy, so the bundle's Caddy gets certificates for those only.
-- **Proxy**: a hosted server app gets the request path still percent-encoded, and its
-  query and cookies untouched. A static app's directory without a slash (`/docs`) is
+- **Proxy**: a hosted server app gets the request path still percent-encoded, its query
+  and cookies untouched, and its public address as `Host` (so redirects it builds point
+  there). Hosting is off when `YMER_COOKIE_DOMAIN` covers the deploy domain (Ymer's
+  session cookies would reach the apps), and Ymer's own address is never a hosted name. A static app's directory without a slash (`/docs`) is
   redirected to `/docs/`, so relative links work.
 - **Tests**: `tests/test_factory_deploy.py` (a stand-in app host, a fake SSH server and
   the proxy). Live: `YMER_TEST_SSH_DEPLOY=user@host:port` with

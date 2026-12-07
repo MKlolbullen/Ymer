@@ -22,7 +22,7 @@ import uuid
 from flask import Blueprint, jsonify, request
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select
-from werkzeug.exceptions import BadRequest, Forbidden, NotFound
+from werkzeug.exceptions import BadRequest, Conflict, Forbidden, NotFound
 
 from ymer import audit
 from ymer.ai.indexing import mark_dirty
@@ -190,6 +190,13 @@ def delete_page(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page = scope.get_page(page_id, Role.EDITOR)
     subtree = scope.subtree_ids(page.id)
+    from ymer.factory.deploy import blocking_delete
+
+    if blocking_delete(db_session, page_ids=subtree):
+        raise Conflict(
+            "A Factory app here is deployed (or deploying). Take it down from its Deliver tab "
+            "first, so it does not keep running where Ymer can no longer stop it."
+        )
     keys = db_session.scalars(select(File.storage_key).where(File.page_id.in_(subtree))).all()
     audit.record(
         "page.delete",

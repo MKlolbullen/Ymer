@@ -129,7 +129,7 @@ def register_cli(app: Flask) -> None:
             if once and not worked:
                 while work_previews_once(flask_app):
                     pass
-                while work_deploys_once(flask_app):
+                while work_deploys_once(flask_app, raise_errors=True):
                     pass
                 return
             if not worked:

@@ -22,7 +22,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from ymer.config import Settings
 from ymer.db import db_session
@@ -30,6 +30,8 @@ from ymer.factory.apps import DATA_DIR, AppHost, AppHostError, Deploy, Limits, w
 from ymer.factory.container import ensure_image
 from ymer.factory.deploy import DeployError, Job, Outcome, hosted_url
 from ymer.models import DeployKind, DeployStatus, FactoryDeployment, FactoryDeployTarget
+
+CAPACITY_LOCK = 0x59_4D_44_45  # pg advisory lock key for hosted capacity ("YMDE")
 
 
 def volume_name(job_or_factory) -> str:
@@ -66,7 +68,6 @@ class HostedTarget:
                 "This server runs no app containers (YMER_FACTORY_APPS is off), so it can "
                 "host static apps only. Deploy this app to your own server over SSH."
             )
-        self._check_room(job)
         spec = job.pack.container
         try:
             built = ensure_image(
@@ -78,6 +79,10 @@ class HostedTarget:
         if not built.ok:
             raise DeployError("The app's image did not build. Its log is below.")
         handle = f"ymer-deploy-{name}-{job.deployment.id.hex[:8]}"
+        # Counting the apps and saving this one's handle happen under one lock, so two
+        # deploys at once cannot both take the last place; the saved handle also lets a
+        # failed or lost deploy's container be found and removed.
+        self._reserve(job, handle)
         say(f"Starting {built.image} as {handle}.")
         try:
             started = host.start(
@@ -94,8 +99,9 @@ class HostedTarget:
             with contextlib.suppress(AppHostError):
                 host.stop(handle)  # in case it was created before the error
             raise DeployError(str(exc)) from exc
-        job.started(started.handle)
         try:
+            if started.handle != handle:
+                job.started(started.handle)
             if started.upstream is not None:
                 ok, message = wait_http(
                     started.upstream.rstrip("/") + spec.get("path", "/"),
@@ -113,6 +119,7 @@ class HostedTarget:
                 say("Demo app host: nothing really runs.")
         except BaseException as exc:
             # Whatever went wrong, the new container must not keep running on its own.
+            # (If removing it fails too, the deploy's saved handle is retried later.)
             with contextlib.suppress(AppHostError):
                 host.stop(started.handle)
             if isinstance(exc, AppHostError):
@@ -127,27 +134,44 @@ class HostedTarget:
             app_port=spec["port"],
         )
 
-    def _check_room(self, job: Job) -> None:
+    def _reserve(self, job: Job, handle: str) -> None:
+        """Take one of the server's YMER_FACTORY_DEPLOY_MAX places for this deploy. Apps of
+        other factories count when live or deploying with a container (static apps take
+        no place; a factory replacing its own app does not need a second one)."""
+        db_session.execute(select(func.pg_advisory_xact_lock(CAPACITY_LOCK)))
         running = db_session.scalar(
             select(func.count()).where(
                 FactoryDeployment.kind == self.kind,
-                FactoryDeployment.status == DeployStatus.LIVE.value,
-                FactoryDeployment.static.is_(False),
                 FactoryDeployment.factory_id != job.release.factory_id,
+                or_(
+                    (FactoryDeployment.status == DeployStatus.LIVE.value)
+                    & FactoryDeployment.static.is_(False),
+                    (FactoryDeployment.status == DeployStatus.DEPLOYING.value)
+                    & FactoryDeployment.handle.is_not(None),
+                ),
             )
         )
         if running >= self.settings.factory_deploy_max:
+            db_session.rollback()
             raise DeployError(
                 f"This server already hosts {running} running apps, its limit "
                 "(YMER_FACTORY_DEPLOY_MAX). Take one down, or deploy to your own server."
             )
+        job.started(handle)  # commits, which releases the lock
 
     def _stop(self, row: FactoryDeployment) -> None:
-        if row.handle and self.host is not None:
-            try:
-                self.host.stop(row.handle)
-            except AppHostError as exc:
-                raise DeployError(str(exc)) from exc
+        if not row.handle or row.simulated:
+            return
+        if self.host is None:
+            raise DeployError(
+                f"App containers are off on this server (YMER_FACTORY_APPS), so {row.handle} "
+                "could not be removed. Turn the app host on again, or remove it with "
+                "docker rm -f."
+            )
+        try:
+            self.host.stop(row.handle)
+        except AppHostError as exc:
+            raise DeployError(str(exc)) from exc
 
     def retire(self, old: FactoryDeployment, target: FactoryDeployTarget) -> None:
         self._stop(old)

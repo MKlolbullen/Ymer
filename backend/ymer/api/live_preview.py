@@ -230,7 +230,9 @@ def _forward(req: Request, upstream: str, *, deployed: bool = False) -> Response
         headers.pop("Cookie", None)
         if kept:
             headers["Cookie"] = "; ".join(kept)
-    headers["Host"] = target.netloc
+    # A deployed app gets its public address as Host, so redirects it builds from Host
+    # (FastAPI's trailing-slash ones) point to that, not to the container.
+    headers["Host"] = req.host if deployed else target.netloc
     headers["X-Forwarded-Host"] = req.host
     headers["X-Forwarded-Proto"] = req.scheme
     headers["X-Forwarded-For"] = req.remote_addr or ""

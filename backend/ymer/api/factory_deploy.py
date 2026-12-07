@@ -23,6 +23,7 @@ from typing import Literal
 from flask import Blueprint, current_app, jsonify
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from werkzeug.exceptions import Conflict, NotFound, UnprocessableEntity
 
 from ymer import audit, ratelimit
@@ -192,6 +193,10 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
             target.ssh_host_key = None
         target.ssh_host, target.ssh_port, target.ssh_user = where[1], where[2], where[3]
         target.public_port, target.public_url = body.public_port, public_url
+        if busy is not None and busy.status == "live" and busy.kind == DeployKind.SSH.value:
+            # Only the address people open changed (a move is refused above): the live
+            # deployment and the portal link follow it.
+            busy.url = deploy.ssh_url(target)
         try:
             if body.private_key:
                 target.ssh_key_encrypted = secrets.encrypt(
@@ -216,7 +221,13 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
             "auto_on_accept": body.auto_on_accept,
         },
     )
-    db_session.commit()
+    try:
+        db_session.commit()
+    except IntegrityError as exc:
+        db_session.rollback()
+        if "uq_factory_deploy_targets_name" not in str(exc.orig):
+            raise
+        raise Conflict("Another app already has this address. Pick another name.") from exc
     return jsonify(_state(page, project))
 
 
