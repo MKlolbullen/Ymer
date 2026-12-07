@@ -804,7 +804,7 @@ proxy). Table `factory_previews` (migration 0024).
 
 Code: `ymer/factory/deploy/` (targets, the queue, `hosted.py`, `ssh.py`, `secrets.py`),
 `ymer/api/factory_deploy.py` (the API), `ymer/api/deployed.py` (the public proxy for
-hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migration 0025).
+hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migration 0026).
 
 - **What deploys**: a static web app (pack preview `static`), and a server app whose pack
   ships a container with a port (packs v2 of `python-api` and `flask-react` today). Tools,
