@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ymer.factory.package import changes_between
 from ymer.factory.packs import DEFAULT, PackError, pack_for
+from ymer.lineage import record_release
 from ymer.models import (
     ChangeStatus,
     FactoryChange,
@@ -61,6 +62,18 @@ def can_preview(release: FactoryRelease) -> bool:
         return False
 
 
+def preview_fields(release: FactoryRelease) -> dict:
+    """``preview`` (can it be previewed at all) and ``preview_kind`` ("static" or "live")."""
+    from flask import current_app, has_app_context
+
+    from ymer.config import get_settings
+    from ymer.factory.previews import preview_kind
+
+    settings = current_app.extensions["ymer_settings"] if has_app_context() else get_settings()
+    kind = preview_kind(release, settings)
+    return {"preview": kind is not None, "preview_kind": kind}
+
+
 def create_release(
     session: Session,
     project: FactoryProject,
@@ -88,6 +101,7 @@ def create_release(
     )
     session.add(release)
     session.flush()
+    record_release(session, release)
     # The change requests built since the last release ship in this one.
     for change in session.scalars(
         select(FactoryChange).where(
@@ -151,7 +165,7 @@ def release_json(session: Session, release: FactoryRelease) -> dict:
         "changes": release.changes,
         "approved_by": _person(session, release.approved_by_id),
         "created_at": _iso(release.created_at),
-        "preview": can_preview(release),
+        **preview_fields(release),
         "requests": [
             {"number": c.number, "title": c.title} for c in release_requests(session, release)
         ],

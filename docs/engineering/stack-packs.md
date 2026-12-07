@@ -38,9 +38,25 @@ must stay inside the pack folder, and links are refused.
 | `sandbox.image`, `sandbox.test` | The image builds and checks run in (no network inside), and the command the agent's `run_tests` tool runs. The command may only start allowed programs (`node`, `npm`, `npx`, `python`, `pytest`, `sh`, `cd`, `go`, `cargo`, `dotnet`) joined by `&&`. |
 | `checks` | The folder with the four check scripts. |
 | `deliver.files`, `deliver.run`, `deliver.ci.github`, `deliver.ci.gitlab` | What a delivered release gets. Files never overwrite one the app already has, and may not go into `.git/` or `.ymer-ci/`. |
-| `preview` | `static` when a release opens in the browser as it is. |
+| `preview` | `static` when a release opens in the browser as it is; `container` when its container runs as a live preview (needs `container.port`). |
+| `container` | The Dockerfile the app ships (`dockerfile`, one of `deliver.files`) and how the container check tries it: `port` (and `path`, `ready_seconds`) for a server that must answer HTTP, or `args` (like `["--help"]`) for a tool that must exit 0. |
+| `design` | For stacks with a user interface: `system` (`web` for CSS custom properties, `native` for a theme module), `guide` (the design guide given to the build agent, at most 8,000 characters), `starter` (app path -> pack file, added before the first task unless the app has it) and `tokens` (the starter file whose colours the design check measures). See [Design](#design). |
 | `reference`, `feature` | Optional templates; `{{app}}`, `{{name}}`, `{{title}}` and `{{detail}}` are filled in. |
 | `components`, `keywords` | Used by the demo planner (`YMER_AI_PROVIDER=fake`). |
+
+## Design
+
+A pack with a `design` section gets the design quality pass (DEVELOPMENT.md, "Design
+quality of built apps"): its starter design system is added to every app before the
+first task, its guide goes into every task's context, and its checks gain a **Design**
+step that reads the UI for contrast, labels, names, focus styles, placeholder copy and
+use of the design tokens. The built-in UI packs share one starter (`design/theme.css`,
+or `design/theme.ts` for Expo) and one guide per system; a pack may bring its own, as
+long as the tokens file names its colours `--color-text`, `--color-text-muted`,
+`--color-bg`, `--color-surface`, `--color-accent`, `--color-on-accent`, `--color-danger`
+and `--color-success` (or `text`, `textMuted`, ... in `light: {}` and `dark: {}` blocks
+of a theme module). A reference app should be built on the starter: `reference_files()`
+puts the starter under it.
 
 ## Trust, digests and pinning
 
@@ -86,13 +102,16 @@ it loses nothing but the pins.
 
 | Pack | Status | Runs on | Checks in the sandbox | Built by the delivered CI |
 | --- | --- | --- | --- | --- |
-| `static-web`, `python-cli`, `flask-react`, `node-cli`, `python-api` | supported | web, server, terminal | see DEVELOPMENT.md | the same checks |
+| `static-web`, `python-cli`, `flask-react`, `node-cli`, `python-api` | supported | web, server, terminal | see DEVELOPMENT.md; version 2 of the last four adds the container check, and `flask-react`@2 and `python-api`@2 preview live; `static-web`@2 and `flask-react`@3 add the design system and check | the same checks |
 | `expo-mobile` | experimental | Android, iOS | tsc, offline Android JS bundle (`expo export`), Jest, a smoke render of `App` | a debug APK on every push; an iOS simulator build when run by hand |
 | `electron-desktop` | experimental | Linux, Windows, macOS | syntax, package and page check, `node --test`, the app's window opening under Xvfb | unsigned AppImage and .deb, Setup .exe and .dmg |
 | `nextjs-web` | experimental | web | `tsc`, `next build`, Vitest, `next start` serving `/` and `/api/health` | the same checks; a Dockerfile |
 | `go-api` | experimental | server (one static binary) | gofmt and `go vet`, `go build`, `go test`, the server answering `/health` | the same checks; a distroless Dockerfile |
 | `rust-cli` | experimental | Linux, Windows, macOS | `cargo fmt` and clippy, `cargo build`, `cargo test`, `--help` and `--version` | the same checks, then release binaries for all three systems |
 | `dotnet-api` | experimental | server | `dotnet format`, `dotnet build -warnaserror`, `dotnet test` (xUnit), the API answering `/health` | the same checks; a Dockerfile |
+
+Version 2 of `expo-mobile`, `electron-desktop` and `nextjs-web` adds the design system,
+guide and check; their reference apps are built on it.
 
 The two new packs are experimental because their native builds (Gradle, Xcode,
 electron-builder) only run in the delivered CI and have not run there yet, and because

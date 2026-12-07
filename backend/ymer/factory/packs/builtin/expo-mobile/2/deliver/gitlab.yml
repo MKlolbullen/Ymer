@@ -1,0 +1,31 @@
+# Written by Ymer Factory: the checks Ymer runs before every release (type check, the
+# Android JavaScript bundle, tests and a smoke render), using the scripts in .ymer-ci/,
+# and a debug Android APK you can start by hand. Edit freely.
+stages:
+  - checks
+  - package
+
+ymer-checks:
+  stage: checks
+  image: node:22-slim
+  timeout: 20 minutes
+  before_script:
+    - if [ -f package-lock.json ]; then npm ci; else npm install; fi
+  script:
+    - sh .ymer-ci/lint.sh
+    - sh .ymer-ci/build.sh
+    - sh .ymer-ci/test.sh
+    - sh .ymer-ci/smoke.sh
+
+android-apk:
+  stage: package
+  image: reactnativecommunity/react-native-android:latest
+  timeout: 45 minutes
+  when: manual
+  script:
+    - if [ -f package-lock.json ]; then npm ci; else npm install; fi
+    - npx expo prebuild --platform android --no-install
+    - cd android && ./gradlew assembleDebug --no-daemon
+  artifacts:
+    paths:
+      - android/app/build/outputs/apk/debug/*.apk

@@ -32,7 +32,7 @@ from ymer import ratelimit
 from ymer.ai import AiError, AiRefused, AiServices, ChatRequest, get_ai, prompts
 from ymer.ai.generate import create_database, mindmap_state
 from ymer.ai.indexing import mark_dirty, page_chunks
-from ymer.ai.personal import Provider, profile_chat, user_ai
+from ymer.ai.personal import Provider, local_ai, profile_chat, user_ai
 from ymer.ai.retrieval import semantic_search
 from ymer.api.pages import _require_can_create_under, page_json
 from ymer.api.validation import parse_body
@@ -115,7 +115,9 @@ def status():
         semantic_search=ai.embedder is not None,
         provider=ai.chat.name if ai.chat else None,
         model=ai.chat.model if ai.chat else None,
-        embedding_model=ai.embedder.model if ai.embedder else None,
+        embedding_model=getattr(ai.embedder, "remote_model", ai.embedder.model)
+        if ai.embedder
+        else None,
         demo=ai.demo,
         inline_indexing=settings.ai_index_inline,
     )
@@ -147,6 +149,7 @@ class AssistBody(BaseModel):
     action: Literal["improve", "fix", "shorten", "expand", "summarize", "bullets", "custom"]
     text: str = Field(default="", max_length=MAX_ASSIST_CHARS)
     instruction: str = Field(default="", max_length=1000)
+    local_provider_id: str | None = Field(default=None, min_length=1, max_length=40)
 
 
 @ai_bp.post("/pages/<uuid:page_id>/ai/assist")
@@ -156,7 +159,8 @@ def assist(workspace_id: uuid.UUID, page_id: uuid.UUID):
     body = parse_body(AssistBody)
     minimum = Role.VIEWER if body.action in prompts.READ_ONLY_ACTIONS else Role.EDITOR
     page = scope.get_page(page_id, minimum)
-    chat = user_ai().require_chat()
+    services = local_ai(body.local_provider_id) if body.local_provider_id else user_ai()
+    chat = services.require_chat()
     if body.action == "custom" and not body.instruction.strip():
         raise UnprocessableEntity("Say what the AI should do with the text.")
     text = body.text.strip() or page_text(page)
@@ -176,7 +180,7 @@ def assist(workspace_id: uuid.UUID, page_id: uuid.UUID):
             max_tokens=8000,
         )
     )
-    return jsonify(action=body.action, text=result.strip(), demo=user_ai().demo)
+    return jsonify(action=body.action, text=result.strip(), demo=services.demo)
 
 
 # --- semantic search ------------------------------------------------------------------
@@ -228,10 +232,15 @@ class AskBody(BaseModel):
     conversation_id: uuid.UUID | None = None
     context_page_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
     provider: Literal["server"] | Provider | None = None
+    local_provider_id: str | None = Field(default=None, min_length=1, max_length=40)
     model: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 def _ask_services(body: AskBody) -> AiServices:
+    if body.local_provider_id:
+        if body.provider is not None or body.model is not None:
+            raise UnprocessableEntity("Choose one model for the question.")
+        return local_ai(body.local_provider_id)
     if body.provider is None:
         if body.model is not None:
             raise UnprocessableEntity("Select a saved provider to override its model.")

@@ -7,6 +7,7 @@ from flask import Blueprint, current_app, request
 from ymer import ratelimit
 from ymer.api.ai import ai_bp, ai_status_bp
 from ymer.api.ai_models import bp as ai_models_bp
+from ymer.api.ai_models import providers_bp
 from ymer.api.ai_settings import bp as ai_settings_bp
 from ymer.api.auth import auth_bp
 from ymer.api.dashboard import dashboard_bp
@@ -18,9 +19,12 @@ from ymer.api.factory_ci import ci_bp
 from ymer.api.factory_deliver import deliver_bp, preview_bp
 from ymer.api.files import files_bp
 from ymer.api.health import health_bp
+from ymer.api.lineage import lineage_bp
+from ymer.api.live_preview import host_bp as preview_host_bp
 from ymer.api.pages import pages_bp
 from ymer.api.polish import polish_bp
 from ymer.api.portal import customer_bp, portal_admin_bp, public_bp
+from ymer.api.proposals import proposals_bp
 from ymer.api.search import search_bp
 from ymer.api.templates import templates_bp
 from ymer.api.workspaces import workspaces_bp
@@ -69,6 +73,8 @@ api_bp.register_blueprint(auth_bp)
 api_bp.register_blueprint(workspaces_bp)
 api_bp.register_blueprint(pages_bp)
 api_bp.register_blueprint(polish_bp)
+api_bp.register_blueprint(proposals_bp)
+api_bp.register_blueprint(lineage_bp)
 api_bp.register_blueprint(documents_bp)
 api_bp.register_blueprint(files_bp)
 api_bp.register_blueprint(databases_bp)
@@ -77,11 +83,13 @@ api_bp.register_blueprint(search_bp)
 api_bp.register_blueprint(ai_status_bp)
 api_bp.register_blueprint(ai_settings_bp)
 api_bp.register_blueprint(ai_models_bp)
+api_bp.register_blueprint(providers_bp)
 api_bp.register_blueprint(ai_bp)
 api_bp.register_blueprint(templates_bp)
 api_bp.register_blueprint(factory_bp)
 api_bp.register_blueprint(deliver_bp)
 api_bp.register_blueprint(preview_bp)
+api_bp.register_blueprint(preview_host_bp)
 api_bp.register_blueprint(changes_bp)
 api_bp.register_blueprint(budget_bp)
 api_bp.register_blueprint(ci_bp)

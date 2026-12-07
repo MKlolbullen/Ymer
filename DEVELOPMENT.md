@@ -701,11 +701,13 @@ the first release is `released`; building again stays possible.
   release. The factory's `delivery` block shows what is unreleased (`added`, `changed`,
   `removed`), which the Review section lists.
 - **Packaging** (`ymer/factory/package.py`): a delivered release gets `RELEASE.md` (how to
-  run and test it, the notes), a `.gitignore` and, for `python-cli` and `flask-react`, a
-  `Dockerfile` (multi-stage for Flask + React). Fixed templates, not model output, and a
+  run and test it, the notes), a `.gitignore` and, for `python-cli`, `node-cli`,
+  `python-api` and `flask-react`, a `Dockerfile` (multi-stage for Flask + React), which
+  the container check builds and tries (see "Containers and live previews" below). Fixed templates, not model output, and a
   file the build already wrote wins. `GET /releases/<n>/download` returns it as a zip
   under one folder, with stable ordering and timestamps.
-- **Preview** (static web apps with an `index.html`): `POST /releases/<n>/preview`
+- **Preview** (static web apps with an `index.html`; server apps get a live preview,
+  below): `POST /releases/<n>/preview`
   returns a signed link (`itsdangerous`, `YMER_FACTORY_PREVIEW_MINUTES`) under
   `/api/factory-preview/<token>/...`, which serves the release's files without the login
   header, since an iframe cannot send one. Every response carries
@@ -726,14 +728,77 @@ the first release is `released`; building again stays possible.
 
 Assumptions for F4, open to change:
 
-- Ymer writes a Dockerfile but does not build or publish images: that needs network and
-  a Docker daemon with registry credentials, which belongs in the team's CI.
-- Only static web apps preview in the page. Previewing the Flask + React stack would need
-  a running container per preview, which can come with a hosted sandbox.
+- Ymer builds the Dockerfile it delivers (the container check) but does not publish
+  images: that needs registry credentials, which belong in the team's CI (or in the
+  one-step deploy to come).
 - A push runs in the request (up to two minutes). Tokens are never stored, so each push
   asks for one; a stored deploy key per factory could come later.
 - Releases store a full copy of the files in Postgres (JSONB). That is fine for apps of a
   few hundred files; large apps would move to object storage.
+
+### Containers and live previews
+
+Code: `ymer/factory/apps/` (where apps' own containers run), `ymer/factory/container.py`
+(the check), `ymer/factory/previews.py` (previews), `ymer/api/live_preview.py` (the
+proxy). Table `factory_previews` (migration 0024).
+
+- **App host** (`YMER_FACTORY_APPS`, `auto` follows `YMER_FACTORY_SANDBOX`): `docker`
+  runs the `docker` CLI (it honours `DOCKER_HOST`, so apps can run on another machine),
+  `modal` builds the image with `Image.from_dockerfile` and runs it in a Modal Sandbox
+  behind an encrypted tunnel, `fake` runs nothing. Separate from the build sandbox: an
+  image build may use the network (`YMER_FACTORY_IMAGE_NETWORK=default`, or `none`), and
+  a preview keeps running. Running apps get memory, CPU and process limits
+  (`YMER_FACTORY_APP_MEMORY` 512m, `YMER_FACTORY_APP_CPUS` 0.5), no capabilities, no
+  privilege escalation, a label with their end time, and their port published on
+  127.0.0.1 only (`YMER_FACTORY_PREVIEW_PUBLISH_HOST`, or `YMER_FACTORY_PREVIEW_NETWORK`
+  to join a Docker network instead).
+- **Container check**: stacks whose pack has a `container` section (packs v2 of
+  `python-cli`, `node-cli`, `python-api`, `flask-react`) get a fifth check, "Container",
+  after the four sandbox steps. It builds the image from the app's files plus the pack's
+  delivery files (exactly what a release ships), then waits for a server to answer HTTP
+  below 500 on its port (`python-api` at `/docs`, `flask-react` at `/`), or runs a tool
+  with `--help`. A failure blocks the release and becomes a fix task like any other
+  check; a host that is off or broken marks the step "skipped" and does not block. The
+  image is tagged by the files and the pack digest, so a preview of the same files
+  reuses it. Factories pinned to v1 packs keep four checks until their architecture is
+  designed again.
+- **Live previews**: `POST /releases/<n>/preview` answers `{kind: "live", preview}` for
+  those stacks (`{kind: "static", url}` stays for static web apps). The factory worker
+  builds or reuses the image, starts it and waits for it to answer, in a thread of its
+  own so a preview never waits behind a build (`flask factory-worker`; with
+  `YMER_FACTORY_RUN_INLINE` a request thread). `GET /preview` follows it (the frontend
+  polls every 2 s while it starts); `DELETE /preview` stops it (editor). The portal has
+  the same for the customer: `POST /api/portal/<secret>/releases/<n>/preview` and
+  `GET /api/portal/<secret>/preview`.
+- **Addresses**: one per factory, `YMER_FACTORY_PREVIEW_URL` with `*` replaced by a
+  20-character name derived from the factory id and the server secret (so the address,
+  and its TLS certificate, stay the same across releases). `YMER_PREVIEW_DOMAIN=x` is
+  short for `https://*.x`. In development `http://*.preview.localhost:5000` works with no
+  DNS: browsers send `*.localhost` to this machine.
+- **The proxy**: a WSGI middleware in front of Flask sends every request whose Host is a
+  preview address to `live_preview.serve`; Ymer's own routes are never reachable there.
+  The link the API returns carries `?ymer_preview_token=` (signed; a team member's token
+  checks viewer access to the factory on use, a customer's checks that their private link
+  is still the one it was made with). The proxy swaps it for an HttpOnly cookie for that
+  address only (`SameSite=None; Secure; Partitioned` over HTTPS so it also works in
+  Ymer's frame), redirects to the clean address, strips the cookie before forwarding,
+  and streams the answer. A starting preview shows a page that reloads itself; a stopped
+  one says so. WebSockets are not forwarded. `GET /api/factory-preview-host?domain=`
+  answers 200 only for known preview names (Caddy's on-demand TLS `ask`).
+- **Lifetime**: a newer release's preview replaces the running one once it answers.
+  Previews stop after `YMER_FACTORY_PREVIEW_IDLE_MINUTES` (30) without a visit, after
+  `YMER_FACTORY_PREVIEW_MAX_MINUTES` (240) in all, and the least recently visited stops
+  when more than `YMER_FACTORY_PREVIEW_MAX` (5) run. The worker also removes preview
+  containers it does not know and fails previews whose worker vanished mid-start.
+- **Mobile and desktop packs** have no live preview yet. A sensible one for `expo-mobile`
+  is the Expo web export of the same code (react-native-web) served like a static app;
+  it needs those packages in the sandbox image. `electron-desktop` apps need a desktop:
+  customers download the release or the installers its CI builds.
+- **Tests**: `tests/test_factory_previews.py` (a stand-in app host and a real HTTP server
+  as the app); `pytest -m live -k docker` builds and runs each stack's container for
+  real and opens the Flask + React and FastAPI previews through the proxy
+  (`YMER_TEST_IMAGE_NETWORK=host` where the internet is only reachable through a proxy on
+  the machine).
 
 ### Stage F5: iterating on a built app
 
@@ -812,7 +877,9 @@ means per stack) and `workflows.py` (the delivered CI files).
   | dotnet-api | `dotnet format whitespace --verify-no-changes` | `dotnet build -c Release -warnaserror` | the API starts and `GET /health` says ok |
   | nextjs-web | `tsc --noEmit` | `next build` (webpack in the sandbox, since its node_modules is a link) | `next start` serves `/` as HTML and `GET /api/health` says ok |
 
-  Tests are the stack's `sandbox_test`. Lint selects errors only (syntax, undefined
+  Tests are the stack's `sandbox_test`. Stacks with a designed UI then get a **Design**
+  check (see "Design quality of built apps" below), and stacks that ship a container the
+  container check. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
   built before that, lint falls back to compiling every file and says so. The demo
   sandbox recognises the scripts: lint, build and smoke pass when every Python file parses.
@@ -857,6 +924,47 @@ Assumptions for checks, open to change:
   released. A release made with the gate off is not checked afterwards.
 - Auto-fix is off by default, because each fix build spends tokens.
 
+
+### Design quality of built apps
+
+Apps the Factory builds for customers should look designed, not like a default page.
+Packs with a user interface (`static-web`@2, `flask-react`@3, `nextjs-web`@2,
+`electron-desktop`@2, `expo-mobile`@2) carry a `design` section (see
+[stack packs](docs/engineering/stack-packs.md#design)), which does three things.
+Code: `ymer/factory/design.py` (the check), the packs' `design/` folders.
+
+- **A starter design system.** Before the first task, the build adds the pack's starter
+  to the app (`Workbench.add_design_system`, logged as "Added the design system"): for
+  web and desktop a `theme.css` with colour, type, space, radius, shadow and motion
+  tokens, light and dark palettes (system setting, or `data-theme`), styles for the
+  base elements, and a small set of classes (app header, page header, card, list, field,
+  button variants, badge, alert, empty state, skeleton); for mobile a `src/theme.ts`
+  with light and dark palettes, spacing, radius, a type scale, the touch target size and
+  `useTheme()`. A file the app already has is never replaced, so a palette the build
+  tuned survives rebuilds.
+- **A design guide for the build agent.** The pack's `design/GUIDE.md` goes into every
+  task's context in `<design_guide>` tags: use the tokens, layout and hierarchy, the
+  loading, empty, error and success states of every view, accessibility, copy written
+  for the product, no outside fonts or images. The architecture stage also writes a
+  **Design direction** for UI stacks (personality, accent colour, greys, corners,
+  density, key screens and their states), shown in the Architecture document; the first
+  UI task tunes the starter palette to it.
+- **A design check.** After the four sandbox steps, `check_design` reads the app's UI
+  files (no sandbox; tests, `node_modules`, a Flask `backend/` and Electron's `main/`
+  are skipped) and fails on: the design system deleted or not loaded; text tokens below
+  4.5:1 contrast in the light or dark palette (`text`, `text-muted`, `accent`, `danger`,
+  `success` on `bg`/`surface`, `on-accent` on `accent`); an HTML page without `lang` or
+  a viewport; an `img`/`Image` without alt; an input, select, textarea or `TextInput`
+  without a label; a button or `Pressable` without a name; a `:focus` rule that removes
+  the outline with nothing in its place; lorem ipsum; more than 12 different literal
+  colours outside the design system. It warns about a few literal colours, pixel font
+  sizes, many inline styles, no top-level heading, `alert()` dialogs and "Hello world".
+  A failure blocks the release and becomes a fix task with the report, like any check.
+
+Factories pinned to the earlier pack versions keep their old checks until their
+architecture is designed again. The check reads source text, so it catches the usual
+signs of a generic UI, not every visual problem: the live preview is still where a
+person judges the result.
 
 ### Factory eval: the success rate on sample ideas (YM-01-06)
 
@@ -1141,3 +1249,60 @@ existing runner and does not change task, approval, budget or release policies.
 ### Release acceptance (YM-05-09)
 
 The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.
+
+
+### Local AI Phase 1 (LA-01)
+
+Use a server default `YMER_AI_PROVIDER=local` with `YMER_AI_BASE_URL` and
+`YMER_AI_MODEL`, or register named entries with `provider: "local"` in the
+existing `YMER_AI_MODELS` catalog. Ollama/vLLM must expose the OpenAI-compatible
+/v1 API, including chat/completions, models and (for embedding) embeddings.
+Local model keys remain in server environment variables referenced by api_key_env.
+Account settings, Ask AI, writing assist and Factory planning/building can select
+these entries. No arbitrary user-supplied outbound URLs or silent cloud fallback.
+
+Embeddings remain installation-wide to preserve one consistent workspace vector
+index. Set YMER_AI_EMBEDDING_PROVIDER=local and optionally
+YMER_AI_LOCAL_EMBEDDING_ID to a local catalog entry with embed_model. Alternatively
+configure AI_EMBEDDING_BASE_URL and AI_EMBEDDING_MODEL through the existing YMER_
+settings. Restart API and workers together and run flask --app wsgi ai-reindex
+then ai-worker after changing the embedding configuration. Local vector spaces
+are distinguished by endpoint and model; if weights change behind the same
+endpoint/model, use a new model ID and reindex. The local adapter uses no HTTP
+proxy/redirect or automatic retry; model capability probes use synthetic input.
+
+
+### Living Specs LS-01 — proposal-only workspace tools
+
+Migration 0026 adds a durable review queue. Workspace editors (or guests with
+editor access to the selected parent/target) can submit typed proposals for new
+documents, empty databases and page-title changes. Review checks both the current
+reviewer and initiating actor. Proposal acceptance locks the proposal and
+applies a single transaction; duplicate acceptance does not create another page.
+Rename proposals record the original title and reject stale edits. Existing
+document bodies are never replaced out of band from Yjs.
+
+Set YMER_FACTORY_WORKSPACE_PROPOSALS=true on API/Factory workers to expose
+propose_document to real build agents. The worker binds the source run and actor
+itself and can only propose documents directly inside its Factory page; proposal
+and audit are persisted by the fenced worker transaction. Replays of the same
+call ID are deduplicated and a run is capped at 20 proposals. The demo agent does
+not generate these calls. The review queue checks current permissions and is
+excluded from offline disk caches. No direct-write mode is implemented.
+
+See [Living Specs](docs/wiki/Living-Specs.md) for user and API details. Full
+lineage edges, shared memory, database row changes, mind-map/link tools and
+live-document patches remain future increments.
+
+
+### LS-02 — Living specification lineage
+
+Migration 0027 stores typed lineage_edges with indexed source/target endpoints
+and foreign keys to the supporting page, proposal, run and release. Writes are
+server-derived, idempotent and transactional with accepted proposals, passed
+runs and approved releases. Existing recorded relationships are backfilled.
+The read API checks current visibility of both endpoints before its 100-edge
+limit; proposal nodes require review access. No agent-supplied edge endpoint,
+raw prompt, payload, build context or public link is exposed. Page and Factory
+run panels show the graph. Deleting a supporting entity cascades its edges.
+This records provenance, not a claim that every spec has been implemented.

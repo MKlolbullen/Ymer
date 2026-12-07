@@ -209,7 +209,7 @@ class WorkspaceScope:
             stmt = stmt.where(Page.parent_id == parent_id)
         elif roots_only:
             stmt = stmt.where(Page.parent_id.is_(None))
-        stmt = stmt.order_by(Page.position, Page.created_at)
+        stmt = stmt.order_by(Page.position, Page.created_at, Page.id)
 
         result: list[tuple[Page, Role]] = []
         if self.is_owner:

@@ -1,6 +1,6 @@
 import enum
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     Boolean,
@@ -72,6 +72,14 @@ class Page(TimestampMixin, Base):
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
+    # PostgreSQL now() is fixed at transaction start. Pages created within one
+    # transaction need distinct creation times for natural sibling ordering.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+    )
     workspace_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
     )

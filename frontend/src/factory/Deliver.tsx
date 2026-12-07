@@ -4,13 +4,16 @@
  */
 import { CircleCheck } from "lucide-react";
 import { useState } from "react";
+import { useSearchParams } from "react-router";
 
 import { Icon } from "@/components/icons";
+import { LineagePanel } from "@/lineage/LineagePanel";
 import { apiOrigin, downloadFromApi } from "@/lib/api";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
 import { Checks } from "./Checks";
+import { LivePreviewPanel } from "./LivePreviewPanel";
 import {
   canBuild,
   previewLink,
@@ -19,6 +22,8 @@ import {
   releaseDownloadPath,
   runActive,
   useFactoryMutations,
+  useLivePreview,
+  useLivePreviewActions,
   useReleases,
   type Changes,
   type Factory,
@@ -155,6 +160,29 @@ export function Review({ page, factory: f }: { page: Page; factory: Factory }) {
 }
 
 function Preview({ page, release }: { page: Page; release: FactoryRelease }) {
+  if (release.preview_kind === "live") return <LivePreviewSection page={page} release={release} />;
+  return <StaticPreview page={page} release={release} />;
+}
+
+function LivePreviewSection({ page, release }: { page: Page; release: FactoryRelease }) {
+  const live = useLivePreview(page.workspace_id, page.id, true);
+  const { start, stop } = useLivePreviewActions(page.workspace_id, page.id);
+  const failure = start.error ?? stop.error;
+  return (
+    <LivePreviewPanel
+      release={release.number}
+      preview={live.data}
+      onStart={() => start.mutate(release.number)}
+      onStop={() => stop.mutate()}
+      busy={start.isPending || stop.isPending}
+      error={failure ? errorText(failure, "The preview could not be started.") : null}
+      buttonClass={secondary}
+      quietClass={quiet}
+    />
+  );
+}
+
+function StaticPreview({ page, release }: { page: Page; release: FactoryRelease }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -163,7 +191,7 @@ function Preview({ page, release }: { page: Page; release: FactoryRelease }) {
     setError(null);
     try {
       const link = await previewLink(page.workspace_id, page.id, release.number);
-      setUrl(apiOrigin(link.url));
+      if (link.kind === "static") setUrl(apiOrigin(link.url));
     } catch (e) {
       setError(errorText(e, "The preview could not be opened."));
     } finally {
@@ -303,6 +331,8 @@ function Push({ page, factory: f, release }: { page: Page; factory: Factory; rel
 export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) {
   const latest = f.delivery.latest_release;
   const releases = useReleases(page.workspace_id, page.id, f.delivery.release_count > 1);
+  const [params] = useSearchParams();
+  const linkedRelease = params.get("release");
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const download = (r: FactoryRelease) => {
     setDownloadError(null);
@@ -359,6 +389,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
               </p>
             )}
           </div>
+          <LineagePanel key={latest.id} workspaceId={page.workspace_id} kind="release" id={latest.id} />
           <Preview key={latest.id} page={page} release={latest} />
           <Push key={`push-${latest.id}`} page={page} factory={f} release={latest} />
           {(releases.data?.length ?? 0) > 1 && (
@@ -366,7 +397,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
               <h3 className="mb-1 text-sm font-medium">Earlier releases</h3>
               <ul className="space-y-1 text-sm">
                 {releases.data!.slice(1).map((r) => (
-                  <li key={r.id} className="flex flex-wrap items-center gap-x-3">
+                  <li key={r.id} className={`flex flex-wrap items-center gap-x-3 ${linkedRelease === r.id ? "rounded border border-brand-500 p-2" : ""}`}>
                     <span className="font-medium">Release {r.number}</span>
                     <span className="text-zinc-500">
                       {r.file_count} files · {timeAgo(r.created_at)}
@@ -374,6 +405,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
                     <button onClick={() => download(r)} className={quiet}>
                       Download
                     </button>
+                    {linkedRelease === r.id && <div className="w-full"><LineagePanel workspaceId={page.workspace_id} kind="release" id={r.id} /></div>}
                   </li>
                 ))}
               </ul>

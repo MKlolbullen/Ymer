@@ -26,8 +26,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from werkzeug.exceptions import HTTPException
 
 from ymer.ai.providers import AiError, ChatProvider
 from ymer.config import Settings
@@ -44,6 +46,7 @@ from ymer.factory.lease import (
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
+from ymer.lineage import record_passed_run
 from ymer.models import (
     ChangeStatus,
     DatabaseProperty,
@@ -57,6 +60,7 @@ from ymer.models import (
     PropertyType,
     RunStatus,
 )
+from ymer.proposals import propose_factory_document
 
 log = logging.getLogger(__name__)
 
@@ -275,6 +279,7 @@ class Workbench:
         }
         self.tests_passed = False
         self.simulated = False
+        self.workspace_tools = False
 
     def _event(self, kind: str, title: str, detail: str | None = None) -> None:
         log_event(self.session, self.run, kind, title, detail)
@@ -290,6 +295,17 @@ class Workbench:
         else:
             row.content, row.run_id = content, self.run.id
         self.files[path] = content
+
+    def add_design_system(self) -> list[str]:
+        """Add the pack's starter design system to an app that does not have it yet (the
+        first build of a stack with a designed UI). Files the app already has are kept:
+        the build may have tuned the palette to the product."""
+        added = []
+        for path, content in self.stack.design_files().items():
+            if path not in self.files:
+                self._save(path, content)
+                added.append(path)
+        return added
 
     def _exec(self, command: str) -> tuple[bool, str]:
         result = self.sandbox.run(
@@ -308,6 +324,18 @@ class Workbench:
         data = call.input
         try:
             match call.name:
+                case "propose_document":
+                    if not self.workspace_tools:
+                        return ToolResult(call.id, "Workspace proposals are disabled.", True)
+                    try:
+                        with self.session.begin_nested():
+                            proposal = propose_factory_document(
+                                self.session, self.run, call.id, data
+                            )
+                    except (HTTPException, ValidationError):
+                        return ToolResult(call.id, "Proposal was invalid or not permitted.", True)
+                    # The normal fenced worker commit includes proposal and audit atomically.
+                    return ToolResult(call.id, f"Proposal {proposal.id} is awaiting human review.")
                 case "list_files":
                     listing = "\n".join(
                         f"{p} ({len(c)} chars)" for p, c in sorted(self.files.items())
@@ -385,11 +413,17 @@ def _stop_requested(session: Session, run: FactoryRun) -> bool:
 def run_context(ctx: dict, stack: Pack | None = None) -> str:
     """``stack`` is the run's resolved pack; without it, the pin in ``ctx`` is resolved."""
     stack = stack or catalog().resolve(ctx.get("stack_pack"), ctx.get("stack"))
+    design = (
+        f"<design_guide>\n{stack.design_guide().strip()}\n</design_guide>\n\n"
+        if stack.design
+        else ""
+    )
     return (
         f"App: {ctx.get('app') or 'Untitled'}\n"
         f"Stack: {stack.name} ({stack.languages}).\n"
         f"Layout: {stack.layout}\n"
         f"Tests run with: {stack.sandbox_test}\n\n"
+        f"{design}"
         f"<brief>\n{ctx.get('brief', '')}\n</brief>\n\n"
         f"<architecture>\n{ctx.get('architecture', '')}\n</architecture>"
     )
@@ -633,7 +667,17 @@ def _execute_run(
         if not tasks:
             raise RunFailed("There are no tasks to build. Design the architecture first.")
         bench = Workbench(session, run, sandbox, budgets)
+        bench.workspace_tools = settings.factory_workspace_proposals
         context = run_context(run.context, bench.stack)
+        if added := bench.add_design_system():
+            log_event(
+                session,
+                run,
+                "file",
+                "Added the design system",
+                "Starter design tokens and base styles: " + ", ".join(added),
+            )
+        starter = set(bench.stack.design_files())
         log_event(
             session,
             run,
@@ -656,12 +700,13 @@ def _execute_run(
                 chat,
                 context=context,
                 first=task_message(tasks, task, notes, len(bench.files)),
+                workspace_tools=bench.workspace_tools,
                 script={
                     "task": task,
                     "stack": bench.stack.key,
                     "stack_pack": bench.stack.pin,
                     "app": run.context.get("app"),
-                    "setup": _is_setup(task, index, len(bench.files)),
+                    "setup": _is_setup(task, index, len(set(bench.files) - starter)),
                 },
             )
             bench.tests_passed = False
@@ -713,6 +758,7 @@ def _execute_run(
             )
         ):
             change.status = ChangeStatus.BUILT.value
+        record_passed_run(session, run)
     session.commit()
     log_event(
         session,

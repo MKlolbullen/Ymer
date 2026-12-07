@@ -167,6 +167,8 @@ brought over is listed when the import finishes.
 
 ### AI layer
 
+**Local AI:** administrators can register named Ollama/vLLM OpenAI-compatible endpoints in `YMER_AI_MODELS` with `provider: "local"`. Accounts choose them in AI settings, probe chat/embedding/tool calling, or override the model in Ask AI and writing assist. Factory roles use the same catalog; embeddings remain server-wide, with explicit failure rather than cloud fallback. See [Local AI wiki](docs/wiki/Local-AI.md).
+
 Open **AI settings** beside your account name in the workspace sidebar. Choose Anthropic,
 OpenAI, xAI, Gemini or Venice.ai, enter the exact chat model ID available to your account,
 and save your API key. Your choice follows you across workspaces. Each provider remembers its
@@ -180,7 +182,7 @@ Factory worker. Otherwise Ymer derives the key from `YMER_SECRET_KEY` (minimum 3
 Back up the secret separately from the database. Changing it requires users to re-enter their keys.
 Existing installations need the database migration (`make migrate`). Embeddings use the server
 configuration. Setting `YMER_AI_PROVIDER=off` disables chat for everyone. Factory code builds
-support Anthropic and the server demo. Structured generation requires a compatible model.
+support Anthropic, compatible function-calling providers (including configured local models), and the server demo. Structured generation requires a compatible model.
 
 | Feature | What you get |
 |---|---|
@@ -233,7 +235,7 @@ same build and review into the next release.
 | **Architecture** | From the approved brief, the AI picks one of eleven stacks (static web tool, Python command-line tool, Node.js command-line tool, FastAPI JSON API, Flask + React web app, and, experimental, an Expo / React Native mobile app for Android and iOS, an Electron desktop app for Linux, Windows and macOS, a Next.js full-stack web app in TypeScript, a Go HTTP API, a Rust command-line tool and a C# ASP.NET Core API), or uses the one you choose, and designs the app: an Architecture document (stack, components, data model, interfaces, risks), a System map mind map, and a Tasks database with status, component, priority, size and dependencies, shown as a table and a board. An editor approves the plan; redesigning keeps earlier drafts. |
 | **Build** | An AI agent works through the approved tasks in order. For each one it reads the files so far, writes code and tests, runs the tests in a sandbox, and marks the task Done in the Tasks database when they pass. Follow it in a live log, stop it at any time, and browse the files it wrote. A build stops at the first task it cannot finish, and the next build picks up from there. |
 | **Review and release** | When a build passes, the page lists the files it added, changed and removed since the last release. An editor adds release notes and approves it as release 1, 2, 3... A release is a frozen copy, so later builds never change what was approved. |
-| **Deliver** | Download a release as a zip, with a `RELEASE.md` on how to run it, a `.gitignore` and, for apps that run in a container, a `Dockerfile`. Preview a web app right on the page. Push a release to a GitHub, GitLab, Bitbucket or Codeberg repository: Ymer adds one commit on top of the branch, never force-pushes, and uses your token for that push only. |
+| **Deliver** | Download a release as a zip, with a `RELEASE.md` on how to run it, a `.gitignore` and, for apps that run in a container, a `Dockerfile`, which the checks build and try before a release. Preview a web app right on the page; web apps with a server and APIs run as a live preview in their own container, at their own private address. Push a release to a GitHub, GitLab, Bitbucket or Codeberg repository: Ymer adds one commit on top of the branch, never force-pushes, and uses your token for that push only. |
 | **Change requests** | Once the plan is approved, anyone who can edit asks for changes on the factory page, with a title and details. When a source page is edited after the brief, the factory notices, shows which pages changed, and turns the edits into change requests for you. |
 | **Rebuild only what changed** | Planning turns open change requests into new tasks at the end of the Tasks database. Tasks already Done stay Done, so the next build works only on the new ones, starting from the files the last build left. The review then shows what changed, and the release lists the requests it includes, also in its `RELEASE.md`. |
 | **Checks (CI)** | After every passed build, the app's checks run in the sandbox: lint (ruff, TypeScript, or Node's syntax check), build (the package or site is complete; mobile apps bundle their Android JavaScript), tests, and a smoke run that starts the app or command (a desktop app opens its window on a virtual display). Each step's output is on the factory page, and every run is a row in a **Checks** database under the factory, with a chart of passes and failures per day. A release needs the checks to have passed on exactly the files it ships. When they fail, a fix task with the failing output is added to the Tasks database, so the next build repairs it; turn on auto-fix and that build starts by itself, up to three times in a row. Delivered apps get the same check scripts (`.ymer-ci/`) and a GitHub Actions or GitLab CI workflow that runs them. Mobile apps also get a debug Android APK (and an iOS simulator build on request) from that workflow, and desktop apps get installers for Linux, Windows and macOS. |
@@ -336,7 +338,7 @@ project page (a link only they hold, shown once; the team can replace or turn it
 - **Follow along:** Received, Brief, Design, Build, Your review, Delivered, in plain words.
 - **Shape the brief:** read it, answer the Factory's questions, and sign it off. By default the team cannot
   approve a brief until the customer has signed off that exact version (a rewritten brief needs a new sign-off).
-- **Review releases:** try web apps in the sandboxed preview, download any release, accept it or ask for
+- **Review releases:** try web apps in the sandboxed preview or as a live preview of the running app, download any release, accept it or ask for
   changes. A change request lands in the factory's change list like any other, ready to plan and build.
 - **Talk to the team:** one conversation per project, with sign-offs, answers and decisions in it.
 
@@ -526,6 +528,16 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 .github/     Release workflow: a v<version> tag builds and drafts a GitHub release (see CHANGELOG.md)
 ```
 
+## Living specifications and agent proposals
+
+The workspace **Proposals** queue lets editors draft documents, databases and title changes without applying them. Reviewers can inspect Markdown or the old/new title, edit the draft, accept or reject. Accepted changes are audited; Factory can optionally submit document proposals inside its own project (`YMER_FACTORY_WORKSPACE_PROPOSALS=true`). No agent may directly modify live document content. See [Living Specs wiki](docs/wiki/Living-Specs.md).
+
+**Specification lineage:** accepted proposals, successful Factory builds and approved releases record durable provenance. Open **Lineage** on a page or an inspected Factory run to navigate authorized relationships. Both endpoints must remain visible; proposal history requires editor access. Existing provenance is backfilled by migration 0027.
+
+## Documentation wiki
+
+The versioned [documentation wiki](docs/wiki/Home.md) covers the existing workspace, local AI, Factory and proposal workflows. The original screenshots and logo assets remain in `docs/assets/`.
+
 ## Roadmap
 
 | Phase | Scope | Status |
@@ -549,6 +561,11 @@ scripts/     Release helpers: scripts/version.py keeps every package on the vers
 | **R. Beta release** | One version for every package, Docker images on GHCR, a Compose bundle with `ymerctl`, a `.deb` with a systemd service, a Windows installer, a desktop client for Windows, macOS and Linux, all built and drafted as a GitHub release from a version tag | ✅ Done |
 | **N. Native phone apps** | iOS and Android apps (Tauri) that bundle the web app and reach the server through a local relay, so they start and edit offline; Android built and signed in CI, iOS opt-in on macOS | ✅ Done |
 | **5. Polish** | Exports, presence, public snapshots, row notes, live databases, personal dashboard, AI and Factory workbench | Release acceptance in progress — see [1.0 release candidate checklist](docs/engineering/release-candidate.md) |
+| **LA-01. Local AI** | Named local inference, account selection, probes, shared embeddings, Factory model catalog | Implemented; live endpoint verification pending |
+| **LS-01. Living Specs** | Durable human-reviewed document/database creation and title changes, optional Factory proposal tool | Merged; functional CI passed |
+| **LS-02. Lineage** | Server-derived proposal, page, run and release provenance; visible page and run history | Implemented; verification pending |
+| **SM-01. Shared memory** | Page-scoped agent memory and permission-aware context | Planned |
+| **CB-01 / CB-02** | Versioned interactive blocks and isolated Factory embeds | Planned |
 
 ### Data model
 

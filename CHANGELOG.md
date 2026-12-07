@@ -6,10 +6,15 @@ release (see [Releasing](DEVELOPMENT.md#releasing)). The release workflow takes
 its notes from the section below whose heading names that version, so add one
 before tagging. If the section is missing or empty, GitHub generates the notes.
 
-## Unreleased
+## [Unreleased]
+
+- **Designed apps from the Factory:** web, desktop and mobile apps now start from a design system (colour, type, spacing and shape tokens with light and dark palettes, and ready styles for headers, cards, forms, buttons, tables, alerts and empty states), the build agent follows a design guide (layout, every view's loading, empty and error states, accessibility, real copy), and the architecture sets a design direction for each product (personality, accent colour, key screens). A new **Design** check fails apps with unreadable colours, unlabelled inputs, nameless buttons, missing alt text, removed focus outlines, placeholder text or colours outside the design system, and blocks their release until fixed. New pack versions: `static-web`@2, `flask-react`@3, `nextjs-web`@2, `electron-desktop`@2, `expo-mobile`@2.
+
+## [1.0.0-rc.1] - 2026-12-06
 
 - **Other AI models for Factory builds:** builds run on OpenAI, xAI, Gemini, Venice and self-hosted OpenAI-compatible models (Ollama, vLLM), not only Claude. The server lists the models it offers in `YMER_AI_MODELS`, each factory picks one for planning and one for building, **Check it can build** tests a model's tool calling, and `factory-eval --model` with `factory-eval-compare` measures models side by side. Claude stays the default. See [Other AI models](DEVELOPMENT.md#other-ai-models).
 - **Four more Factory stacks (experimental):** a full-stack Next.js web app in TypeScript, a Go HTTP API, a Rust command-line tool with release binaries for Linux, Windows and macOS, and a C# ASP.NET Core API on .NET 10. Each comes with a sandbox image, a reference app, its checks, a Dockerfile and CI workflows, and two sample ideas in the Factory eval. See [stack packs](docs/engineering/stack-packs.md).
+- **Live previews and container checks:** the checks now build the Dockerfile a web app, API or command-line tool ships with and try it (the server must answer, the tool must run), and a failure blocks the release like any other check. Flask + React and FastAPI releases open as live previews: the app runs in its own container at its own private address, for the team on the factory page and for the customer in the portal, and stops by itself when nobody uses it. Set `YMER_PREVIEW_DOMAIN` (production) or `YMER_FACTORY_PREVIEW_URL` (development).
 - **Customer portal:** a public intake form per workspace turns customers' ideas into factories, and each customer follows their project on a private page without a Ymer account: answer the brief's questions, sign the brief off, try and download releases, accept them or ask for changes, and talk to the team. See the README's "Customer portal".
 
 ## [0.1.0] - 2026-11-28

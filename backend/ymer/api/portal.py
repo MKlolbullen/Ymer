@@ -737,13 +737,64 @@ def request_changes(secret: str, number: int):
 
 @public_bp.post("/portal/<secret>/releases/<int:number>/preview")
 def customer_preview(secret: str, number: int):
-    from ymer.api.factory_deliver import customer_preview_link
+    """Open a release: a short-lived link for a static web app (``kind: static``), or a
+    live preview of a server app, started when it is not running (``kind: live``; then
+    poll ``GET /portal/<secret>/preview``)."""
+    from ymer.api.factory_deliver import _start_preview, customer_preview_link
+    from ymer.factory.previews import preview_kind, request_preview
 
     customer, _page, project = _project(secret, write=True)
     release = _customer_release(customer, project, number)
+    settings = settings_for(current_app)
+    if preview_kind(release, settings) == "live":
+        preview, queued = request_preview(db_session, release, settings, customer_id=customer.id)
+        if queued:
+            ratelimit.hit(
+                "portal-preview",
+                str(customer.id),
+                10,
+                3600,
+                "Many previews were started in the last hour. Try again later.",
+            )
+        db_session.commit()
+        if queued:
+            _start_preview(preview.id)
+        return _no_cache({"kind": "live", "preview": _customer_preview_json(customer, preview)})
     url, seconds = customer_preview_link(release, customer)
     db_session.rollback()
-    return _no_cache({"url": url, "expires_in": seconds})
+    return _no_cache({"kind": "static", "url": url, "expires_in": seconds})
+
+
+def _customer_preview_json(customer: CustomerProject, preview) -> dict:
+    from ymer.api.factory_deliver import _preview_path
+    from ymer.api.live_preview import customer_token, entry_url
+    from ymer.factory.previews import preview_json
+
+    settings = settings_for(current_app)
+    url = None
+    if preview.status == "running":
+        token = customer_token(settings, preview.factory_id, customer)
+        url = entry_url(settings, preview.factory_id, token, _preview_path(preview))
+    data = preview_json(db_session, preview, url, with_log=False)
+    # The customer sees what happened, not the build log or the server's set-up.
+    data.pop("host", None)
+    if data.get("error"):
+        data["error"] = "The preview could not start. Ask the team to look at it."
+    return data
+
+
+@public_bp.get("/portal/<secret>/preview")
+def customer_live_preview(secret: str):
+    from ymer.api.factory_deliver import _reap
+    from ymer.factory.previews import latest_preview
+
+    customer, _page, project = _project(secret)
+    _taken_on(customer)
+    _reap()
+    preview = latest_preview(db_session, project.page_id)
+    data = _customer_preview_json(customer, preview) if preview else None
+    db_session.rollback()
+    return _no_cache({"preview": data})
 
 
 @public_bp.get("/portal/<secret>/releases/<int:number>/download")

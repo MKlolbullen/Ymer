@@ -3,6 +3,10 @@
 # the name must point at it. Set YMER_DOMAIN and YMER_ACME_EMAIL in ymer.env.
 {
 	email {$YMER_ACME_EMAIL}
+	# Live previews: a certificate per preview address, only for addresses Ymer knows.
+	on_demand_tls {
+		ask http://api:5000/api/factory-preview-host
+	}
 }
 
 {$YMER_DOMAIN} {
@@ -15,6 +19,29 @@
 
 	# nginx in the web service routes /api, /collab (WebSocket) and /ymer-files.
 	reverse_proxy web:8080 {
+		header_up X-Request-ID {http.request.uuid}
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
+
+# Live previews of apps the Factory built, one address per factory under
+# YMER_PREVIEW_DOMAIN (a wildcard DNS record *.YMER_PREVIEW_DOMAIN must point here).
+# Without it this block answers for a name that never resolves.
+*.{$YMER_PREVIEW_DOMAIN:previews.invalid} {
+	tls {
+		on_demand
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	reverse_proxy web:8081 {
 		header_up X-Request-ID {http.request.uuid}
 	}
 

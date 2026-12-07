@@ -7,6 +7,7 @@ becomes a function that describes the feature, not an implementation of it.
 """
 
 import re
+from html import escape
 from typing import Any
 
 from ymer.factory.agent import AgentTurn, ToolCall, ToolResult
@@ -46,16 +47,23 @@ def task_files(
 ) -> dict[str, str]:
     """``pack`` is the run's pinned pack; without it, the newest pack of ``stack``."""
     name = slug(title)
+    own = pack if pack is not None and pack.key == stack else STACKS.get(stack)
+    # Packs with a design system get it before the first task; link it only then.
+    theme = '  <link rel="stylesheet" href="theme.css">\n' if own and own.design else ""
     if stack == "static-web":
         if setup:
             return {
                 "index.html": (
                     '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n'
-                    f'  <title>{app}</title>\n  <link rel="stylesheet" href="styles.css">\n'
-                    '</head>\n<body>\n  <main id="app"></main>\n'
+                    '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+                    f"  <title>{escape(app)}</title>\n{theme}"
+                    '  <link rel="stylesheet" href="styles.css">\n'
+                    '</head>\n<body>\n  <main class="app-main container container-narrow">\n'
+                    f'    <h1>{escape(app)}</h1>\n    <div id="app" class="card"></div>\n'
+                    "  </main>\n"
                     '  <script type="module" src="src/main.mjs"></script>\n</body>\n</html>\n'
                 ),
-                "styles.css": "body { font-family: system-ui, sans-serif; margin: 2rem; }\n",
+                "styles.css": "/* The app's own styles, built from the tokens in theme.css. */\n",
                 "src/main.mjs": f"document.querySelector('#app').textContent = {app!r};\n",
                 "tests/setup.test.mjs": (
                     "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n"
@@ -104,6 +112,7 @@ def task_files(
             f"tests/test_{name}.py": _py_test(f"app.{name}", name, title),
         }
     if stack == "node-cli":
+        usage = f"Usage: {slug(app).replace('_', '-')} [options]"
         if setup:
             return {
                 "package.json": (
@@ -115,7 +124,12 @@ def task_files(
                 "bin/cli.mjs": (
                     "#!/usr/bin/env node\nimport { parseArgs } from 'node:util';\n\n"
                     "export function main(argv = process.argv.slice(2)) {\n"
-                    "  parseArgs({ args: argv, allowPositionals: true });\n"
+                    "  const { values } = parseArgs({\n"
+                    "    args: argv,\n    allowPositionals: true,\n"
+                    "    options: { help: { type: 'boolean', short: 'h' } },\n  });\n"
+                    "  if (values.help) {\n"
+                    f"    console.log({usage!r});\n"
+                    "    return 0;\n  }\n"
                     f"  console.log({app!r});\n  return 0;\n}}\n\n"
                     "if (import.meta.url === `file://${process.argv[1]}`) {\n"
                     "  process.exitCode = main();\n}\n"
@@ -177,10 +191,18 @@ def task_files(
     if setup:
         return {
             "backend/app/__init__.py": (
-                '"""The API."""\n\nfrom flask import Flask\n\n\n'
-                "def create_app() -> Flask:\n    app = Flask(__name__)\n\n"
+                '"""The API, and the built front end on the same port."""\n\n'
+                "from pathlib import Path\n\nfrom flask import Flask\n\n"
+                'STATIC = Path(__file__).resolve().parent.parent / "static"\n\n\n'
+                "def create_app() -> Flask:\n"
+                '    app = Flask(__name__, static_folder=str(STATIC), static_url_path="")\n\n'
                 '    @app.get("/api/health")\n    def health():\n'
-                '        return {"status": "ok"}\n\n    return app\n'
+                '        return {"status": "ok"}\n\n'
+                '    @app.get("/")\n    def index():\n'
+                '        if (STATIC / "index.html").is_file():\n'
+                '            return app.send_static_file("index.html")\n'
+                f'        return {{"app": {app!r}}}\n\n'
+                "    return app\n"
             ),
             "backend/tests/conftest.py": (
                 "import sys\nfrom pathlib import Path\n\n"
@@ -193,7 +215,21 @@ def task_files(
             ),
             "frontend/package.json": (
                 f'{{\n  "name": "{slug(app).replace("_", "-")}",\n  "private": true,\n'
-                '  "type": "module",\n  "scripts": { "dev": "vite", "build": "vite build" }\n}\n'
+                '  "type": "module",\n'
+                '  "scripts": { "build": "mkdir -p dist && cp index.html dist/index.html" }\n}\n'
+            ),
+            "frontend/index.html": (
+                f'<!doctype html>\n<html lang="en">\n<head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                f"<title>{escape(app)}</title></head>\n<body>\n<h1>{escape(app)}</h1>\n"
+                '<p id="status">Checking the API...</p>\n<script>\n'
+                "fetch('/api/health').then((r) => r.json()).then((d) => {\n"
+                "  document.getElementById('status').textContent = 'API: ' + d.status;\n"
+                "});\n</script>\n</body>\n</html>\n"
+            ),
+            "frontend/src/main.tsx": (
+                ("import './theme.css';\n" if theme else "")
+                + "import App from './App';\n\nexport default App;\n"
             ),
             "frontend/src/App.tsx": (
                 f"export default function App() {{\n  return <h1>{app}</h1>;\n}}\n"

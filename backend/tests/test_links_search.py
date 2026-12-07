@@ -172,6 +172,9 @@ def _children(client, team, parent=None):
 def test_move_reorders_and_reparents(client, team, db):
     a, b, c = (make_page(team.ws, t) for t in "abc")
     folder = make_page(team.ws, "folder", type=PageType.FOLDER)
+    # The fixture shares one outer transaction; creation order must not depend
+    # on the database's transaction-start timestamp or physical row ordering.
+    assert a.created_at < b.created_at < c.created_at < folder.created_at
     url = f"{team.base}/pages/{c.id}/move"
     assert (
         client.post(url, json={"before_id": str(a.id)}, headers=team.editor.headers).status_code
@@ -242,3 +245,20 @@ def test_database_pages_are_not_collab_documents(client, team, db):
     )
     assert resp.status_code == 404
     assert db.get(Page, database.id).content_text == ""
+
+
+def test_equal_timestamp_siblings_have_a_stable_order(client, team, db):
+    pages = [make_page(team.ws, title) for title in ("one", "two", "three")]
+    for page in pages:
+        page.created_at = pages[0].created_at
+    db.commit()
+    ordered = sorted(pages, key=lambda page: page.id)
+    assert _children(client, team) == [page.title for page in ordered]
+    last = ordered[-1]
+    response = client.post(
+        f"{team.base}/pages/{last.id}/move",
+        json={"before_id": str(ordered[0].id)},
+        headers=team.editor.headers,
+    )
+    assert response.status_code == 200
+    assert _children(client, team) == [last.title, *[page.title for page in ordered[:-1]]]

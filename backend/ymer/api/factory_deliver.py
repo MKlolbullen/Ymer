@@ -28,6 +28,7 @@ from werkzeug.exceptions import Conflict, NotFound, UnprocessableEntity
 
 from ymer import audit, ratelimit
 from ymer.api.factory import _active_run, _factory, factory_json, git_hosts
+from ymer.api.live_preview import entry_url, team_token
 from ymer.api.validation import parse_body
 from ymer.api.workspaces import scope_for
 from ymer.app import settings_for
@@ -37,8 +38,14 @@ from ymer.factory.ci import release_blocker
 from ymer.factory.git import GitError, check_branch, check_remote, push_files
 from ymer.factory.package import package_files, slug, zip_bytes
 from ymer.factory.packs import PackError, pack_for
+from ymer.factory.previews import (
+    latest_preview,
+    preview_json,
+    preview_kind,
+    request_preview,
+)
+from ymer.factory.previews import stop as stop_live
 from ymer.factory.releases import (
-    can_preview,
     create_release,
     current_files,
     latest_release,
@@ -48,14 +55,17 @@ from ymer.factory.releases import (
 )
 from ymer.factory.workflows import PROVIDERS, providers_for
 from ymer.models import (
+    ACTIVE_PREVIEW_STATUSES,
     CustomerProject,
     CustomerStatus,
+    FactoryPreview,
     FactoryProject,
     FactoryPush,
     FactoryRelease,
     FactoryRun,
     FactoryStage,
     Page,
+    PreviewStatus,
     Role,
     RunStatus,
     User,
@@ -203,20 +213,109 @@ def _serializer() -> URLSafeTimedSerializer:
 @deliver_bp.post("/releases/<int:number>/preview")
 @login_required
 def preview_link(workspace_id: uuid.UUID, page_id: uuid.UUID, number: int):
+    """Open a release in the browser. A static web app gets a short-lived link to its
+    files (``kind: static``); a server app gets a live preview, started if it is not
+    running yet (``kind: live``, then poll ``GET /preview``)."""
     scope = scope_for(workspace_id)
     _page, project = _factory(scope, page_id, Role.VIEWER)
     rel = _release(project, number)
-    if not can_preview(rel):
+    settings = settings_for(current_app)
+    kind = preview_kind(rel, settings)
+    if kind == "live":
+        preview, queued = request_preview(db_session, rel, settings, user_id=current_user().id)
+        if queued:
+            ratelimit.hit(
+                "factory-preview",
+                str(current_user().id),
+                30,
+                3600,
+                "Many previews were started in the last hour. Try again later.",
+            )
+            audit.record(
+                "factory.preview",
+                actor=current_user(),
+                workspace_id=workspace_id,
+                target=("page", page_id),
+                details={"release": rel.number},
+            )
+        db_session.commit()
+        if queued:
+            _start_preview(preview.id)
+        return jsonify(kind="live", preview=_team_preview_json(preview, workspace_id))
+    if kind != "static":
         raise UnprocessableEntity(
-            "Only web apps with an index.html can be previewed here. Download the release "
-            "to run it."
+            "This release cannot be previewed in the browser here. Download it to run it."
         )
     token = _serializer().dumps(
         {"r": str(rel.id), "u": str(current_user().id), "w": str(workspace_id)}
     )
-    minutes = settings_for(current_app).factory_preview_minutes
+    minutes = settings.factory_preview_minutes
     url = url_for("api.factory_preview.serve", token=token, path="index.html")
-    return jsonify(url=url, expires_in=minutes * 60)
+    return jsonify(kind="static", url=url, expires_in=minutes * 60)
+
+
+def _start_preview(preview_id: uuid.UUID) -> None:
+    if settings_for(current_app).factory_run_inline:
+        from ymer.factory.runner import start_preview_inline
+
+        start_preview_inline(current_app._get_current_object(), preview_id)
+
+
+def _reap() -> None:
+    """Without a worker (development), stop idle previews when someone looks."""
+    if settings_for(current_app).factory_run_inline:
+        from ymer.factory.runner import reap_previews
+
+        reap_previews(current_app._get_current_object())
+
+
+def _team_preview_json(preview: FactoryPreview, workspace_id: uuid.UUID) -> dict:
+    settings = settings_for(current_app)
+    url = None
+    if preview.status == PreviewStatus.RUNNING.value:
+        token = team_token(settings, preview.factory_id, current_user().id, workspace_id)
+        url = entry_url(settings, preview.factory_id, token, _preview_path(preview))
+    return preview_json(db_session, preview, url)
+
+
+def _preview_path(preview: FactoryPreview) -> str:
+    rel = db_session.get(FactoryRelease, preview.release_id)
+    try:
+        spec = pack_for(rel.stack_pack, rel.stack).container or {}
+    except PackError:
+        spec = {}
+    return spec.get("path", "/")
+
+
+@deliver_bp.get("/preview")
+@login_required
+def get_preview(workspace_id: uuid.UUID, page_id: uuid.UUID):
+    """The factory's live preview (starting, running, or the last one that ended)."""
+    scope = scope_for(workspace_id)
+    _page, project = _factory(scope, page_id, Role.VIEWER)
+    _reap()
+    preview = latest_preview(db_session, project.page_id)
+    return jsonify(preview=_team_preview_json(preview, workspace_id) if preview else None)
+
+
+@deliver_bp.delete("/preview")
+@login_required
+def stop_preview(workspace_id: uuid.UUID, page_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    _page, project = _factory(scope, page_id, Role.EDITOR)
+    from ymer.factory.runner import apphost_for
+
+    host = apphost_for(current_app._get_current_object())
+    for row in db_session.scalars(
+        select(FactoryPreview).where(
+            FactoryPreview.factory_id == project.page_id,
+            FactoryPreview.status.in_(ACTIVE_PREVIEW_STATUSES),
+        )
+    ).all():
+        stop_live(db_session, row, host, "stopped")
+    db_session.commit()
+    preview = latest_preview(db_session, project.page_id)
+    return jsonify(preview=_team_preview_json(preview, workspace_id) if preview else None)
 
 
 def _preview_release(token: str) -> FactoryRelease:
@@ -244,7 +343,7 @@ def _preview_release(token: str) -> FactoryRelease:
 def customer_preview_link(rel: FactoryRelease, customer: CustomerProject) -> tuple[str, int]:
     """A preview link for a customer in the portal. It works while the customer's private
     link stays the one it was made with (a new or revoked link ends it)."""
-    if not can_preview(rel):
+    if preview_kind(rel, settings_for(current_app)) != "static":
         raise UnprocessableEntity(
             "This release cannot be previewed in the browser. Download it to run it."
         )

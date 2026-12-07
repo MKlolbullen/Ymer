@@ -1,0 +1,72 @@
+{
+  "schema": "ymer.stack-pack/v1",
+  "key": "nextjs-web",
+  "version": 2,
+  "status": "experimental",
+  "name": "Full-stack web app (Next.js)",
+  "summary": "A web app in TypeScript on Next.js and React: pages rendered on the server, API routes and SQLite in one project.",
+  "good_for": "Customer-facing sites and web apps with accounts of data, forms and fast first loads, for teams that work in TypeScript.",
+  "languages": "TypeScript, React 19, Next.js 16 (App Router), SQLite through better-sqlite3, Vitest",
+  "kind": "web",
+  "platforms": [
+    "web"
+  ],
+  "test_command": "npm test",
+  "delivers": "A Next.js project with a container image that serves the app",
+  "layout": "package.json (private, type module; scripts dev, build, start and test = vitest run) whose dependencies are only next 16.5.0, react and react-dom 19.3.1 and better-sqlite3 13.2.0, and devDependencies only typescript 6.0.3, vitest 5.1.2, @types/node 22.20.7, @types/react 19.3.3, @types/react-dom 19.3.0 and @types/better-sqlite3 9.6.0: builds are offline. tsconfig.json (strict, paths @/* to ./*), next.config.ts and next-env.d.ts as in the reference. Pages in app/ (App Router): app/layout.tsx and app/globals.css with system fonts (no next/font/google, no outside images), server components that read data through lib/, and small 'use client' components only where the page needs state or events. API routes as app/api/**/route.ts returning Response.json, with app/api/health/route.ts answering {status: ok}. Logic and data in lib/*.ts: lib/db.ts opens better-sqlite3 at DATABASE_PATH (default data/app.db, ':memory:' in tests) and creates the tables; other modules take the db as an argument so tests can pass an in-memory one. Pages that read the database export const dynamic = 'force-dynamic'. Tests in tests/*.test.ts with Vitest, importing from ../lib with relative paths. app/theme.css is the design system (tokens and base styles); app/layout.tsx imports it before app/globals.css, which holds the app's own styles built from its tokens.",
+  "sandbox": {
+    "image": "ymer-factory/nextjs-web:1",
+    "test": "sh /opt/ymer/run-tests.sh"
+  },
+  "checks": "ci",
+  "deliver": {
+    "files": {
+      ".gitignore": "deliver/gitignore",
+      ".dockerignore": "deliver/dockerignore",
+      "Dockerfile": "deliver/Dockerfile"
+    },
+    "run": "deliver/RUN.md",
+    "ci": {
+      "github": "deliver/github.yml",
+      "gitlab": "deliver/gitlab.yml"
+    }
+  },
+  "design": {
+    "system": "web",
+    "guide": "design/GUIDE.md",
+    "starter": {
+      "app/theme.css": "design/theme.css"
+    },
+    "tokens": "app/theme.css"
+  },
+  "reference": "reference",
+  "feature": {
+    "lib/{{name}}.ts": "feature/feature.ts",
+    "tests/{{name}}.test.ts": "feature/feature.test.ts"
+  },
+  "components": [
+    {
+      "name": "Pages",
+      "kind": "ui",
+      "detail": "App Router pages and React components, rendered on the server."
+    },
+    {
+      "name": "API routes",
+      "kind": "api",
+      "detail": "Route handlers under app/api that check input and answer JSON."
+    },
+    {
+      "name": "Data",
+      "kind": "database",
+      "detail": "SQLite through better-sqlite3, with the logic in lib/."
+    }
+  ],
+  "keywords": [
+    "next.js",
+    "nextjs",
+    "full-stack typescript",
+    "typescript web app",
+    "server-rendered",
+    "server rendered"
+  ]
+}

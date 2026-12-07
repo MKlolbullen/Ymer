@@ -1,0 +1,7 @@
+node_modules/
+.next/
+out/
+data/
+*.db
+.ymer-tmp/
+next-env.d.ts.bak
