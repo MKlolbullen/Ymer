@@ -93,3 +93,16 @@ and coordinate removal from reachable history, including affected branches/tags
 and other clones. If a synthetic fixture, document its provenance and propose
 a separately reviewed narrow exception if appropriate. No automatic exception,
 history rewrite or credential rotation is performed by this helper.
+
+
+## 2026-12-07 release gate
+
+The current main scan fails RustSec for serde_json 1.0.154 and the redacted
+historical scan. RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are fixed in 1.0.157.
+Resolve with Cargo (cargo update -p serde_json --precise 1.0.157), review
+the committed lockfile delta, rerun locked builds and the live audit.
+The supply-chain workflow can also be called by Release with an exact source
+SHA; tag builds cannot publish staging images or sign release evidence unless
+it succeeds. The existing negative control, all-ref history scan and strict
+audit status handling are retained. Historical findings require private
+classification/rotation/cleanup, not a workflow suppression.

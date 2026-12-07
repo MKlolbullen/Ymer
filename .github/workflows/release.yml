@@ -21,12 +21,14 @@
 # Pull requests that touch packaging run every build (images are built but not
 # pushed) plus a smoke test and unsigned release evidence.
 # Signed manual releases must dispatch on the exact tagged commit; see the runbook.
+# Manual runs without a tag validate the selected commit without publishing.
+# Tagged releases must pass the reusable supply-chain workflow before staging images.
 #
 # Phone apps (desktop/src-tauri with tauri.android.conf.json / tauri.ios.conf.json):
 #   - Android builds on Linux every time. With the ANDROID_KEYSTORE_BASE64,
 #     ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets it is signed with that key
 #     (keep it: Play and installed apps only accept updates signed the same way);
-#     without them it is signed with a throwaway test key so it still installs.
+#     untagged builds use a throwaway test key; tagged releases require all three secrets.
 #   - iOS needs macOS, so it only runs when asked: tick "Build the iOS app" when
 #     running the workflow by hand, or set the repository variable YMER_IOS_BUILD to
 #     true for tag builds. With the APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8
@@ -42,6 +44,11 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - ".github/workflows/supply-chain.yml"
+      - "frontend/**"
+      - "collab/**"
+      - "scripts/security/**"
+      - "scripts/security_audit_summary.py"
       - "packaging/**"
       - "desktop/**"
       - "scripts/version.py"
@@ -54,8 +61,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build and draft (for example, v0.1.0-beta.2)
-        required: true
+        description: Existing version tag to build and draft; leave blank for a non-publishing candidate build
+        required: false
+        default: ''
         type: string
       ios:
         description: Build the iOS app (needs a macOS runner)
@@ -136,6 +144,16 @@ jobs:
             printf 'release_tag=%s\n' "$RELEASE_TAG"
             printf 'source_sha=%s\n' "$source_sha"
           } >> "$GITHUB_OUTPUT"
+
+  supply-chain:
+    name: Release supply-chain gate
+    needs: version
+    if: needs.version.outputs.release_tag != ''
+    uses: ./.github/workflows/supply-chain.yml
+    with:
+      source_sha: ${{ needs.version.outputs.source_sha }}
+    permissions:
+      contents: read
 
   test:
     name: Lint and test
@@ -270,7 +288,11 @@ jobs:
 
   images:
     name: Image ${{ matrix.image }}
-    needs: version
+    needs: [version, supply-chain]
+    if: >-
+      !cancelled() && needs.version.result == 'success'
+      && (needs.supply-chain.result == 'success'
+      || (needs.version.outputs.release_tag == '' && needs.supply-chain.result == 'skipped'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -558,11 +580,18 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          set -euo pipefail
+          umask 077
+          if [ "$IS_RELEASE" = true ]; then
+            if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::Tagged Android releases require ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD."
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
             alias="$ANDROID_KEY_ALIAS"; pass="$ANDROID_KEY_PASSWORD"
+            keytool -list -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" -storepass:env ANDROID_KEY_PASSWORD >/dev/null
           else
-            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret: the Android app is signed with a throwaway test key."
+            echo "::notice::Non-release Android build: using an ephemeral test signing key."
             alias=ymer-test; pass="$(openssl rand -hex 16)"
             keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
               -keyalg RSA -keysize 2048 -validity 10000 -storepass "$pass" -keypass "$pass" \
@@ -590,6 +619,7 @@ jobs:
           test -n "$aab"
           test -n "$tools"
           "$tools/apksigner" verify --print-certs "$apk"
+          jarsigner -verify "$aab" >/dev/null
           "$tools/aapt2" dump badging "$apk" > badging.txt
           head -n3 badging.txt
           grep -q "package: name='app.ymer.mobile'" badging.txt
@@ -603,6 +633,9 @@ jobs:
           name: dist-android
           path: dist/
           retention-days: 7
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" desktop/src-tauri/gen/android/keystore.properties
 
   ios:
     name: iOS app
@@ -687,8 +720,10 @@ jobs:
       && needs.windows-setup.result == 'success'
       && needs.desktop.result == 'success'
       && needs.android.result == 'success'
+      && (needs.supply-chain.result == 'success'
+      || (needs.version.outputs.release_tag == '' && needs.supply-chain.result == 'skipped'))
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped') && needs.evidence-contract.result == 'success'
-    needs: [version, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios, evidence-contract]
+    needs: [version, supply-chain, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios, evidence-contract]
 
     runs-on: ubuntu-24.04
     timeout-minutes: 30
