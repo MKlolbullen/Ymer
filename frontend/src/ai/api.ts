@@ -58,7 +58,7 @@ export function useAiStatus() {
 export function assist(
   workspaceId: string,
   pageId: string,
-  body: { action: AssistAction; text?: string; instruction?: string },
+  body: { action: AssistAction; text?: string; instruction?: string; local_provider_id?: string },
 ) {
   return api<{ text: string; demo: boolean }>(`${ws(workspaceId)}/pages/${pageId}/ai/assist`, {
     method: "POST",
@@ -80,8 +80,9 @@ export function useSemanticSearch(workspaceId: string, q: string, enabled: boole
 }
 
 export type SavedProvider = "anthropic" | "openai" | "xai" | "gemini" | "venice";
-export type AskOptions = { provider?: SavedProvider | "server"; model?: string; context_page_ids?: string[] };
-export type ProviderSettings = { active: SavedProvider | null; profiles: Partial<Record<SavedProvider, string>>; server_model: string | null };
+export type LocalProvider = { id: string; label: string; model: string; embed_model?: string | null };
+export type AskOptions = { provider?: SavedProvider | "server"; model?: string; context_page_ids?: string[]; local_provider_id?: string };
+export type ProviderSettings = { active: SavedProvider | null; profiles: Partial<Record<SavedProvider, string>>; server_model: string | null; local_provider_id?: string | null; local_providers?: LocalProvider[] };
 
 export function useAskSettings() {
   const id = useSession()?.user.id;

@@ -7,6 +7,7 @@ from werkzeug.exceptions import NotFound, ServiceUnavailable, UnprocessableEntit
 
 from ymer import audit
 from ymer.ai import AiError, get_ai
+from ymer.ai.catalog import LOCAL, catalog_for, find
 from ymer.ai.personal import Provider, encrypt_key
 from ymer.api.validation import parse_body
 from ymer.app import settings_for
@@ -19,7 +20,8 @@ bp = Blueprint("ai_settings", __name__, url_prefix="/settings/ai")
 
 class Selection(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    provider: Provider | None
+    provider: Provider | None = None
+    local_provider_id: str | None = Field(default=None, min_length=1, max_length=40)
     model: str | None = Field(default=None, min_length=1, max_length=200)
     api_key: SecretStr | None = Field(default=None, max_length=4096)
 
@@ -31,6 +33,12 @@ def settings_json(user: User):
     default = get_ai().chat
     response = jsonify(
         active=user.ai_provider,
+        local_provider_id=user.ai_local_provider_id,
+        local_providers=[
+            entry.public()
+            for entry in catalog_for(settings_for(current_app))
+            if entry.provider == LOCAL
+        ],
         profiles=dict(profiles.all()),
         server_model=default.model if default else None,
     )
@@ -57,6 +65,12 @@ def read_settings():
 @login_required
 def save_settings():
     body = parse_body(Selection)
+    if body.local_provider_id is not None:
+        if body.provider is not None or body.api_key is not None or body.model is not None:
+            raise UnprocessableEntity("Select either a local endpoint or a hosted profile.")
+        entry = find(settings_for(current_app), body.local_provider_id)
+        if entry is None or entry.provider != LOCAL:
+            raise UnprocessableEntity("This server does not offer that local endpoint.")
     if body.provider is None and (body.api_key is not None or body.model is not None):
         raise UnprocessableEntity("Select a provider to save a model or key.")
     user = lock_account()
@@ -85,11 +99,13 @@ def save_settings():
             raise UnprocessableEntity("Enter an API key for this provider.")
         profile.model = body.model
     user.ai_provider = body.provider
+    user.ai_local_provider_id = body.local_provider_id
     audit.record(
         "account.ai_settings",
         actor=user,
         details={
             "provider": body.provider,
+            "local_provider_id": body.local_provider_id,
             "model": body.model,
             "key_changed": body.api_key is not None,
         },
