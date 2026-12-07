@@ -13,6 +13,8 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = ("Home.md", "Workspace.md", "Local-AI.md", "Factory.md", "Living-Specs.md")
 REPO = "MKlolbullen/Ymer"
+START = "<!-- BEGIN YMER MANAGED DOCS -->"
+END = "<!-- END YMER MANAGED DOCS -->"
 LINK = re.compile(r"(!?\[[^\]\n]*\]\()([^()\s]+)(\))")
 
 
@@ -34,6 +36,20 @@ def rewrite(markdown: str, ref: str) -> str:
     return LINK.sub(link, markdown)
 
 
+def merge(existing: str, generated: str) -> str:
+    """Preserve existing wiki text/artwork outside the managed documentation section."""
+    section = START + "\n" + generated.rstrip() + "\n" + END + "\n"
+    if START not in existing and END not in existing:
+        return existing + ("\n\n" if existing else "") + section
+    if existing.count(START) != 1 or existing.count(END) != 1:
+        raise ValueError("Invalid managed section markers")
+    start = existing.index(START)
+    end = existing.index(END)
+    if start >= end:
+        raise ValueError("Invalid managed section order")
+    return existing[:start] + section.rstrip("\n") + existing[end + len(END):]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wiki_dir", type=Path, help="Existing local Ymer.wiki Git checkout")
@@ -48,9 +64,14 @@ def main() -> None:
         file = target / name
         if file.is_symlink():
             parser.error(f"Refusing to overwrite symlink: {name}")
+    updates = {}
     for name in PAGES:
         markdown = (ROOT / "docs" / "wiki" / name).read_text(encoding="utf-8")
-        (target / name).write_text(rewrite(markdown, args.ref), encoding="utf-8")
+        file = target / name
+        old = file.read_text(encoding="utf-8") if file.exists() else ""
+        updates[file] = merge(old, rewrite(markdown, args.ref))
+    for file, content in updates.items():
+        file.write_text(content, encoding="utf-8")
     print("Wiki pages staged in working tree. Review git diff, commit and push separately.")
 
 

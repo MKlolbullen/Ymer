@@ -26,7 +26,8 @@ Existing artwork and screenshots are maintained in [docs/assets](../assets).
 
 The GitHub Wiki is a separate Git repository. The files here are versioned with
 the application and can be copied into an existing wiki checkout without
-deleting unrelated pages or assets:
+deleting unrelated pages or assets. The helper adds or updates a marked managed
+section while preserving existing content and image references outside it:
 
 ```bash
 git clone https://github.com/MKlolbullen/Ymer.wiki.git ../Ymer.wiki

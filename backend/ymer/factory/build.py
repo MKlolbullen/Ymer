@@ -327,9 +327,7 @@ class Workbench:
                     except (HTTPException, ValidationError):
                         return ToolResult(call.id, "Proposal was invalid or not permitted.", True)
                     # The normal fenced worker commit includes proposal and audit atomically.
-                    return ToolResult(
-                        call.id, f"Proposal {proposal.id} is awaiting human review."
-                    )
+                    return ToolResult(call.id, f"Proposal {proposal.id} is awaiting human review.")
                 case "list_files":
                     listing = "\n".join(
                         f"{p} ({len(c)} chars)" for p, c in sorted(self.files.items())

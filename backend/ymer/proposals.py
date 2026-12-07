@@ -91,9 +91,7 @@ def create_proposal(
         if call_key is None:
             raise Forbidden("The agent call must have an identity.")
         existing = session.scalar(
-            select(Proposal).where(
-                Proposal.source_run_id == run.id, Proposal.call_key == call_key
-            )
+            select(Proposal).where(Proposal.source_run_id == run.id, Proposal.call_key == call_key)
         )
         if existing is not None:
             if existing.payload != payload:
@@ -125,9 +123,7 @@ def propose_factory_document(
     session: Session, run: FactoryRun, call_id: str, data: dict
 ) -> Proposal:
     actor = (
-        session.get(User, run.started_by_id, populate_existing=True)
-        if run.started_by_id
-        else None
+        session.get(User, run.started_by_id, populate_existing=True) if run.started_by_id else None
     )
     factory = session.get(Page, run.factory_id)
     if actor is None or not actor.is_active or factory is None:

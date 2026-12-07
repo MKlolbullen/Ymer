@@ -47,7 +47,8 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["anchor_page_id", "workspace_id"],
             ["pages.id", "pages.workspace_id"],
-            name="fk_proposals_anchor_same_workspace", ondelete="CASCADE",
+            name="fk_proposals_anchor_same_workspace",
+            ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
             ["actor_id"],
