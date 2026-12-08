@@ -490,7 +490,7 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
       ...opts,
     }),
     setAgentTools: useMutation({
-      mutationFn: (tools: { skills: string[] | null; connectors: string[] }) =>
+      mutationFn: (tools: { skills?: string[] | null; connectors: string[] }) =>
         api<{ factory: Factory }>(`${url}/agent-tools`, { method: "PUT", json: tools }),
       ...opts,
     }),

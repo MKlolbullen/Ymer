@@ -22,8 +22,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ymer.factory.agent import TOOLS, WORKSPACE_TOOL
+from ymer.factory.lease import check_lease
 from ymer.factory.mcp import Connector, ConnectorError, find_connector
-from ymer.factory.mcp.client import McpClient, McpError, RemoteTool, result_text
+from ymer.factory.mcp.client import (
+    PARTIAL_CATALOG,
+    McpClient,
+    McpError,
+    RemoteTool,
+    result_text,
+)
 from ymer.factory.runtime.protocol import ToolCall, ToolResult
 from ymer.factory.runtime.toolbox import Effect, Tool, Toolbox
 from ymer.factory.skills import index_text
@@ -95,7 +102,10 @@ class RunTools:
         self.log = log_event
         self.clients: dict[str, McpClient] = {}
         pinned = (run.context or {}).get("agent_tools") or {}
-        self.skills: list[dict] = list(pinned.get("skills") or [])
+        # YMER_FACTORY_SKILLS=false is the rollback switch: it holds for runs queued
+        # before it was set too (their pins stay, for when skills are turned on again).
+        skills_on = getattr(settings, "factory_skills", True) is not False
+        self.skills: list[dict] = list(pinned.get("skills") or []) if skills_on else []
         self.connector_ids: list[str] = list(pinned.get("connectors") or [])
         self.skills_used: list[str] = []
         self.connector_calls = 0
@@ -181,6 +191,7 @@ class RunTools:
         if connector is None:
             self.log("connector", f"Connector {cid} is no longer offered; skipped", None)
             return []
+        client: McpClient | None = None
         try:
             client = McpClient(
                 connector.url, headers=connector.headers(), timeout=connector.timeout
@@ -188,10 +199,14 @@ class RunTools:
             client.initialize()
             remote = client.list_tools()
         except (McpError, ConnectorError) as exc:
+            if client is not None:
+                client.close()
             self.log(
                 "connector", f"{connector.label} is unavailable; building without it", str(exc)
             )
             return []
+        if not client.complete:
+            self.log("connector", f"{connector.label} lists too many tools", PARTIAL_CATALOG)
         self.clients[cid] = client
         self.connectors[cid] = connector
         tools = []
@@ -225,12 +240,16 @@ class RunTools:
             if len(shown) > MAX_LOGGED_INPUT:
                 shown = shown[:MAX_LOGGED_INPUT] + "…"
             title = f"{connector.label}: {rt.name}"
+            # A worker whose lease was taken over must not reach outside services: this
+            # raises LeaseLost (and holds the run row) before the request is sent.
+            check_lease(self.session)
             try:
                 result = self.clients[connector.id].call_tool(rt.name, c.input)
+                text, is_error = result_text(result, connector.max_output_chars)
             except McpError as exc:
                 self._record(title, shown, connector, f"failed: {exc}")
-                return ToolResult(c.id, f"The connector failed: {exc}", is_error=True)
-            text, is_error = result_text(result, connector.max_output_chars)
+                failure = wrap_output(connector, rt.name, f"The connector failed: {exc}")
+                return ToolResult(c.id, failure, is_error=True)
             self._record(title, shown, connector, "tool error" if is_error else "ok")
             return ToolResult(c.id, wrap_output(connector, rt.name, text), is_error=is_error)
 

@@ -1077,7 +1077,7 @@ design, settings, API and rollback are in
 
 ```bash
 export YMER_FACTORY_SKILLS=true            # false: builds get only the built-in tools
-export YMER_FACTORY_SKILL_DIRS=/srv/skills # optional: more skill folders
+# export YMER_FACTORY_SKILL_DIRS=/srv/skills  # optional: more skill folders (each must exist)
 export YMER_MCP_SERVERS='[{"id": "docs", "url": "https://mcp.example.com/mcp", "tools": "read_only"}]'
 flask --app wsgi factory-skill-eval --model default   # do models load the right skills?
 flask --app wsgi factory-eval --skills none --out /tmp/no-skills.json

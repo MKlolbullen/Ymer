@@ -13,7 +13,7 @@ from ymer.api.ai import ai_endpoint
 from ymer.app import settings_for
 from ymer.auth import current_user, login_required
 from ymer.factory.mcp import ConnectorError, connectors_for, find_connector
-from ymer.factory.mcp.client import McpClient, McpError
+from ymer.factory.mcp.client import PARTIAL_CATALOG, McpClient, McpError
 from ymer.factory.runtime.run_tools import approved
 
 bp = Blueprint("connectors", __name__, url_prefix="/ai/connectors")
@@ -40,18 +40,17 @@ def check_connector(connector_id: str):
         ) as client:
             client.initialize()
             tools = client.list_tools()
+            complete = client.complete
         allowed = [t.name for t in tools if approved(connector, t)]
         hidden = len(tools) - len(allowed)
-        result |= {
-            "ok": bool(allowed),
-            "tools": allowed,
-            "hidden": hidden,
-            "message": (
-                f"Connected. Builds may call {len(allowed)} of its {len(tools)} tools."
-                if allowed
-                else "Connected, but none of its tools are approved for builds."
-            ),
-        }
+        message = (
+            f"Connected. Builds may call {len(allowed)} of its {len(tools)} tools."
+            if allowed
+            else "Connected, but none of its tools are approved for builds."
+        )
+        if not complete:
+            message += f" {PARTIAL_CATALOG}"
+        result |= {"ok": bool(allowed), "tools": allowed, "hidden": hidden, "message": message}
     except (McpError, ConnectorError) as exc:
         result |= {"ok": False, "tools": [], "hidden": 0, "message": str(exc)}
     result["seconds"] = round(time.monotonic() - started, 2)

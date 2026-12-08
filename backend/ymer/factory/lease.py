@@ -193,6 +193,16 @@ def holding(
         session.info.pop(_BEAT, None)
 
 
+def check_lease(session: Session) -> None:
+    """Raise :class:`LeaseLost` now, without committing, if this worker's lease is gone.
+
+    For a step with effects outside the database (a connector call): the renewal also
+    locks the run row until the next commit, so recovery cannot take the run meanwhile.
+    Does nothing outside :func:`holding`.
+    """
+    _check_fence(session)
+
+
 @event.listens_for(Session, "before_commit")
 def _check_fence(session: Session) -> None:
     fence = session.info.get(_FENCE)

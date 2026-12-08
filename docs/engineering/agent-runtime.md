@@ -76,8 +76,15 @@ export YMER_MCP_SERVERS='[
   followed. Header values come from environment variables, never from the list, the
   database, logs or the browser. A missing variable stops the server at start.
 - The client speaks MCP Streamable HTTP, protocol 2025-11-25 (2025-06-18 and 2025-03-26
-  are accepted), JSON or SSE answers, at most 2 MB each. It was checked against servers
-  built with the official Python SDK 1.30.0 and 2.3.0, in both answer modes.
+  are accepted), JSON or SSE answers, at most 2 MB each. The connector's `timeout` covers
+  the whole exchange, and an SSE answer is read only up to the event that answers the
+  request. It was checked against servers built with the official Python SDK 1.30.0 and
+  2.3.0, in both answer modes.
+- A server's own error text never reaches the browser, the run log or the model: Ymer
+  reports the HTTP status or JSON-RPC error code in its own words, because a server could
+  echo a header value or instructions there.
+- Tool lists are read up to 200 tools or 10 pages. A longer catalog is flagged in the
+  connector check and the build log, since an approved tool past that point is missing.
 - Calls run in the worker, not the sandbox. Each is logged with its input (first 1,000
   characters), the rule that allowed it and its outcome.
 - What a connector returns reaches the model inside `<connector_output>`, with any
@@ -87,10 +94,13 @@ export YMER_MCP_SERVERS='[
   cannot add tools or permissions, but approve only servers whose descriptions you trust.
 - The factory's choice is read again before every connector call: turning a connector
   off on the factory page refuses the running build's next call.
+- Before each connector call the worker checks it still holds the run's lease, so a
+  worker whose build was taken over by crash recovery cannot reach outside services.
 - `GET /api/ai/connectors` lists connectors (id, label, host, tool rule).
   `POST /api/ai/connectors/<id>/check` connects and says which tools builds may call.
   `PUT /api/workspaces/<ws>/factories/<id>/agent-tools`
   `{"skills": [names] | null, "connectors": [ids]}` (editor) picks a factory's tools.
+  Leaving out `skills` keeps the current skill choice.
 
 ## Measuring
 
@@ -101,7 +111,9 @@ The fake-model eval in CI is unchanged (22/22, same token counts).
 
 ## Rollback
 
-- Skills: `YMER_FACTORY_SKILLS=false`. Builds get the 1.0.0-rc.1 tool list and prompt.
+- Skills: `YMER_FACTORY_SKILLS=false`. Builds get the 1.0.0-rc.1 tool list and prompt,
+  including builds queued before the switch, and factories keep their skill choice for
+  when skills are turned on again.
 - Connectors: remove an entry from `YMER_MCP_SERVERS` (or empty it) and restart. A
   factory that had it on simply no longer gets it.
 - Migration 0028 only adds the nullable `factory_projects.agent_tools` column; its

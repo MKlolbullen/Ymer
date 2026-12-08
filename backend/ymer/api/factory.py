@@ -323,13 +323,19 @@ def set_ai_models(workspace_id: uuid.UUID, page_id: uuid.UUID):
 @login_required
 def set_agent_tools(workspace_id: uuid.UUID, page_id: uuid.UUID):
     """Pick the skills and MCP connectors this factory's builds may use
-    (``{"skills": [names] | null, "connectors": [ids]}``; null skills: the defaults)."""
+    (``{"skills": [names] | null, "connectors": [ids]}``; null skills: the defaults,
+    no ``skills`` field: keep the current choice, as when skills are turned off)."""
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         raise BadRequest("Send the skills and connectors as a JSON object.")
     choice = clean_agent_tools(body, settings_for(current_app))
+    kept = (
+        (project.agent_tools or {}).get("skills") if isinstance(project.agent_tools, dict) else None
+    )
+    if "skills" not in body and isinstance(kept, list):
+        choice = {"skills": kept, **choice}
     project.agent_tools = choice or None
     audit.record(
         "factory.agent_tools",

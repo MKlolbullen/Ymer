@@ -68,7 +68,10 @@ export function AgentToolsLine({ page, factory: f }: { page: Page; factory: Fact
             e.preventDefault();
             setAgentTools.mutate(
               // Keeping exactly the defaults follows the server, so new default skills arrive.
-              { skills: tools.skills.chosen === null && sameAsDefaults ? null : skills, connectors },
+              // With skills turned off on the server, the stored choice is left as it is.
+              tools.skills_enabled
+                ? { skills: tools.skills.chosen === null && sameAsDefaults ? null : skills, connectors }
+                : { connectors },
               { onSuccess: () => setEditing(false) },
             );
           }}

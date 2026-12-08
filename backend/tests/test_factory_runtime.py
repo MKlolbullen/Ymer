@@ -3,12 +3,13 @@
 skills, and MCP connectors (catalog, client, builds that call them, revocation)."""
 
 import json
+import time
 import uuid
 from types import SimpleNamespace
 
 import pytest
 
-from tests.mcp_server import INJECTION, FakeMcp, serve
+from tests.mcp_server import INJECTION, SECRET, FakeMcp, serve
 from tests.test_factory import _approved_brief, team  # noqa: F401 (fixture)
 from tests.test_factory_build import _events, _planned
 from ymer.ai.providers import AiError, AiRefused, OpenAICompatibleProvider
@@ -21,9 +22,11 @@ from ymer.factory.agent import (
     start_session,
 )
 from ymer.factory.build import Budgets, RunFailed, RunStopped, work_on_task
+from ymer.factory.lease import LeaseLost
 from ymer.factory.mcp import ConnectorError, parse_connectors
 from ymer.factory.mcp.client import McpClient, McpError, result_text
 from ymer.factory.runner import work_once
+from ymer.factory.runtime import run_tools as run_tools_mod
 from ymer.factory.runtime import schema
 from ymer.factory.runtime.protocol import (
     AgentTurn,
@@ -35,7 +38,7 @@ from ymer.factory.runtime.protocol import (
     UnsupportedFeature,
     Usage,
 )
-from ymer.factory.runtime.run_tools import tool_name, wrap_output
+from ymer.factory.runtime.run_tools import RunTools, tool_name, wrap_output
 from ymer.factory.runtime.toolbox import Effect, Tool, Toolbox
 from ymer.factory.skills import (
     SkillError,
@@ -68,6 +71,15 @@ def test_schema_checks_types_required_enums_and_nesting():
     assert "tags[1]" in schema.check(s, {"n": 1, "tags": ["x", 2]})
     assert "opt.on" in schema.check(s, {"n": 1, "opt": {"on": "yes"}})
     assert "one of" in schema.check(s, {"n": 1, "mode": "c"})
+    assert schema.check(s, {"n": 2.0}) is None  # JSON 2.0 is an integer
+    assert "integer" in schema.check(s, {"n": 2.5})
+    assert "integer" in schema.check(s, {"n": float("inf")})
+    flags = {"type": "object", "properties": {"x": {"enum": [0, [1], {"a": 1}]}}}
+    assert "one of" in schema.check(flags, {"x": False})  # false is not 0 in JSON
+    assert "one of" in schema.check(flags, {"x": [True]})
+    assert (
+        schema.check(flags, {"x": 0.0}) is None and schema.check(flags, {"x": {"a": 1.0}}) is None
+    )
     assert "Unknown field" in schema.check(s, {"n": 1, "x": 1})
     assert schema.check(s, []) == "The tool input must be a JSON object."
     # Unknown keywords are left to the tool.
@@ -373,6 +385,13 @@ def _entry(**kw):
         ({"timeout": 0}, "timeout"),
         ({"surprise": 1}, "unknown field"),
         ({"id": "Docs!"}, "id must be"),
+        ({"id": "docs\n"}, "id must be"),
+        ({"tools": ["lookup\n"]}, "tools must be"),
+        ({"url": "https://mcp.example.com:wrong/mcp"}, "url must be"),
+        ({"url": "https://[::1/mcp"}, "url must be"),
+        ({"headers_env": False}, "headers_env must"),
+        ({"headers_env": []}, "headers_env must"),
+        ({"headers_env": {"Authorization": "DOCS_AUTH\n"}}, "environment variable name"),
     ],
 )
 def test_bad_connector_entries_are_refused(entry, problem):
@@ -428,6 +447,91 @@ def test_client_refuses_redirects_huge_answers_and_unknown_versions():
         McpClient(f"{base}/mcp").initialize()
     with pytest.raises(McpError, match="reach"):
         McpClient("http://127.0.0.1:9/mcp", timeout=2).initialize()
+
+
+def test_client_returns_an_sse_answer_without_waiting_for_the_stream_to_end():
+    with serve(FakeMcp()) as base, McpClient(f"{base}/open-sse", timeout=3) as client:
+        client.initialize()
+        started = time.monotonic()
+        assert [t.name for t in client.list_tools()] == ["lookup"]
+        assert time.monotonic() - started < 2
+
+
+def test_client_timeout_covers_the_whole_answer():
+    with serve(FakeMcp()) as base:
+        started = time.monotonic()
+        with pytest.raises(McpError, match="in time"):
+            McpClient(f"{base}/drip", timeout=1).initialize()
+        assert time.monotonic() - started < 2
+
+
+def test_client_keeps_server_error_text_out_of_its_errors():
+    with serve(FakeMcp()) as base, McpClient(f"{base}/leaky") as client:
+        client.initialize()
+        with pytest.raises(McpError) as caught:
+            client.call_tool("lookup", {"term": "x"})
+    assert "-32602 (invalid arguments)" in str(caught.value)
+    assert SECRET not in str(caught.value) and "IGNORE" not in str(caught.value)
+
+
+def test_client_refuses_bad_handshakes_listings_and_results():
+    with serve(FakeMcp()) as base:
+        with pytest.raises(McpError, match="redirect"):
+            McpClient(f"{base}/notify-redirect").initialize()
+        with McpClient(f"{base}/bad-list") as client:
+            client.initialize()
+            with pytest.raises(McpError, match="tool list"):
+                client.list_tools()
+        with McpClient(f"{base}/bad-content") as client:
+            client.initialize()
+            with pytest.raises(McpError, match="tool result"):
+                result_text(client.call_tool("lookup", {"term": "x"}), 100)
+        with McpClient(f"{base}/many") as client:
+            client.initialize()
+            assert len(client.list_tools()) == 10 and client.complete is False
+        with McpClient(f"{base}/mcp") as client:
+            client.initialize()
+            client.list_tools()
+            assert client.complete is True
+
+
+def _run_tools(context, **settings):
+    base = {"factory_skills": True, "factory_skill_dirs": None, "mcp_servers": None}
+    return RunTools(
+        SimpleNamespace(info={}),  # a session outside any lease
+        SimpleNamespace(context=context, factory_id=None),
+        lambda call: ToolResult(call.id, "ok"),
+        SimpleNamespace(**{**base, **settings}),
+        lambda *args: None,
+    )
+
+
+def test_skills_off_applies_to_runs_queued_before():
+    pinned = {"agent_tools": {"skills": [skills_for(SimpleNamespace())[0].pinned()]}}
+    assert "use_skill" in _run_tools(pinned).toolbox.tools
+    off = _run_tools(pinned, factory_skills=False)
+    assert "use_skill" not in off.toolbox.tools and off.context_text() == ""
+
+
+def test_connector_calls_check_the_lease_and_wrap_failures(monkeypatch):
+    server = FakeMcp()
+    with serve(server) as base:
+        entry = [{"id": "docs", "url": f"{base}/leaky", "allow_http": True, "tools": ["lookup"]}]
+        tools = _run_tools({"agent_tools": {"connectors": ["docs"]}}, mcp_servers=json.dumps(entry))
+        handler = tools.toolbox.tools["mcp_docs__lookup"].handler
+        failed = handler(ToolCall("c1", "mcp_docs__lookup", {"term": "x"}))
+        assert failed.is_error and failed.content.startswith("<connector_output")
+        assert SECRET not in failed.content
+
+        def lost(session):
+            raise LeaseLost("gone")
+
+        monkeypatch.setattr(run_tools_mod, "check_lease", lost)
+        before = len(server.requests)
+        with pytest.raises(LeaseLost):
+            handler(ToolCall("c2", "mcp_docs__lookup", {"term": "x"}))
+        assert len(server.requests) == before  # nothing was sent
+        tools.close()
 
 
 def test_result_text_clips_and_describes_other_content():
@@ -516,6 +620,13 @@ def test_factories_choose_skills_and_connectors(app, client, team):
     assert "url" not in tools["connectors"]["options"][0]
     listed = client.get("/api/ai/connectors", headers=h).get_json()["connectors"]
     assert listed == tools["connectors"]["options"]
+    # With skills turned off, a connector-only save leaves the stored skill choice alone.
+    app.extensions["ymer_settings"].factory_skills = False
+    resp = client.put(url, json={"connectors": []}, headers=h)
+    assert resp.status_code == 200
+    app.extensions["ymer_settings"].factory_skills = True
+    tools = client.get(team.url, headers=h).get_json()["factory"]["agent_tools"]
+    assert tools["skills"]["chosen"] == ["planning"] and tools["connectors"]["chosen"] == []
 
 
 def test_a_build_loads_skills_and_logs_them(app, client, team, monkeypatch):

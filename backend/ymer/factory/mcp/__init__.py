@@ -33,10 +33,11 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
-_ENV = re.compile(r"^[A-Z_][A-Z0-9_]{0,99}$")
-_HEADER = re.compile(r"^[A-Za-z0-9-]{1,60}$")
-_TOOL = re.compile(r"^[A-Za-z0-9_.\-/]{1,128}$")
+# Used with fullmatch, so a trailing newline does not slip through.
+_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
+_ENV = re.compile(r"[A-Z_][A-Z0-9_]{0,99}")
+_HEADER = re.compile(r"[A-Za-z0-9-]{1,60}")
+_TOOL = re.compile(r"[A-Za-z0-9_.\-/]{1,128}")
 _FIELDS = {
     "id",
     "label",
@@ -117,14 +118,23 @@ def parse_connectors(raw: str | None, environ: dict[str, str] | None = None) -> 
         if unknown:
             raise ConnectorError(f"{where} has unknown field(s): {', '.join(unknown)}.")
         cid = item.get("id")
-        if not isinstance(cid, str) or not _ID.match(cid):
+        if not isinstance(cid, str) or not _ID.fullmatch(cid):
             raise ConnectorError(f"{where}: id must be 1-24 lowercase letters, digits, dashes.")
         where = f"YMER_MCP_SERVERS entry {cid!r}"
         if any(c.id == cid for c in out):
             raise ConnectorError(f"{where} appears twice.")
         url = item.get("url")
-        parsed = urlparse(url) if isinstance(url, str) else None
-        if parsed is None or parsed.scheme not in ("https", "http") or not parsed.hostname:
+        try:
+            parsed = urlparse(url) if isinstance(url, str) else None
+            _ = parsed and parsed.port  # raises on a port that is not a number
+        except ValueError:
+            parsed = None
+        if (
+            parsed is None
+            or parsed.scheme not in ("https", "http")
+            or not parsed.hostname
+            or any(c.isspace() for c in url)
+        ):
             raise ConnectorError(f"{where}: url must be an http(s) URL.")
         if parsed.username or parsed.password:
             raise ConnectorError(f"{where}: put credentials in headers_env, not in the url.")
@@ -136,7 +146,7 @@ def parse_connectors(raw: str | None, environ: dict[str, str] | None = None) -> 
         elif (
             isinstance(tools, list)
             and tools
-            and all(isinstance(t, str) and _TOOL.match(t) for t in tools)
+            and all(isinstance(t, str) and _TOOL.fullmatch(t) for t in tools)
         ):
             allowed = tuple(dict.fromkeys(tools))
         else:
@@ -144,15 +154,16 @@ def parse_connectors(raw: str | None, environ: dict[str, str] | None = None) -> 
                 f"{where}: tools must be a list of tool names the agent may call, "
                 f'or "{READ_ONLY}" for the tools the server marks read-only.'
             )
-        headers = item.get("headers_env") or {}
+        headers = item.get("headers_env")
+        headers = {} if headers is None else headers
         if not isinstance(headers, dict):
             raise ConnectorError(f"{where}: headers_env must map header names to variables.")
         for header, env in headers.items():
-            if not isinstance(header, str) or not _HEADER.match(header):
+            if not isinstance(header, str) or not _HEADER.fullmatch(header):
                 raise ConnectorError(f"{where}: {header!r} is not a header name.")
             if header.lower() in _RESERVED:
                 raise ConnectorError(f"{where}: Ymer sets the {header} header itself.")
-            if not isinstance(env, str) or not _ENV.match(env):
+            if not isinstance(env, str) or not _ENV.fullmatch(env):
                 raise ConnectorError(f"{where}: {env!r} is not an environment variable name.")
             if not environ.get(env):
                 raise ConnectorError(f"{where}: the environment variable {env} is not set.")
