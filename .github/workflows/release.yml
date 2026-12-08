@@ -643,26 +643,37 @@ jobs:
             Start-Sleep -Seconds 20
             if ($app.HasExited) { throw "${label}: the app exited during start-up with code $($app.ExitCode)" }
             $app.Refresh()
+            if (-not $app.MainWindowTitle) { throw "${label}: the app is running but opened no window" }
             Write-Output "${label}: running from $exe (window title: '$($app.MainWindowTitle)')"
             Stop-Process -Id $app.Id -Force
             Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+          function Assert-Absent([string]$when) {
+            $left = @($env:LOCALAPPDATA, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'Ymer Desktop\ymer-desktop.exe' } |
+              Where-Object { Test-Path -LiteralPath $_ }
+            if ($left) { throw "${when}: ymer-desktop.exe is still present at $($left -join ', ')" }
           }
           $setup = @(Get-ChildItem dist -Filter '*-setup.exe')
           $msi = @(Get-ChildItem dist -Filter '*.msi')
           if ($setup.Count -ne 1 -or $msi.Count -ne 1) { throw 'Expected one setup EXE and one MSI.' }
 
-          $run = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S' -Wait -PassThru
-          if ($run.ExitCode -ne 0) { throw "The setup EXE exited with code $($run.ExitCode)." }
-          Test-App 'setup.exe' @($env:LOCALAPPDATA, $env:ProgramFiles)
-          $uninstall = Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\Ymer Desktop", "$env:ProgramFiles\Ymer Desktop" -Filter 'uninstall.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $uninstall) { throw 'The setup EXE installed no uninstaller.' }
-          Start-Process -FilePath $uninstall.FullName -ArgumentList '/S' -Wait
-          Start-Sleep -Seconds 5
-
+          # The MSI goes first and is removed again before the setup EXE runs: each installer
+          # reuses the folder the other one left in the registry, so they are tried one at a time.
+          Assert-Absent 'Before the MSI'
           $log = Join-Path $env:RUNNER_TEMP 'msi.log'
           $run = Start-Process -FilePath msiexec.exe -ArgumentList '/i', "`"$($msi[0].FullName)`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
           if ($run.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "The MSI exited with code $($run.ExitCode)." }
-          Test-App 'msi' @($env:ProgramFiles, $env:LOCALAPPDATA)
+          Test-App 'msi' @($env:ProgramFiles)
+          $run = Start-Process -FilePath msiexec.exe -ArgumentList '/x', "`"$($msi[0].FullName)`"", '/qn', '/norestart' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "Removing the MSI exited with code $($run.ExitCode)." }
+          Assert-Absent 'After removing the MSI'
+
+          $run = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The setup EXE exited with code $($run.ExitCode)." }
+          Test-App 'setup.exe' @($env:LOCALAPPDATA, $env:ProgramFiles)
+          $uninstall = @($env:LOCALAPPDATA, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'Ymer Desktop\uninstall.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $uninstall) { throw 'The setup EXE installed no uninstaller.' }
       - name: Open the macOS disk image and start the app
         if: matrix.name == 'macOS'
         run: |
