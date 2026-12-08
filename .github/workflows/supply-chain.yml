@@ -8,6 +8,12 @@ on:
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact release source commit to audit
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -69,6 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -91,6 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - name: Install verified cargo-audit and audit workspace lockfile
         shell: bash
@@ -118,6 +127,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - name: Install verified Gitleaks and scan Git history
         shell: bash
@@ -167,6 +177,11 @@ jobs:
             base="$(git merge-base "$PR_BASE" "$PR_HEAD")"
             scan pull-request "$GITHUB_WORKSPACE" "$base..$PR_HEAD" || failed=1
           fi
+          # Differentiate findings in the checked-out source ancestry from the
+          # larger all-ref history; both remain fail-closed and log counts only.
+          source="$(git rev-parse HEAD)"
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          scan source-history "$GITHUB_WORKSPACE" "$source" || failed=1
           scan reachable-history "$GITHUB_WORKSPACE" '--all' || failed=1
           exit "$failed"
 
@@ -177,6 +192,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - name: Test audit summary and private triage projections
         run: python -m unittest discover -s scripts/tests -p 'test_security_*.py'

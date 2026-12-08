@@ -20,8 +20,10 @@ import {
   Terminal,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
 
 import { Icon, type LucideIcon } from "@/components/icons";
+import { LineagePanel } from "@/lineage/LineagePanel";
 import { useOnline } from "@/offline/connectivity";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
@@ -244,7 +246,9 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
   const online = useOnline();
   const latest = f.build.latest_run;
   const history = useFactoryRuns(page.workspace_id, page.id);
-  const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const selectedRun = params.get("run");
+  const setSelectedRun = (id: string | null) => setParams((old) => { const next = new URLSearchParams(old); if (id) next.set("run", id); else next.delete("run"); return next; }, { replace: true });
   const runId = selectedRun ?? latest?.id ?? null;
   const { run: live, events, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
   const run = latest?.id === live?.id ? live ?? latest : latest;
@@ -343,6 +347,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
               <div className="mb-2 flex flex-wrap items-center gap-2">
                 <label className="text-xs">Inspect build <select value={selectedRun ?? ""} onChange={(e) => setSelectedRun(e.target.value || null)} className="ml-1 max-w-60 rounded border bg-transparent px-2 py-1">
                   <option value="">Latest run</option>
+                  {selectedRun && !history.data?.some((item) => item.id === selectedRun) && <option value={selectedRun}>Selected run {selectedRun.slice(0, 8)}</option>}
                   {(history.data ?? []).map((item) => <option key={item.id} value={item.id}>{formatDateTime(item.created_at)} · {item.status}</option>)}
                 </select></label>
                 {history.isError && <button className="text-xs underline" onClick={() => void history.refetch()}>Retry history</button>}
@@ -350,6 +355,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
               {inspected && inspected.id !== latest?.id && <RunCard run={inspected} />}
               {disconnected && <p role="status" className="mb-2 text-xs text-amber-700 dark:text-amber-300">Log connection interrupted. Retrying automatically. <button className="underline" onClick={retry}>Retry now</button></p>}
               <RunLog key={runId} events={events} active={runActive(inspected)} />
+              {inspected && <LineagePanel key={inspected.id} workspaceId={page.workspace_id} kind="run" id={inspected.id} />}
             </>
           )}
           <Files page={page} version={`${run?.id ?? "none"}-${run?.status ?? ""}-${f.build.file_count}`} />

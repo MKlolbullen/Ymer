@@ -16,6 +16,7 @@ import { DrawingPage } from "@/drawing/DrawingPage";
 import { FactoryPage } from "@/factory/FactoryPage";
 import { DocumentEditor, type Panel } from "@/editor/DocumentEditor";
 import { ApiError } from "@/lib/api";
+import { LineagePanel } from "@/lineage/LineagePanel";
 import { MindMapPage } from "@/mindmap/MindMapPage";
 import { PageMenu } from "@/templates/PageMenu";
 import { useCreatePage, useDeletePage, usePage, usePages, useUpdatePage } from "@/lib/queries";
@@ -247,6 +248,7 @@ export function PageView() {
     return (
       <div className="mx-auto max-w-[96rem]">
         <TitleInput page={data} />
+        <LineagePanel key={data.id} workspaceId={workspace.id} kind="page" id={data.id} />
         <Canvas
           key={data.id}
           page={data}
@@ -262,6 +264,7 @@ export function PageView() {
     return (
       <div className="mx-auto max-w-4xl">
         <TitleInput page={data} />
+        <LineagePanel key={data.id} workspaceId={workspace.id} kind="page" id={data.id} />
         <FactoryPage key={data.id} page={data} />
       </div>
     );
@@ -271,6 +274,7 @@ export function PageView() {
     return (
       <div className="mx-auto max-w-7xl">
         <TitleInput page={data} />
+        <LineagePanel key={data.id} workspaceId={workspace.id} kind="page" id={data.id} />
         <DatabasePage key={data.id} page={data} />
       </div>
     );
@@ -280,6 +284,7 @@ export function PageView() {
     <div className={`mx-auto ${panel ? "max-w-6xl" : "max-w-3xl"}`}>
       <div className={panel ? "lg:pr-86" : ""}>
         <TitleInput page={data} />
+        <LineagePanel key={data.id} workspaceId={workspace.id} kind="page" id={data.id} />
       </div>
       {data.type === "document" ? (
         <>

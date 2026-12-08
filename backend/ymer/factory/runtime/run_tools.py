@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ymer.factory.agent import TOOLS
+from ymer.factory.agent import TOOLS, WORKSPACE_TOOL
 from ymer.factory.mcp import Connector, ConnectorError, find_connector
 from ymer.factory.mcp.client import McpClient, McpError, RemoteTool, result_text
 from ymer.factory.runtime.protocol import ToolCall, ToolResult
@@ -39,6 +39,8 @@ BUILTIN_EFFECTS = {
     "run_tests": Effect.EXEC,
     "run_command": Effect.EXEC,
     "finish_task": Effect.CONTROL,
+    # Only proposes a page: nothing in the workspace changes until a person accepts it.
+    "propose_document": Effect.WRITE,
 }
 _UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 MAX_LOGGED_INPUT = 1_000
@@ -107,7 +109,7 @@ class RunTools:
                 effect=BUILTIN_EFFECTS[t["name"]],
                 handler=None if t["name"] == "finish_task" else workbench_call,
             )
-            for t in TOOLS
+            for t in self._builtin()
         ]
         if self.skills:
             tools.append(self._skill_tool())
@@ -118,6 +120,10 @@ class RunTools:
                 taken.add(tool.name)
                 tools.append(tool)
         self.toolbox = Toolbox(tools, gate=self._gate)
+
+    def _builtin(self) -> list[dict]:
+        proposals = bool(getattr(self.settings, "factory_workspace_proposals", False))
+        return [*TOOLS, WORKSPACE_TOOL] if proposals else list(TOOLS)
 
     # --- context ----------------------------------------------------------------------
 

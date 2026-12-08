@@ -556,6 +556,22 @@ def test_skills_off_gives_todays_tools(app, client, team, monkeypatch):
     assert seen[0] == [t["name"] for t in TOOLS]
 
 
+def test_workspace_proposals_join_the_run_toolbox(app, client, team, monkeypatch):
+    _planned(client, team)
+    app.extensions["ymer_settings"].factory_workspace_proposals = True
+    seen = []
+
+    def start(chat, **kw):
+        seen.append([t["name"] for t in kw["tools"]])
+        return ToolUser([], kw["tools"])
+
+    monkeypatch.setattr(build_mod, "start_session", start)
+    client.post(f"{team.url}/runs", headers=team.editor.headers)
+    work_once(app)
+    assert "propose_document" in seen[0]
+    assert seen[0][-1] == "finish_task"
+
+
 def test_a_build_calls_approved_connector_tools_and_stops_when_revoked(
     app, client, team, monkeypatch
 ):

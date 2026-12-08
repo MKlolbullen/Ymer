@@ -103,3 +103,26 @@ workflow syntax pass. Use the private triage procedure in
 Do not conflate the earlier PR's build evidence with a signed release on the
 current SHA. The RC version bump, production signing identity, physical-device
 and browser tests, and staging deployment remain pending.
+
+
+## Release workflow repair (2026-12-07)
+
+PR #97 fixed nondeterministic sibling ordering; #98 lineage is merged and its
+release rehearsal succeeded. Main functional CI is green at 4617994575dd.
+Current supply-chain gates report serde_json 1.0.154 (RUSTSEC-2026-0649 and
+RUSTSEC-2026-0650, patched in 1.0.157) and three potential historical secret
+findings. A zero-finding PR diff is not clearance of historical findings.
+The private triage command remains necessary; no exceptions are granted.
+
+Release workflow changes: a tagged run must audit its exact source commit
+before pushing even staging OCI images, assembling signed release evidence,
+or drafting a release. Untagged manual rehearsals may run from a selected
+branch with the tag field blank; no signing/promotion occurs. Frontend and
+collab-only changes also trigger release rehearsals. Tagged Android builds
+require the stable keystore, alias and password; untagged builds use test
+keys. Both APK and AAB signatures must match the signing certificate used by
+the build. Temporary signing material is removed. iOS remains opt-in.
+A manual dispatch with a blank tag never publishes, even when the selected
+workflow ref is a tag.
+Do not retag an existing published version. Prepare the next unused version
+with scripts/version.py, merge, audit, then create the matching tag.

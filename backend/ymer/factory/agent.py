@@ -112,7 +112,14 @@ TOOLS: list[dict] = [
         ["outcome", "summary"],
     ),
 ]
-TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
+WORKSPACE_TOOL = _tool(
+    "propose_document",
+    "Propose a new Markdown document inside this Factory project for human review. "
+    "This does not create or edit a page until a person accepts it.",
+    {"title": {"type": "string"}, "content_md": {"type": "string"}},
+    ["title", "content_md"],
+)
+TOOLS_BY_NAME = {t["name"]: t for t in [*TOOLS, WORKSPACE_TOOL]}
 
 AGENT_SYSTEM = """You are the build stage of a software factory. You write a working app,
 one task at a time, following an approved brief and architecture. You work only through
@@ -160,9 +167,12 @@ def _validator(spec: SessionSpec) -> Validator:
     return lambda name, data: validate_input(name, data, by_name)
 
 
-def _legacy_spec(*, system: str, context: str, first: str) -> SessionSpec:
+def _legacy_spec(
+    *, system: str, context: str, first: str, workspace_tools: bool = False
+) -> SessionSpec:
     """The built-in tools, for callers that still pass system/context/first."""
-    return SessionSpec(system=system, context=context, first=first, tools=TOOLS)
+    tools = [*TOOLS, WORKSPACE_TOOL] if workspace_tools else TOOLS
+    return SessionSpec(system=system, context=context, first=first, tools=tools)
 
 
 # --- Claude ------------------------------------------------------------------------------
@@ -182,7 +192,7 @@ class AnthropicAgent:
         }
     )
 
-    def __init__(self, provider: Any, spec: SessionSpec | None = None, **legacy: str) -> None:
+    def __init__(self, provider: Any, spec: SessionSpec | None = None, **legacy: Any) -> None:
         spec = spec or _legacy_spec(**legacy)
         self.provider = provider
         self.validate = _validator(spec)
@@ -276,8 +286,11 @@ class AnthropicAgent:
 DEFAULT_COMPATIBLE_OUTPUT = 16_000
 
 
-def function_tools(tools: list[dict] | None = None) -> list[dict]:
-    """Tools (by default the built-in build tools) in the Chat Completions format."""
+def function_tools(tools: list[dict] | bool | None = None) -> list[dict]:
+    """Tools in the Chat Completions format: the given list, or the built-in build tools
+    (with ``propose_document`` when ``tools`` is ``True``)."""
+    if not isinstance(tools, list):
+        tools = [*TOOLS, WORKSPACE_TOOL] if tools else TOOLS
     return [
         {
             "type": "function",
@@ -287,7 +300,7 @@ def function_tools(tools: list[dict] | None = None) -> list[dict]:
                 "parameters": t["input_schema"],
             },
         }
-        for t in (TOOLS if tools is None else tools)
+        for t in tools
     ]
 
 
@@ -325,7 +338,7 @@ class ChatCompletionsAgent:
     capabilities = frozenset({Capability.TOOLS, Capability.PARALLEL_TOOLS})
 
     def __init__(
-        self, provider: OpenAICompatibleProvider, spec: SessionSpec | None = None, **legacy: str
+        self, provider: OpenAICompatibleProvider, spec: SessionSpec | None = None, **legacy: Any
     ) -> None:
         spec = spec or _legacy_spec(**legacy)
         self.provider = provider
@@ -461,14 +474,18 @@ def start_session(
     script: dict[str, Any],
     tools: list[dict] | None = None,
     validate: Validator | None = None,
+    workspace_tools: bool = False,
 ) -> AgentSession:
     """A conversation for one task. ``script`` drives the fake provider only; ``tools``
-    defaults to the built-in build tools."""
+    defaults to the built-in build tools (plus ``propose_document`` with
+    ``workspace_tools``)."""
+    if tools is None:
+        tools = [*TOOLS, WORKSPACE_TOOL] if workspace_tools else TOOLS
     spec = SessionSpec(
         system=AGENT_SYSTEM,
         context=context,
         first=first,
-        tools=TOOLS if tools is None else tools,
+        tools=tools,
         validate=validate,
         script=script,
     )

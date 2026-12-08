@@ -150,6 +150,7 @@ class Settings(BaseSettings):
     #   docker  one locked-down container per command (no network, CPU/memory/time limits)
     #   modal   the same, hosted on Modal (modal.com): the server needs no Docker
     #   off     builds are turned off
+    factory_workspace_proposals: bool = False
     factory_sandbox: Literal["fake", "docker", "modal", "off"] = "fake"
     factory_docker_bin: str = "docker"
     factory_memory: str = "1g"
