@@ -1107,15 +1107,37 @@ builds everything in parallel:
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
 | Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download) |
 | Windows Setup.exe | `packaging/windows/ymer.iss` with Inno Setup, then a silent install to check the files and shortcuts |
-| Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal) |
-| Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2` |
+| Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal). Every package is then installed and started: the `.deb`, `.AppImage` and `.rpm` in clean containers (`packaging/desktop-smoke.sh`), the setup `.exe` and `.msi` on Windows, the `.dmg` on macOS |
+| Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2`, then installed and started on an emulator (`packaging/android-smoke.sh`) |
 | iOS app (opt-in) | `desktop/` with `tauri ios build` on macOS: an `.ipa` and a zipped Simulator `.app` |
 | Source artifacts | backend wheel and sdist, frontend static files, collab and source tarballs |
 
-If a desktop build is cancelled rather than failed (GitHub cancels macOS jobs straight away on accounts without
-macOS runner minutes), the release goes ahead without those files. Last, it creates a **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes. If that section is missing or empty, GitHub generates the release notes instead.
-Alpha, beta and rc versions are marked as pre-releases. Publish the draft once it looks right. Pull requests that
-touch `packaging/`, `desktop/` or the workflow run every job except the push and the release.
+Every build job must succeed, the desktop builds on all three systems included. Last, the workflow creates a
+**draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
+"Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
+generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
+it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
+the release.
+
+**Tag from the command line, or from the Releases page.** `git tag` and `git push` as above start the workflow, and
+it creates the draft. Creating a release in the GitHub UI also creates the tag and starts the workflow; the
+workflow then adds the files to that release and leaves its text alone. Either way the tag must be `v` followed by
+exactly what `VERSION` holds on the tagged commit (`v1.0.0-rc.3` for `1.0.0-rc.3`), or the first job fails and
+nothing is built.
+
+**What a release needs.** Nothing beyond the repository itself:
+
+| Setting | Without it | With it |
+|---|---|---|
+| Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | Android packages are signed with a one-off test key: they install, but the next version cannot update them in place | Signed with your key |
+| Environment `windows-release-signing` with its seven variables ([Windows signing](docs/engineering/windows-signing.md)) | Windows installers are unsigned (SmartScreen warns) | Authenticode-signed and verified |
+| Variable `YMER_REQUIRE_SIGNED_RELEASE=true` | Releases go out as above | A tagged release fails rather than publish unsigned Windows or test-signed Android files |
+| Variable `YMER_IOS_BUILD=true` and the `APPLE_*` secrets | No iOS files | An `.ipa` (signed with the secrets) and a Simulator build |
+| Variable `YMER_SKIP_ANDROID_EMULATOR=true` | The APK must start on an emulator | That check is skipped |
+
+The secret scan that gates a release reads the whole Git history. Findings that were checked and are not secrets
+are listed, one exact commit and line each, in `scripts/security/secret-baseline.txt`
+(see [supply chain](docs/engineering/supply-chain.md)).
 
 After the first release, open the three `ymer-*` packages under your GitHub profile's **Packages** tab and set
 their visibility to public, so the bundle can pull them without signing in to ghcr.io.
@@ -1211,8 +1233,10 @@ private CA certificate is not accepted yet, so use http on a trusted LAN or a pu
 
 **Signing and stores.** Release CI (see [Releasing](#releasing)) signs Android with the `ANDROID_KEYSTORE_BASE64`,
 `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` secrets (store and key share the password), or with a throwaway
-test key when they are missing. Keep the real key safe: Google Play and installed apps only take updates signed
-with it. Create one with
+test key when they are missing. A release signed with the test key says so in its notes: the APK installs, but
+because every build gets a new test key, people must uninstall it before installing the next version, and the
+`.aab` cannot be uploaded to Google Play. Set all three secrets or none; a partial set fails the build. Keep the
+real key safe: Google Play and installed apps only take updates signed with it. Create one with
 `keytool -genkeypair -keystore upload.jks -alias ymer -keyalg RSA -keysize 2048 -validity 10000` and store
 `base64 -w0 upload.jks` as the secret. iOS needs an Apple Developer account: add an App Store Connect API key as
 `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key id), `APPLE_API_KEY_P8` (the `.p8` file's contents) and
