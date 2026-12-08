@@ -10,6 +10,17 @@ before tagging. If the section is missing or empty, GitHub generates the notes.
 
 - **Designed apps from the Factory:** web, desktop and mobile apps now start from a design system (colour, type, spacing and shape tokens with light and dark palettes, and ready styles for headers, cards, forms, buttons, tables, alerts and empty states), the build agent follows a design guide (layout, every view's loading, empty and error states, accessibility, real copy), and the architecture sets a design direction for each product (personality, accent colour, key screens). A new **Design** check fails apps with unreadable colours, unlabelled inputs, nameless buttons, missing alt text, removed focus outlines, placeholder text or colours outside the design system, and blocks their release until fixed. New pack versions: `static-web`@2, `flask-react`@3, `nextjs-web`@2, `electron-desktop`@2, `expo-mobile`@2.
 
+## [1.0.0-rc.3] - 2026-12-08
+
+- **Releases complete again.** Pushing a version tag ends in a draft release with every installer, as it did up to 0.1.0. Three things had stopped that:
+  - The secret scan that gates a release failed on three old findings that are not secrets. They are now listed one by one, by exact commit and line, in `scripts/security/secret-baseline.txt`; anything new still fails.
+  - Android builds failed when Maven Central rate-limited the build runner. Gradle now asks Google's mirror of Maven Central first.
+  - A release needed an Android signing key and a Windows signing account before it would publish anything. Both are now used when they are set up, and are otherwise left out: Windows installers are then unsigned, Android packages carry a one-off test key, and the release notes say so. Set the repository variable `YMER_REQUIRE_SIGNED_RELEASE=true` to refuse such a release.
+- **Every installer is tried before it is published.** The desktop `.deb`, `.AppImage` and `.rpm` are installed in clean containers and must open their window; the Windows setup `.exe` and `.msi` are installed and started; the macOS disk image is opened and the app started; the Android `.apk` is installed and started on an emulator.
+- **macOS:** the desktop client is signed ad hoc, so Apple Silicon Macs no longer call the downloaded app damaged. It is still not notarized: right-click the app and choose **Open** the first time.
+- **Releases made on the GitHub Releases page work.** Creating a release there creates the tag; the workflow now adds the files to that release instead of failing because it already exists.
+- **Internal test builds** work while the repository is public: they stay a draft release that only collaborators can open.
+
 ## [1.0.0-rc.1] - 2026-12-06
 
 - **Other AI models for Factory builds:** builds run on OpenAI, xAI, Gemini, Venice and self-hosted OpenAI-compatible models (Ollama, vLLM), not only Claude. The server lists the models it offers in `YMER_AI_MODELS`, each factory picks one for planning and one for building, **Check it can build** tests a model's tool calling, and `factory-eval --model` with `factory-eval-compare` measures models side by side. Claude stays the default. See [Other AI models](DEVELOPMENT.md#other-ai-models).

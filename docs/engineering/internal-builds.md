@@ -1,9 +1,17 @@
-# Private internal builds
+# Internal test builds
 
-This publishes an internal GitHub prerelease visible to people with access to
-the private Ymer repository. It does not create an official `v*` release,
-promote container images, or issue attestations. Never make the repository
-public to distribute these builds.
+This builds installers for testing among the people who work on Ymer. It does
+not create an official `v*` release, promote container images, or issue
+attestations.
+
+Who can see the result depends on the repository:
+
+- **Public repository (today):** the build stays a **draft** release. Drafts are
+  visible only to collaborators with write access, and no tag is created. Open
+  it from the Releases page while signed in, download the files, and delete the
+  draft when you are done.
+- **Private repository:** the build is published as a prerelease that every
+  member of the repository can see.
 
 ## Set up the internal Android key once
 
@@ -45,7 +53,7 @@ gh workflow run release.yml --repo MKlolbullen/Ymer --ref main -f internal=true
 ```
 
 The run publishes only after all required build jobs succeed and draft assets
-are checked. The private prerelease includes the signed universal APK, unsigned
+are checked. The internal build includes the signed universal APK, unsigned
 Windows server and desktop setup EXEs, Linux deb/AppImage, SHA256SUMS, and the
 APK signing certificate fingerprint. Windows may show an unsigned-app warning.
 Check the downloads against SHA256SUMS. On Android SDK Build Tools, verify the

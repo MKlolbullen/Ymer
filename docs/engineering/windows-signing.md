@@ -3,6 +3,12 @@
 This workflow signs and timestamps the Windows server installer, desktop setup
 EXE, and desktop MSI with Microsoft Artifact Signing. PR runs and untagged
 rehearsals still build unsigned test installers, without signing access.
+
+Signing is optional. Until the seven variables below exist, a tagged release
+publishes the installers unsigned and says so in the release notes (Windows
+SmartScreen then warns on first launch). With all seven set, they are signed
+and verified. A partial set fails the release. To forbid unsigned releases,
+set the repository variable `YMER_REQUIRE_SIGNED_RELEASE` to `true`.
 The job does not sign embedded executables or the installer-generated uninstaller.
 Android keystore signing and Linux artifact attestations are separate.
 
@@ -39,12 +45,14 @@ Do not copy an identity from an unexpected or untrusted artifact.
 
 ## Release verification
 
-Run a fresh prerelease only after the history scan and Android signing gate
-are ready. On a tagged run the unsigned Windows files are staged separately and
-are not collected into release evidence. The signing job requires successful
-supply-chain checks, timestamps the three installers, and verifies Windows
-trust, the expected publisher subject, and timestamp presence. Only then do the
-signed installers enter the evidence archive, checksums, and attestations.
+On a tagged run the unsigned Windows files are staged separately and reach the
+release evidence only through the signing job. That job requires successful
+supply-chain checks. When signing is configured it timestamps the three
+installers and verifies Windows trust, the expected publisher subject, and
+timestamp presence; only then do the signed installers enter the evidence
+archive, checksums, and attestations. When signing is not configured the same
+job passes the three files on unchanged, after checking that they are exactly
+the expected installers.
 
 On a Windows machine with the Windows SDK, check each downloaded installer:
 
