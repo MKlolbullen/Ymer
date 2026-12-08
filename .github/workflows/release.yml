@@ -595,6 +595,18 @@ jobs:
               filename="$(basename "${installers[0]}")"
               filename="Ymer-Desktop-${filename#Ymer Desktop[ _-]}"
               cp "${installers[0]}" "dist/$filename"
+              if [[ "$format" == deb && "$VERSION" == *-* ]]; then
+                # Tauri writes the version as it is, and dpkg sorts 1.0.0-rc.3 after
+                # 1.0.0: the final release would look like a downgrade. Debian's form
+                # is 1.0.0~rc.3 (the .rpm and the server .deb already use it).
+                unpacked="$(mktemp -d)"
+                dpkg-deb --raw-extract "dist/$filename" "$unpacked"
+                chmod 755 "$unpacked"  # mktemp makes it 700, and it becomes the package's "./"
+                sed -i "s/^Version: .*/Version: ${VERSION/-/\~}/" "$unpacked/DEBIAN/control"
+                dpkg-deb --root-owner-group --build "$unpacked" "dist/$filename" >/dev/null
+                rm -rf "$unpacked"
+                dpkg --compare-versions "$(dpkg-deb --field "dist/$filename" Version)" lt "${VERSION%%-*}"
+              fi
             done
           else
             find desktop/src-tauri/target -path '*/release/bundle/*' -type f \
