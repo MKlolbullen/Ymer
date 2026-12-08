@@ -65,6 +65,11 @@ on:
         required: false
         default: ''
         type: string
+      internal:
+        description: Publish a two-person internal prerelease (private repo, default branch, no release tag)
+        required: false
+        default: false
+        type: boolean
       ios:
         description: Build the iOS app (needs a macOS runner)
         required: false
@@ -94,6 +99,20 @@ jobs:
       release_tag: ${{ steps.v.outputs.release_tag }}
       source_sha: ${{ steps.v.outputs.source_sha }}
     steps:
+      - name: Validate internal mode
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG" || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Internal builds must run from the default branch without a release tag."
+            exit 1
+          fi
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Internal builds require a private repository."; exit 1; }
       - name: Manual run needs an existing tag
         if: ${{ inputs.tag != '' }}
         env:
@@ -605,10 +624,24 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INTERNAL_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+          INTERNAL_KEYSTORE: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEYSTORE_BASE64 || '' }}
+          INTERNAL_CERT_SHA256: ${{ vars.YMER_INTERNAL_ANDROID_CERT_SHA256 }}
+          INTERNAL_ALIAS: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEY_ALIAS || '' }}
+          INTERNAL_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
           umask 077
-          if [ "$IS_RELEASE" = true ]; then
+          if [ "$INTERNAL_BUILD" = true ]; then
+            if [ -z "$INTERNAL_KEYSTORE" ] || [ -z "$INTERNAL_ALIAS" ] || [ -z "$INTERNAL_PASSWORD" ]; then
+              echo "::error::Internal Android signing secrets are missing. See docs/engineering/internal-builds.md."
+              exit 1
+            fi
+            printf '%s' "$INTERNAL_KEYSTORE" | base64 -d > "$RUNNER_TEMP/upload.jks"
+            alias="$INTERNAL_ALIAS"; pass="$INTERNAL_PASSWORD"
+            keytool -list -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" -storepass:env INTERNAL_PASSWORD >/dev/null
+            echo "::notice::Android is using the dedicated internal signing key."
+          elif [ "$IS_RELEASE" = true ]; then
             if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
               echo "::error::Tagged Android releases require ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD."
               exit 1
@@ -629,6 +662,10 @@ jobs:
           keytool -exportcert -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
             -storepass:env YMER_SIGNING_PASSWORD | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/android-cert.sha256"
           unset YMER_SIGNING_PASSWORD
+          if [[ "$INTERNAL_BUILD" == true && "$(cat "$RUNNER_TEMP/android-cert.sha256")" != "$INTERNAL_CERT_SHA256" ]]; then
+            echo "::error::Internal key does not match the pinned public certificate. See docs/engineering/internal-builds.md."
+            exit 1
+          fi
       - name: Build
         working-directory: desktop
         run: |
@@ -688,6 +725,9 @@ jobs:
           grep -q "versionCode='$code'" badging.txt || fail "APK version code does not match expected value $code."
           cp "$apk" "dist/Ymer-Android-$VERSION.apk"
           cp "$aab" "dist/Ymer-Android-$VERSION.aab"
+          if [[ "${{ github.event_name == 'workflow_dispatch' && inputs.internal }}" == true ]]; then
+            cp "$RUNNER_TEMP/android-cert.sha256" dist/android-signer.sha256
+          fi
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -1146,3 +1186,65 @@ jobs:
             args+=(--generate-notes)
           fi
           gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
+
+  publish-internal:
+    name: Publish private internal prerelease
+    needs: [version, test, smoke, windows-setup, desktop, android]
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.internal
+      && needs.version.outputs.release_tag == '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-*
+          path: packages
+      - name: Verify and publish the internal downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GH_REPO="$GITHUB_REPOSITORY"
+          [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+          default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
+          [[ "$GITHUB_REF" == "refs/heads/$default_branch" ]]
+          require_private() {
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+              { echo "::error::Refusing to publish internal downloads to a non-private repository."; exit 1; }
+          }
+          require_private
+          mkdir internal-assets
+          for file in \
+            "dist-android/Ymer-Android-$VERSION.apk" \
+            "dist-android/android-signer.sha256" \
+            "dist-windows/Ymer-Setup-$VERSION.exe" \
+            "dist-desktop-Windows/Ymer-Desktop-${VERSION}_x64-setup.exe" \
+            "dist-desktop-Linux/Ymer-Desktop-${VERSION}_amd64.deb" \
+            "dist-desktop-Linux/Ymer-Desktop-${VERSION}_amd64.AppImage"; do
+            test -s "packages/$file"
+            cp -- "packages/$file" internal-assets/
+          done
+          signer="$(cat internal-assets/android-signer.sha256)"
+          [[ "$signer" =~ ^[0-9a-f]{64}$ ]]
+          (cd internal-assets && sha256sum -- * > SHA256SUMS && sha256sum --check SHA256SUMS)
+
+          tag="internal-$VERSION-$GITHUB_RUN_ID"
+          gh release create "$tag" internal-assets/* --draft --prerelease --latest=false \
+            --target "$SOURCE_SHA" --title "Ymer $VERSION (internal)" \
+            --notes "Private testing only. Android is signed with the internal key (certificate SHA-256: $signer). Windows installers are unsigned; Linux downloads have SHA-256 checksums. Not the official signed Ymer release. Source: $SOURCE_SHA."
+          # Do not publish a partial upload. Compare exact sorted asset names.
+          expected="$(cd internal-assets && printf '%s\n' * | LC_ALL=C sort)"
+          gh release view "$tag" --json isDraft,assets \
+            --jq 'if .isDraft and all(.assets[]; .size > 0) then .assets[].name else error("Expected a complete draft") end' \
+            > uploaded.txt
+          [[ "$(LC_ALL=C sort uploaded.txt)" == "$expected" ]]
+          require_private
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$SOURCE_SHA" ]]
+          gh release view "$tag" --json isDraft,isPrerelease,url \
+            --jq 'if (.isDraft | not) and .isPrerelease then .url else error("Expected a published prerelease") end'
