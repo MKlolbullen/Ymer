@@ -146,12 +146,18 @@ jobs:
           tool="$tmp/gitleaks"
           # Select the verified binary's built-in rules; ignore PR-provided suppression files and comments.
           printf '[extend]\nuseDefault = true\n' >"$tmp/trusted.toml"
-          : >"$tmp/.gitleaksignore"
-          policy=(--config "$tmp/trusted.toml" --gitleaks-ignore-path "$tmp/.gitleaksignore" --ignore-gitleaks-allow)
+          mkdir "$tmp/strict" "$tmp/reviewed"
+          : >"$tmp/strict/.gitleaksignore"
+          # History scans skip the reviewed false positives in secret-baseline.txt: exact
+          # commit:file:rule:line fingerprints, validated here, never patterns. The
+          # pull-request scan uses the empty list, so a pull request cannot excuse its own commits.
+          python scripts/security_audit_summary.py baseline scripts/security/secret-baseline.txt "$tmp/reviewed/.gitleaksignore"
+          policy=(--config "$tmp/trusted.toml" --ignore-gitleaks-allow)
           # No scanner output, raw reports, fingerprints or secret locations in CI logs.
           scan() {
-            local label="$1" repo="$2" range="$3" report="$tmp/$1.json" status=0
-            "$tool" git "${policy[@]}" --redact=100 --exit-code 23 --no-banner \
+            local label="$1" repo="$2" range="$3" ignore="$4" report="$tmp/$1.json" status=0
+            "$tool" git "${policy[@]}" --gitleaks-ignore-path "$tmp/$ignore/.gitleaksignore" \
+              --redact=100 --exit-code 23 --no-banner \
               --report-format json --report-path "$report" \
               --log-opts="$range" "$repo" >"$tmp/$label.log" 2>&1 || status=$?
             python "$GITHUB_WORKSPACE/scripts/security_audit_summary.py" secrets "$report" "$status" "$label"
@@ -164,25 +170,29 @@ jobs:
           printf '[allowlist]\npaths = [".*"]\n' >"$tmp/control/.gitleaks.toml"
           git -C "$tmp/control" add control.txt .gitleaks.toml
           git -C "$tmp/control" -c user.name=Control -c user.email=control@example.invalid commit -qm control
-          control=0
-          "$tool" git "${policy[@]}" --redact=100 --exit-code 23 --no-banner "$tmp/control" >"$tmp/control.log" 2>&1 || control=$?
-          if [ "$control" -ne 23 ]; then
-            echo "::error::Secret scanner negative control failed; raw output suppressed"
-            exit 1
-          fi
+          # Both policies must still report it: the reviewed list excuses nothing else.
+          for ignore in strict reviewed; do
+            control=0
+            "$tool" git "${policy[@]}" --gitleaks-ignore-path "$tmp/$ignore/.gitleaksignore" \
+              --redact=100 --exit-code 23 --no-banner "$tmp/control" >"$tmp/control.log" 2>&1 || control=$?
+            if [ "$control" -ne 23 ]; then
+              echo "::error::Secret scanner negative control failed; raw output suppressed"
+              exit 1
+            fi
+          done
           echo "Secret scanner negative control passed"
           failed=0
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]
             base="$(git merge-base "$PR_BASE" "$PR_HEAD")"
-            scan pull-request "$GITHUB_WORKSPACE" "$base..$PR_HEAD" || failed=1
+            scan pull-request "$GITHUB_WORKSPACE" "$base..$PR_HEAD" strict || failed=1
           fi
           # Differentiate findings in the checked-out source ancestry from the
           # larger all-ref history; both remain fail-closed and log counts only.
           source="$(git rev-parse HEAD)"
           [[ "$source" =~ ^[0-9a-f]{40}$ ]]
-          scan source-history "$GITHUB_WORKSPACE" "$source" || failed=1
-          scan reachable-history "$GITHUB_WORKSPACE" '--all' || failed=1
+          scan source-history "$GITHUB_WORKSPACE" "$source" reviewed || failed=1
+          scan reachable-history "$GITHUB_WORKSPACE" '--all' reviewed || failed=1
           exit "$failed"
 
   workflows:

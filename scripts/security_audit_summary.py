@@ -108,8 +108,41 @@ def summarize(kind: str, data: object, status: int, label: str = "") -> int:
     return int(status != 0 or findings > 0)
 
 
+FINGERPRINT = re.compile(r"[0-9a-f]{40}:[A-Za-z0-9][A-Za-z0-9._/@+-]{0,200}:[a-z0-9-]{1,80}:[0-9]{1,7}")
+
+
+def baseline(text: str) -> list[str]:
+    """Reviewed secret-scan exceptions: exact Gitleaks fingerprints, nothing broader.
+
+    Each entry names one finding in one commit (commit:file:rule:line). Patterns,
+    paths without a commit and duplicates are rejected, so the list cannot grow
+    into a blanket allowlist.
+    """
+    entries = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not FINGERPRINT.fullmatch(line) or ".." in line:
+            raise ValueError("invalid secret baseline entry")
+        entries.append(line)
+    if len(set(entries)) != len(entries) or len(entries) > 50:
+        raise ValueError("duplicate or excessive secret baseline entries")
+    return entries
+
+
+def write_baseline(source: Path, target: Path) -> int:
+    entries = baseline(source.read_text(encoding="utf-8")) if source.exists() else []
+    target.write_text("".join(entry + "\n" for entry in entries), encoding="utf-8")
+    print(f"Secret scan: {len(entries)} reviewed historical exception(s) loaded")
+    return 0
+
+
 def main() -> int:
     try:
+        if sys.argv[1:2] == ["baseline"]:
+            _, source, target = sys.argv[1:]
+            return write_baseline(Path(source), Path(target))
         kind, filename, raw_status, *extra = sys.argv[1:]
         status = int(raw_status)
         path = Path(filename)
