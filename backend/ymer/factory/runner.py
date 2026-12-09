@@ -271,3 +271,139 @@ def _run_claimed_checks(app: Flask, ci_id: uuid.UUID) -> None:
             db_session.remove()
     if claimed:
         run_now(app, fix)
+
+
+# --- deploys -------------------------------------------------------------------------------
+
+
+def deploy_targets_for(app: Flask):
+    """The deploy targets (ymer.factory.deploy), built per process; tests replace them."""
+    if "ymer_factory_deploy_targets" not in app.extensions:
+        from ymer.factory.deploy import default_targets
+
+        app.extensions["ymer_factory_deploy_targets"] = default_targets(
+            settings_for(app), lambda: apphost_for(app)
+        )
+    return app.extensions["ymer_factory_deploy_targets"]
+
+
+def deploy_now(app: Flask, deployment_id) -> None:
+    """Deploy one release in this thread (the worker, or a thread in development), then
+    the ones that wait behind it for the same factory. ``deployment_id`` is a claim from
+    ``deploy.claim_next``, or a queued deployment's id to claim here."""
+    held = deployment_id
+    while held is not None:
+        factory_id = _deploy_one(app, held)
+        if factory_id is None:
+            return
+        held = _claim_waiting(app, factory_id)
+        if held is not None:
+            log.info("Factory deploy %s started", held.deployment_id)
+
+
+def _claim_waiting(app: Flask, factory_id: uuid.UUID):
+    """Claim the deploy that waited behind the one just done (None when there is none or
+    another worker got it first)."""
+    from ymer.db import db_session
+    from ymer.factory import deploy
+
+    with app.app_context():
+        try:
+            return deploy.claim_next(db_session, factory_id)
+        except Exception:  # noqa: BLE001
+            log.exception("Claiming the next Factory deploy failed")
+            return None
+        finally:
+            db_session.remove()
+
+
+def _deploy_one(app: Flask, held) -> uuid.UUID | None:
+    """Run one deploy; returns its factory's id."""
+    from ymer.db import db_session
+    from ymer.factory import deploy
+    from ymer.models import DeployStatus, FactoryDeployment
+
+    deployment_id = held.deployment_id if isinstance(held, deploy.Claim) else held
+    with app.app_context():
+        try:
+            deploy.execute(db_session, held, deploy_targets_for(app), settings_for(app))
+        except Exception:  # noqa: BLE001 - one broken deploy must not stop the worker
+            log.exception("Factory deploy %s crashed", deployment_id)
+            db_session.rollback()
+            row = db_session.get(FactoryDeployment, deployment_id)
+            if row is not None and row.status == DeployStatus.DEPLOYING.value:
+                row.error = "The deploy crashed. The server log has the details."
+                row.status, row.stopped_at = DeployStatus.FAILED.value, deploy.now()
+                row.stop_reason = "failed"
+                db_session.commit()
+        try:
+            row = db_session.get(FactoryDeployment, deployment_id)
+            return row.factory_id if row is not None else None
+        finally:
+            db_session.remove()
+
+
+def start_deploy_inline(app: Flask, deployment_id: uuid.UUID) -> None:
+    thread = threading.Thread(
+        target=deploy_now,
+        args=(app, deployment_id),
+        name=f"factory-deploy-{deployment_id}",
+        daemon=True,
+    )
+    thread.start()
+
+
+_last_deploy_check = 0.0
+
+
+def check_deploys(app: Flask, *, force: bool = False) -> None:
+    """Fail deploys whose worker vanished (and remove what they started), retry failed
+    clean-ups, and look up again where hosted apps answer (at most every REAP_SECONDS
+    unless ``force``)."""
+    global _last_deploy_check
+    import time
+
+    from ymer.db import db_session
+    from ymer.factory import deploy
+    from ymer.factory.deploy.hosted import refresh_upstreams
+
+    if not force and time.monotonic() - _last_deploy_check < REAP_SECONDS:
+        return
+    _last_deploy_check = time.monotonic()
+    with app.app_context():
+        try:
+            targets = deploy_targets_for(app)
+            lost = deploy.fail_stale(db_session, settings_for(app))
+            deploy.clean_failed(db_session, lost, targets)
+            deploy.retry_cleanups(db_session, targets)
+            refresh_upstreams(db_session, apphost_for(app))
+        except Exception:  # noqa: BLE001
+            log.exception("Checking Factory deploys failed")
+            db_session.rollback()
+        finally:
+            db_session.remove()
+
+
+def work_deploys_once(app: Flask, *, raise_errors: bool = False) -> bool:
+    """Check on deploys, then run the next queued one. The worker runs this in a thread
+    of its own, so a long deploy never holds up builds or previews. A failure to claim is
+    logged and counts as nothing to do, unless ``raise_errors`` (``--once``)."""
+    from ymer.db import db_session
+    from ymer.factory import deploy
+
+    check_deploys(app)
+    with app.app_context():
+        try:
+            held = deploy.claim_next(db_session)
+        except Exception:  # noqa: BLE001 - a database hiccup must not end the deploy thread
+            if raise_errors:
+                raise
+            log.exception("Claiming a Factory deploy failed")
+            held = None
+        finally:
+            db_session.remove()
+    if held is None:
+        return False
+    log.info("Factory deploy %s started", held.deployment_id)
+    deploy_now(app, held)
+    return True

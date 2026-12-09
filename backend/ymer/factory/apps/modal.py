@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ymer.factory.apps import AppHostError, BuildResult, Limits, Started
+from ymer.factory.apps import AppHostError, BuildResult, Deploy, Limits, Started
 from ymer.factory.sandbox import clip
 from ymer.factory.sandbox.docker import write_tree
 from ymer.factory.sandbox.modal import parse_memory
@@ -176,7 +176,15 @@ class ModalAppHost:
                 sandbox.terminate()
         return int(code or 0), clip(output)
 
-    def start(self, image: str, *, name: str, port: int, limits: Limits) -> Started:
+    def start(
+        self, image: str, *, name: str, port: int, limits: Limits, deploy: Deploy | None = None
+    ) -> Started:
+        if deploy is not None:
+            # A Modal Sandbox lives at most a day, and its tunnel address changes each time.
+            raise AppHostError(
+                "Modal cannot keep an app running for good. Deploy server apps to a server "
+                "over SSH, or run Ymer's apps on Docker (YMER_FACTORY_APPS=docker)."
+            )
         built, entrypoint, cmd, workdir = self._image(image)
         command = [*entrypoint, *cmd]
         if not command:

@@ -70,8 +70,15 @@ def preview_fields(release: FactoryRelease) -> dict:
     from ymer.factory.previews import preview_kind
 
     settings = current_app.extensions["ymer_settings"] if has_app_context() else get_settings()
+    from ymer.factory.deploy import deploy_mode
+
     kind = preview_kind(release, settings)
-    return {"preview": kind is not None, "preview_kind": kind}
+    return {
+        "preview": kind is not None,
+        "preview_kind": kind,
+        # Can it be deployed to a server (ymer.factory.deploy)?
+        "deployable": deploy_mode(release) is not None,
+    }
 
 
 def create_release(
