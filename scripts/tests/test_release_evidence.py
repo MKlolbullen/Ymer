@@ -12,7 +12,7 @@ from unittest.mock import patch
 from scripts.security.release_evidence import (
     ARCHES, COMPONENTS, REQUIRED, checksum_lines, collect_files, platforms,
     evidence_attempt, guard_release, main, promote, scan, sha256, validate_android_evidence,
-    validate_sbom, verify, write_json,
+    validate_desktop_evidence, validate_sbom, verify, write_json,
 )
 
 SBOM = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "packages": [{"name": "fixture"}]}
@@ -65,11 +65,24 @@ def android_fixture(dist):
     return report
 
 
+DESKTOP_FILES = (
+    "Ymer-Setup-0.1.0.exe", "Ymer-Desktop-0.1.0_x64-setup.exe",
+    "Ymer-Desktop-0.1.0_x64_en-US.msi", "Ymer-Desktop-0.1.0_amd64.deb",
+    "Ymer-Desktop-0.1.0_amd64.AppImage", "Ymer-Desktop-0.1.0-1.x86_64.rpm",
+)
+
+
+def desktop_fixture(dist):
+    for name in DESKTOP_FILES:
+        (dist / name).write_bytes(b"synthetic desktop package fixture")
+
+
 def release_fixture(root):
     dist = root / "dist"
     dist.mkdir()
     meta = {"source_sha": "1" * 40, "version": "0.1.0", "run_id": "42", "run_attempt": "1"}
     android_fixture(dist)
+    desktop_fixture(dist)
     (dist / "ymer-0.1.0-source.tar.gz").write_bytes(b"source")
     write_json(dist / "source.spdx.json", SBOM)
     images = {}
@@ -96,6 +109,50 @@ def update_inventory(dist, manifest):
     ]
     write_json(dist / "release-manifest.json", manifest)
     (dist / "SHA256SUMS").write_text(checksum_lines(dist))
+
+
+class DesktopEvidenceTests(unittest.TestCase):
+    def test_all_required_platform_formats(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dist = Path(temp)
+            desktop_fixture(dist)
+            validate_desktop_evidence(dist, "0.1.0")
+
+    def test_each_missing_or_empty_format_fails(self):
+        for name in DESKTOP_FILES:
+            for empty in (False, True):
+                with self.subTest(name=name, empty=empty), tempfile.TemporaryDirectory() as temp:
+                    dist = Path(temp)
+                    desktop_fixture(dist)
+                    if empty:
+                        (dist / name).write_bytes(b"")
+                    else:
+                        (dist / name).unlink()
+                    with self.assertRaisesRegex(ValueError, "release package"):
+                        validate_desktop_evidence(dist, "0.1.0")
+
+    def test_wrong_version_and_ambiguous_msi_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dist = Path(temp)
+            desktop_fixture(dist)
+            with self.assertRaises(ValueError):
+                validate_desktop_evidence(dist, "0.2.0")
+            (dist / "Ymer-Desktop-0.1.0_x64_sv-SE.msi").write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, "ambiguous Windows desktop MSI"):
+                validate_desktop_evidence(dist, "0.1.0")
+
+    def test_each_missing_artifact_group_fails(self):
+        for missing in REQUIRED:
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                out = root / "dist"
+                out.mkdir()
+                for group in REQUIRED - {missing}:
+                    path = root / group
+                    path.mkdir()
+                    (path / (group + ".bin")).write_bytes(b"fixture")
+                with self.assertRaisesRegex(ValueError, "missing mandatory"):
+                    collect_files(root, out)
 
 
 class AndroidEvidenceTests(unittest.TestCase):
@@ -293,7 +350,7 @@ class EvidenceTests(unittest.TestCase):
             root = Path(temp)
             out = root / "dist"
             out.mkdir()
-            for group in ("dist-core", "dist-server", "dist-windows", "dist-android"):
+            for group in REQUIRED:
                 path = root / group
                 path.mkdir()
                 (path / "same.bin").write_bytes(b"fixture")
@@ -315,6 +372,7 @@ class EvidenceTests(unittest.TestCase):
             asset = dist / "source.spdx.json"
             write_json(asset, SBOM)
             android_fixture(dist)
+            desktop_fixture(dist)
             update_inventory(dist, {"schema_version": 1, "source_sha": "1" * 40, "version": "0.1.0"})
             verify(root)
             with self.assertRaisesRegex(ValueError, "identity mismatch"):
@@ -339,6 +397,7 @@ class EvidenceTests(unittest.TestCase):
             asset = dist / "source.spdx.json"
             write_json(asset, SBOM)
             android_fixture(dist)
+            desktop_fixture(dist)
             update_inventory(dist, {"schema_version": 1, "version": "0.1.0"})
             verify(root)
             asset.write_text("changed")

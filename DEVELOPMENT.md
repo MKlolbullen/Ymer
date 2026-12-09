@@ -1174,12 +1174,38 @@ git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
 ```
 
 Before a release, an administrator must protect `v*` tags from updates and deletion;
-see [release provenance](docs/engineering/release-provenance.md). To rerun a release
-manually, dispatch **Release** on the exact existing tagged commit and enter that tag:
+see [release provenance](docs/engineering/release-provenance.md).
+
+To create the release from the accepted default-branch commit, open **Actions → Release →
+Run workflow**, select the default branch, choose **draft** mode and leave **tag** blank:
 
 ```sh
-gh workflow run release.yml --ref v0.1.0-beta.2 -f tag=v0.1.0-beta.2
+gh workflow run release.yml --ref main -f mode=draft
 ```
+
+The launcher validates every version manifest, creates or reuses `v<VERSION>` only on that
+exact commit, then dispatches the full workflow on the tag. It never moves a conflicting
+tag or replaces an already published release. The launcher finishes before the separate
+tagged build; open the Release runs linked in its summary for the installer build and
+complete draft. A tag created with `GITHUB_TOKEN` does not trigger another push run, so
+the explicit dispatch is required. Release signing still runs on the protected tag ref.
+
+To rerun an existing release candidate, select that exact tag and enter it:
+
+```sh
+gh workflow run release.yml --ref v0.1.0-beta.2 -f mode=draft -f tag=v0.1.0-beta.2
+```
+
+To test a feature branch without creating a tag or release, explicitly select **build** mode:
+
+```sh
+gh workflow run release.yml --ref my-branch -f mode=build
+```
+
+PR runs are also build-only, even when they are green. Their downloads live under Actions
+artifacts, not Releases. The first job states this in its summary. Manual **draft** mode is
+the default; it prepares a release rather than silently doing another rehearsal. The
+private-repository **internal** option remains separate and requires its dedicated key.
 
 Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
 failed signing or publication jobs cannot reuse evidence from an earlier attempt.
@@ -1198,14 +1224,16 @@ builds everything in parallel:
 | iOS app (opt-in) | `desktop/` with `tauri ios build` on macOS: an `.ipa` and a zipped Simulator `.app` |
 | Source artifacts | backend wheel and sdist, frontend static files, collab and source tarballs |
 
-Every build job must succeed, the desktop builds on all three systems included. Last, the workflow creates a
+Every build job must succeed, the desktop builds on all three systems included. Evidence requires actual
+Windows setup EXE and MSI, Linux DEB/RPM/AppImage, and Android APK/AAB files—not just successful job names.
+Last, the workflow creates a
 **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
 "Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
 generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
 it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
 the release.
 
-**Push the matching tag, then review the draft.** `git tag` and `git push` as above start the workflow, which
+**Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
 creates a draft. An existing draft may be retried; an already published release is refused before image
 promotion and again before asset upload. Do not publish an empty release in the GitHub UI to create its tag.
 The tag must be `v` followed by exactly what `VERSION` holds on the tagged commit

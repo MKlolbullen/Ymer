@@ -94,14 +94,16 @@ def run_now(app: Flask, run_id: uuid.UUID) -> None:
         try:
             next_run: uuid.UUID | None = run_id
             while next_run is not None:
-                execute_run(
+                ran = execute_run(
                     db_session,
                     next_run,
                     chat=get_ai().chat,
                     sandbox=sandbox_for(app),
                     settings=settings_for(app),
                 )
-                ci_id = after_build(db_session, next_run)
+                # Only the call that ran the build queues its checks, so a duplicate
+                # dispatch that returns as the build passes cannot queue a second set.
+                ci_id = after_build(db_session, next_run) if ran else None
                 next_run = None
                 if ci_id is not None and claim_ci(db_session, ci_id, _lease(app)):
                     fix = execute_ci(
