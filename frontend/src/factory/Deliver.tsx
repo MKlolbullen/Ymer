@@ -13,6 +13,7 @@ import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
 import { Checks } from "./Checks";
+import { DeployPanel } from "./DeployPanel";
 import { LivePreviewPanel } from "./LivePreviewPanel";
 import {
   canBuild,
@@ -23,6 +24,8 @@ import {
   runActive,
   useFactoryMutations,
   useLivePreview,
+  useDeploy,
+  useDeployActions,
   useLivePreviewActions,
   useReleases,
   type Changes,
@@ -334,6 +337,8 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
   const [params] = useSearchParams();
   const linkedRelease = params.get("release");
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const deployState = useDeploy(page.workspace_id, page.id, !!latest);
+  const deployActions = useDeployActions(page.workspace_id, page.id);
   const download = (r: FactoryRelease) => {
     setDownloadError(null);
     const name = `${slugify(page.title)}-release-${r.number}.zip`;
@@ -348,7 +353,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
       title="Deliver"
       hint={
         latest
-          ? "Take a release out of Ymer: download it, preview it, or push it to your repository."
+          ? "Take a release out of Ymer: download it, preview it, deploy it, or push it to your repository."
           : "Opens once a build is approved as a release."
       }
     >
@@ -391,6 +396,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
           </div>
           <LineagePanel key={latest.id} workspaceId={page.workspace_id} kind="release" id={latest.id} />
           <Preview key={latest.id} page={page} release={latest} />
+          <DeployPanel key={`deploy-${latest.id}`} page={page} factory={f} release={latest} />
           <Push key={`push-${latest.id}`} page={page} factory={f} release={latest} />
           {(releases.data?.length ?? 0) > 1 && (
             <div className="mt-5">
@@ -405,10 +411,25 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
                     <button onClick={() => download(r)} className={quiet}>
                       Download
                     </button>
+                    {f.can_edit && r.deployable && deployState.data?.target && !deployState.data.target.problem && (
+                      <button
+                        onClick={() => deployActions.deploy.mutate(r.number)}
+                        disabled={deployActions.deploy.isPending || !!deployState.data.deploying}
+                        className={quiet}
+                        title="Put this release live again, in place of the one live now"
+                      >
+                        Deploy
+                      </button>
+                    )}
                     {linkedRelease === r.id && <div className="w-full"><LineagePanel workspaceId={page.workspace_id} kind="release" id={r.id} /></div>}
                   </li>
                 ))}
               </ul>
+              {deployActions.deploy.isError && (
+                <p role="alert" className="mt-1 text-sm text-rose-600">
+                  {errorText(deployActions.deploy.error, "The deploy could not start.")}
+                </p>
+              )}
             </div>
           )}
         </>

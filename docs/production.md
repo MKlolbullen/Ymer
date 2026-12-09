@@ -85,6 +85,17 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   addresses Ymer knows. A separate domain (like `example-apps.net`) keeps the apps
   furthest from Ymer; a subdomain works too, since previews never get Ymer's cookies and
   Ymer's API needs a CSRF token they cannot read.
+- `YMER_DEPLOY_DOMAIN=example.app` to let factories deploy apps to this server with one
+  click, each at its own public `https://<name>.example.app` (a different domain from
+  `YMER_PREVIEW_DOMAIN`, with its own wildcard DNS record pointing here; Caddy gets a
+  certificate per deployed app, so this needs the HTTPS setup above: `YMER_DOMAIN`,
+  ports 80 and 443 open, and `ymerctl https`). It must also lie outside
+  `YMER_COOKIE_DOMAIN`, if you set one, or hosting stays off: Ymer's session cookies
+  would reach every deployed app. This bundle hosts static web apps itself; apps with a
+  server need Docker for their containers, so deploy those to a server of your own over
+  SSH instead (the Deploy section of the factory's Deliver step sets that up: Ymer makes
+  a key and shows the line to add to `~/.ssh/authorized_keys`). If that server is a
+  private address on Ymer's network, set `YMER_FACTORY_DEPLOY_SSH_ALLOW_PRIVATE=true`.
 - Alert receivers and backup settings, below.
 
 ### Secrets
@@ -97,7 +108,14 @@ your password manager: the database and storage passwords in it are needed to op
 volumes, and `YMER_BACKUP_PASSPHRASE` is needed to read encrypted backups.
 
 To rotate the session secret (signs everyone out): replace `YMER_SECRET_KEY` and
-restart. The database and storage passwords cannot be changed in the file alone; they
+restart. Saved credentials (personal AI keys, Factory deploy keys) are encrypted with
+`YMER_AI_CREDENTIAL_SECRET`, which `ymerctl init` sets, so they stay readable. Deploy
+keys saved before `YMER_AI_CREDENTIAL_SECRET` was set (on an older server, or before you
+added it) are encrypted with `YMER_SECRET_KEY`. So whenever you replace
+`YMER_SECRET_KEY`, put its old value in `YMER_DEPLOY_SECRET_PREVIOUS`, restart, and run
+`ymerctl compose exec api flask --app wsgi deploy-rekey`. Keep the old value there until
+that command reports that no keys could not be read. Personal AI keys saved with the old
+session secret have to be entered again. The database and storage passwords cannot be changed in the file alone; they
 are set inside those services on first start.
 
 ## 3. Backups

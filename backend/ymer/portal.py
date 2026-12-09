@@ -264,6 +264,30 @@ def _question_json(q: FactoryQuestion) -> dict:
     }
 
 
+def _live(session: Session, project: FactoryProject) -> dict | None:
+    """The deployed app, as the customer sees it: where it is live, and which release; or
+    a deploy going on (``ymer.factory.deploy``)."""
+    from ymer.factory.deploy import in_progress, live_deployment
+
+    live = live_deployment(session, project.page_id)
+    going = in_progress(session, project.page_id)
+    if live is None and going is None:
+        return None
+
+    def number(row) -> int | None:
+        rel = session.get(FactoryRelease, row.release_id) if row else None
+        return rel.number if rel else None
+
+    return {
+        "url": live.url if live else None,
+        "release_number": number(live),
+        "live_at": _iso(live.live_at) if live else None,
+        # A demo server (no app containers) records deploys but runs nothing.
+        "simulated": bool(live and live.simulated),
+        "deploying_release": number(going),
+    }
+
+
 def customer_view(
     session: Session, customer: CustomerProject, page: Page, project: FactoryProject
 ) -> dict:
@@ -325,6 +349,7 @@ def customer_view(
         "questions": [_question_json(q) for q in questions],
         "releases": releases,
         "can_request_changes": taken_on and bool(releases),
+        "live": _live(session, project) if taken_on else None,
         "events": [event_json(session, e, for_team=False) for e in events_of(session, customer)],
         "submitted_at": _iso(customer.created_at),
     }

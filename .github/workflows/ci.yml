@@ -69,8 +69,8 @@ jobs:
         run: |
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
-      - name: Verify wiki sync preserves existing content
-        run: python3 -m unittest discover -s scripts/tests -p test_sync_wiki.py
+      - name: Host release regression tests
+        run: python3 -m unittest discover -s scripts/tests -v
       - name: Version command on system Python
         run: |
           python3 scripts/version.py
@@ -151,6 +151,8 @@ jobs:
       - run: node scripts/check-dependency-compatibility.mjs
       - run: npm run typecheck
       - run: npm test
+      - name: Mobile server-picker regression tests
+        run: node --test ../desktop/scripts/*.test.mjs
       - run: npm run build
 
   collab:

@@ -1,9 +1,11 @@
 """Tests for fail-closed, redacted audit summaries."""
 import contextlib
 import io
+import tempfile
 import unittest
+from pathlib import Path
 
-from scripts.security_audit_summary import summarize
+from scripts.security_audit_summary import baseline, summarize, write_baseline
 
 
 class AuditSummaryTests(unittest.TestCase):
@@ -77,6 +79,35 @@ class AuditSummaryTests(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             summarize("rust", data, 0)
+
+    def test_secret_baseline_accepts_only_exact_fingerprints(self):
+        commit = "a" * 40
+        entry = f"{commit}:backend/tests/conftest.py:generic-api-key:25"
+        self.assertEqual(baseline(f"# reviewed\n\n{entry}\n"), [entry])
+        for bad in (
+            "backend/tests/conftest.py:generic-api-key:25",  # no commit
+            f"{commit[:12]}:backend/tests/conftest.py:generic-api-key:25",  # short commit
+            f"{commit}:backend/**:generic-api-key:25",  # pattern
+            f"{commit}:../outside:generic-api-key:25",
+            f"{commit}:backend/tests/conftest.py:generic-api-key",  # no line
+            "paths = ['.*']",
+            f"{entry}\n{entry}",  # duplicate
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                baseline(bad)
+
+    def test_committed_secret_baseline_is_valid_and_small(self):
+        path = Path(__file__).resolve().parents[1] / "security" / "secret-baseline.txt"
+        entries = baseline(path.read_text(encoding="utf-8"))
+        self.assertTrue(0 < len(entries) <= 10)
+
+    def test_missing_baseline_means_no_exceptions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "ignore"
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(write_baseline(Path(temp) / "absent.txt", target), 0)
+            self.assertEqual(target.read_text(), "")
+            self.assertIn("0 reviewed", output.getvalue())
 
 
 if __name__ == "__main__":

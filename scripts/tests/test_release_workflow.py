@@ -1,0 +1,478 @@
+"""Execute release guards and model job eligibility without GitHub or publishing."""
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+
+
+def step_script(name):
+    lines = WORKFLOW.read_text().splitlines()
+    marker = "- name: " + name
+    start = next(i for i, line in enumerate(lines) if line.strip() == marker)
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) <= 6), len(lines))
+    run = next(i for i in range(start, end) if lines[i].strip() == "run: |")
+    indent = len(lines[run]) - len(lines[run].lstrip()) + 2
+    return "\n".join(line[indent:] for line in lines[run + 1:end]) + "\n"
+
+
+class JobExpression:
+    """Fail-closed evaluator for the small expression grammar used by job ifs.
+
+    This is not a general GitHub/YAML interpreter. No Python eval, action steps,
+    matrix expansion, coercive numeric comparisons, or arbitrary functions run.
+    Unsupported syntax must fail instead of silently making a gate pass.
+    """
+
+    TOKEN = re.compile(r"\s*('(?:[^']|'')*'|&&|\|\||==|!=|[!()]|[A-Za-z_][A-Za-z0-9_.-]*)")
+    STATUS = {"success", "failure", "cancelled", "always"}
+
+    def __init__(self, expression):
+        expression = expression.strip()
+        if expression.startswith("${{") and expression.endswith("}}"):
+            expression = expression[3:-2].strip()
+        self.tokens = []
+        position = 0
+        while position < len(expression):
+            match = self.TOKEN.match(expression, position)
+            if not match:
+                raise ValueError(f"Unsupported job expression: {expression[position:]!r}")
+            self.tokens.append(match[1])
+            position = match.end()
+        self.position = 0
+        self.status_functions = set()
+        self.paths = set()
+        self.tree = self.parse_or()
+        if self.position != len(self.tokens):
+            raise ValueError(f"Unconsumed job expression: {self.tokens[self.position:]}")
+
+    def take(self, token):
+        if self.position < len(self.tokens) and self.tokens[self.position] == token:
+            self.position += 1
+            return True
+        return False
+
+    def parse_or(self):
+        tree = self.parse_and()
+        while self.take("||"):
+            tree = ("or", tree, self.parse_and())
+        return tree
+
+    def parse_and(self):
+        tree = self.parse_compare()
+        while self.take("&&"):
+            tree = ("and", tree, self.parse_compare())
+        return tree
+
+    def parse_compare(self):
+        tree = self.parse_unary()
+        for operator in ("==", "!="):
+            if self.take(operator):
+                return (operator, tree, self.parse_unary())
+        return tree
+
+    def parse_unary(self):
+        if self.take("!"):
+            return ("not", self.parse_unary())
+        if self.take("("):
+            tree = self.parse_or()
+            if not self.take(")"):
+                raise ValueError("Unclosed job expression")
+            return tree
+        if self.position == len(self.tokens):
+            raise ValueError("Incomplete job expression")
+        token = self.tokens[self.position]
+        self.position += 1
+        if token.startswith("'"):
+            return ("literal", token[1:-1].replace("''", "'"))
+        if token in {"true", "false"}:
+            return ("literal", token == "true")
+        if token in self.STATUS:
+            if not self.take("(") or not self.take(")"):
+                raise ValueError(f"Expected zero-argument status function: {token}")
+            self.status_functions.add(token)
+            return ("status", token)
+        if not re.fullmatch(r"(?:github|inputs|vars|needs)\.[A-Za-z0-9_.-]+", token):
+            raise ValueError(f"Unsupported expression token: {token}")
+        self.paths.add(token)
+        return ("path", token)
+
+    def evaluate(self, context, statuses):
+        def visit(node):
+            operator = node[0]
+            if operator == "literal":
+                return node[1]
+            if operator == "path":
+                value = context
+                for part in node[1].split("."):
+                    value = value.get(part, "") if isinstance(value, dict) else ""
+                return value
+            if operator == "status":
+                return statuses[node[1]]
+            if operator == "not":
+                return not visit(node[1])
+            if operator == "and":
+                return visit(node[1]) and visit(node[2])
+            if operator == "or":
+                return visit(node[1]) or visit(node[2])
+            left, right = visit(node[1]), visit(node[2])
+            # All fixture comparisons are like-typed strings or booleans; GitHub
+            # string equality is case-insensitive. Deliberately reject coercion.
+            if type(left) is not type(right):
+                raise ValueError(f"Unsupported comparison coercion: {left!r}, {right!r}")
+            equal = left.lower() == right.lower() if isinstance(left, str) else left == right
+            return equal if operator == "==" else not equal
+        return bool(visit(self.tree))
+
+
+def workflow_jobs():
+    """Read only job-level needs/if scalars at their actual indentation."""
+    lines = WORKFLOW.read_text().splitlines()
+    start = lines.index("jobs:") + 1
+    jobs = {}
+    current = None
+    for index in range(start, len(lines)):
+        line = lines[index]
+        match = re.fullmatch(r"  ([a-z][a-z0-9-]*):", line)
+        if match:
+            current = match[1]
+            if current in jobs:
+                raise ValueError(f"Duplicate job: {current}")
+            jobs[current] = {"needs": (), "if": JobExpression("true")}
+        match = re.fullmatch(r"    (needs|if):\s*(.*)", line)
+        if not match:
+            continue
+        if current is None:
+            raise ValueError("Job field without a job")
+        key, value = match.groups()
+        if value in {">-", ">", "|-", "|"}:
+            continuation = []
+            for following in lines[index + 1:]:
+                if following.strip() and not following.startswith("      "):
+                    break
+                if following.strip() and not following.lstrip().startswith("#"):
+                    continuation.append(following.strip())
+            value = " ".join(continuation)
+        if key == "if":
+            jobs[current][key] = JobExpression(value)
+        else:
+            if not re.fullmatch(r"[a-z][a-z0-9-]*|\[[a-z0-9, -]+\]", value):
+                raise ValueError(f"Unsupported needs fixture: {value}")
+            jobs[current][key] = tuple(part.strip() for part in value.strip("[]").split(","))
+    for name, job in jobs.items():
+        for dependency in job["needs"]:
+            if dependency not in jobs:
+                raise ValueError(f"Unknown need for {name}: {dependency}")
+        for path in job["if"].paths:
+            if path.startswith("needs.") and path.split(".")[1] not in job["needs"]:
+                raise ValueError(f"{name} refers to a job outside its direct needs: {path}")
+    return jobs
+
+
+class ReleaseDAG:
+    """Job-level scheduling model, not a build execution.
+
+    Implicit success() includes transitive ancestors, so a skipped optional
+    prepare-release/iOS job still skips a consumer with successful direct needs.
+    An explicit status function suppresses that implicit check. Only direct needs
+    enter the expression context, matching GitHub's needs context.
+    """
+
+    def __init__(self, jobs, context, outputs, cancelled=False):
+        self.jobs, self.context, self.outputs = jobs, context, outputs
+        self.cancelled = cancelled
+
+    def ancestors(self, name, visiting=()):
+        if name in visiting:
+            raise ValueError(f"Cyclic workflow needs: {visiting + (name,)}")
+        result = set(self.jobs[name]["needs"])
+        for dependency in self.jobs[name]["needs"]:
+            result.update(self.ancestors(dependency, visiting + (name,)))
+        return result
+
+    def eligible(self, name, results):
+        job = self.jobs[name]
+        ancestors = self.ancestors(name)
+        statuses = {
+            "success": not self.cancelled and all(results[need] == "success" for need in ancestors),
+            "failure": any(results[need] == "failure" for need in ancestors),
+            "cancelled": self.cancelled,
+            "always": True,
+        }
+        expression = job["if"]
+        if not expression.status_functions and not statuses["success"]:
+            return False
+        needs = {need: {"result": results[need],
+                        "outputs": self.outputs.get(need, {}) if results[need] == "success" else {}}
+                 for need in job["needs"]}
+        return expression.evaluate({**self.context, "needs": needs}, statuses)
+
+    def run(self, forced=None):
+        forced = forced or {}
+        results = {}
+        def finish(name):
+            if name not in results:
+                for dependency in self.jobs[name]["needs"]:
+                    finish(dependency)
+                results[name] = forced.get(name, "success") if self.eligible(name, results) else "skipped"
+        for name in self.jobs:
+            self.ancestors(name)  # Fail on cycles before the recursive simulation.
+            finish(name)
+        return results
+
+
+def release_fixture(event="pull_request", mode="draft", internal=False, tag=False,
+                    ios=False, skip_emulator=False, build_here="false", cancelled=False):
+    release_tag = "v1.0.0-rc.3" if tag else ""
+    context = {
+        "github": {"event_name": event, "ref_type": "tag" if tag else "branch",
+                   "ref_name": release_tag if tag else "main",
+                   "ref": "refs/tags/" + release_tag if tag else "refs/heads/main"},
+        "inputs": {"mode": mode, "internal": internal, "ios": ios, "tag": release_tag},
+        "vars": {"YMER_IOS_BUILD": "", "YMER_SKIP_ANDROID_EMULATOR": "true" if skip_emulator else ""},
+    }
+    outputs = {"prepare-release": {"build_here": build_here, "release_tag": release_tag},
+               "version": {"release_tag": release_tag, "version": "1.0.0-rc.3", "source_sha": "fixture"}}
+    return ReleaseDAG(workflow_jobs(), context, outputs, cancelled)
+
+
+class WorkflowEligibilityTests(unittest.TestCase):
+    CORE = {"test", "build", "server-packages", "desktop", "android", "evidence-contract",
+            "smoke", "windows-setup", "android-smoke", "images"}
+    OFFICIAL = {"supply-chain", "windows-sign", "attest", "promote", "release"}
+    REQUIRED = {
+        "test": {"version"}, "build": {"version"}, "server-packages": {"version"},
+        "desktop": {"version"}, "android": {"version"}, "ios": {"version"},
+        "evidence-contract": {"version"}, "supply-chain": {"version"},
+        "smoke": {"version", "server-packages"}, "windows-setup": {"version", "server-packages"},
+        "android-smoke": {"version", "android"}, "images": {"version", "supply-chain"},
+        "windows-sign": {"version", "supply-chain", "windows-setup", "desktop"},
+        "evidence": {"version", "supply-chain", "test", "build", "server-packages", "images",
+                     "smoke", "windows-setup", "desktop", "windows-sign", "android", "evidence-contract"},
+        "attest": {"version", "evidence"}, "promote": {"version", "evidence", "attest"},
+        # Android/Windows signing are output-only direct needs here: evidence
+        # already requires them. Full-DAG failure tests cover those producers.
+        "release": {"version", "evidence", "attest", "promote"},
+        "publish-internal": {"version", "test", "smoke", "windows-setup", "desktop", "android"},
+    }
+
+    def test_skipped_prepare_allows_core_builds_and_evidence(self):
+        scenarios = [dict(event="pull_request"), dict(event="push", tag=True),
+                     dict(event="workflow_dispatch", mode="build"),
+                     dict(event="workflow_dispatch", internal=True)]
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                results = release_fixture(**scenario).run()
+                self.assertEqual(results["prepare-release"], "skipped")
+                self.assertEqual(results["version"], "success")
+                for name in self.CORE | {"evidence"}:
+                    self.assertEqual(results[name], "success", name)
+                self.assertEqual(results["ios"], "skipped")
+                for name in self.OFFICIAL:
+                    self.assertEqual(results[name], "success" if scenario.get("tag") else "skipped", name)
+                self.assertEqual(results["publish-internal"],
+                                 "success" if scenario.get("internal") else "skipped")
+
+    def test_draft_launcher_builds_nothing_and_tag_dispatch_builds_here(self):
+        launcher = release_fixture(event="workflow_dispatch").run()
+        self.assertEqual(launcher["prepare-release"], "success")
+        for name, result in launcher.items():
+            if name != "prepare-release":
+                self.assertEqual(result, "skipped", name)
+        tagged = release_fixture(event="workflow_dispatch", tag=True, build_here="true").run()
+        self.assertEqual(tagged["prepare-release"], "success")
+        for name in self.CORE | self.OFFICIAL | {"version", "evidence"}:
+            self.assertEqual(tagged[name], "success", name)
+        for state in ("failure", "cancelled"):
+            with self.subTest(prepare=state):
+                results = release_fixture(event="workflow_dispatch", tag=True,
+                                          build_here="true").run({"prepare-release": state})
+                self.assertTrue(all(result == "skipped" for name, result in results.items()
+                                    if name != "prepare-release"))
+
+    def test_failed_or_cancelled_version_blocks_every_consumer(self):
+        for state in ("failure", "cancelled", "skipped"):
+            with self.subTest(version=state):
+                results = release_fixture(event="push", tag=True, ios=True).run({"version": state})
+                self.assertEqual(results["version"], state)
+                for name in results.keys() - {"prepare-release", "version"}:
+                    self.assertEqual(results[name], "skipped", name)
+
+    def test_explicit_status_checks_override_optional_ancestor_skip(self):
+        dag = release_fixture(event="push", tag=True)
+        for name, job in dag.jobs.items():
+            if "prepare-release" in dag.ancestors(name) or "ios" in dag.ancestors(name):
+                with self.subTest(job=name):
+                    self.assertTrue(job["if"].status_functions,
+                                    f"{name} still relies on implicit success() through optional ancestors")
+        # Demonstrate the regression model using actual needs: successful version
+        # alone must not make a condition without a status function eligible.
+        dag.jobs["test"] = {**dag.jobs["test"], "if": JobExpression("needs.version.result == 'success'")}
+        results = dag.run()
+        self.assertEqual(results["version"], "success")
+        self.assertEqual(results["test"], "skipped")
+        self.assertEqual(results["evidence"], "skipped")
+
+    def test_required_producer_results_are_checked_not_just_cancellation(self):
+        # Isolate each gate: all other direct needs succeeded, even if that
+        # combination cannot occur in a full run. This detects omitted explicit
+        # result checks that a downstream failure would otherwise conceal.
+        for name, required in self.REQUIRED.items():
+            if name == "publish-internal":
+                dag = release_fixture(event="workflow_dispatch", internal=True)
+            else:
+                dag = release_fixture(event="push", tag=True, ios=True)
+            baseline = {job: "success" for job in dag.jobs}
+            baseline["prepare-release"] = "skipped"
+            self.assertTrue(required <= set(dag.jobs[name]["needs"]), name)
+            self.assertTrue(dag.eligible(name, baseline), name)
+            for producer in required:
+                for state in ("failure", "cancelled", "skipped"):
+                    with self.subTest(job=name, producer=producer, state=state):
+                        self.assertFalse(dag.eligible(name, {**baseline, producer: state}),
+                                         f"{name} permits {producer}={state}")
+
+    def test_optional_platform_gates_and_aggregate_evidence(self):
+        for scenario in (dict(event="pull_request"), dict(event="push", tag=True),
+                         dict(event="workflow_dispatch", internal=True)):
+            with self.subTest(scenario=scenario):
+                results = release_fixture(**scenario, skip_emulator=True).run()
+                self.assertEqual(results["ios"], "skipped")
+                self.assertEqual(results["android-smoke"], "skipped")
+                self.assertEqual(results["evidence"], "success")
+                if scenario.get("internal"):
+                    self.assertEqual(results["publish-internal"], "success")
+        for enabled in ("input", "variable"):
+            dag = release_fixture(ios=enabled == "input")
+            if enabled == "variable":
+                dag.context["vars"]["YMER_IOS_BUILD"] = "true"
+            self.assertEqual(dag.run()["ios"], "success")
+        for optional in ("ios", "android-smoke"):
+            for state in ("failure", "cancelled"):
+                with self.subTest(optional=optional, state=state):
+                    results = release_fixture(event="push", tag=True, ios=True).run({optional: state})
+                    self.assertEqual(results["evidence"], "skipped")
+                    self.assertEqual(results["release"], "skipped")
+        for state in ("failure", "cancelled"):
+            with self.subTest(internal_android_smoke=state):
+                results = release_fixture(event="workflow_dispatch", internal=True).run(
+                    {"android-smoke": state})
+                self.assertEqual(results["publish-internal"], "skipped")
+
+    def test_direct_tag_requires_supply_chain_and_release_gates(self):
+        for producer in ("supply-chain", "evidence", "attest", "promote", "android", "windows-sign"):
+            for state in ("failure", "cancelled", "skipped"):
+                with self.subTest(producer=producer, state=state):
+                    results = release_fixture(event="push", tag=True).run({producer: state})
+                    self.assertEqual(results[producer], state)
+                    self.assertEqual(results["release"], "skipped")
+                    if producer == "supply-chain":
+                        self.assertEqual(results["images"], "skipped")
+                        self.assertEqual(results["windows-sign"], "skipped")
+                        self.assertEqual(results["evidence"], "skipped")
+
+    def test_workflow_cancellation_blocks_all_jobs(self):
+        for scenario in (dict(event="push", tag=True, ios=True),
+                         dict(event="workflow_dispatch", internal=True, ios=True)):
+            dag = release_fixture(**scenario, cancelled=True)
+            results = {name: "success" for name in dag.jobs}
+            results["prepare-release"] = "skipped"
+            for name in dag.jobs:
+                with self.subTest(scenario=scenario, job=name):
+                    self.assertFalse(dag.eligible(name, results), name)
+
+    def test_expression_helper_rejects_unsupported_syntax(self):
+        for expression in ("contains(inputs.mode, 'build')", "needs.version.result + 'success'",
+                           "needs.version.result == 'success' trailing", "success(", "true ||"):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                JobExpression(expression)
+
+
+class WorkflowGuardTests(unittest.TestCase):
+    def test_precheckout_ref_guard(self):
+        script = step_script("Require the default branch or an existing version-tag ref")
+        for ref, allowed in (("refs/heads/main", True), ("refs/tags/v1.0.0-rc.3", True),
+                             ("refs/heads/feature", False), ("refs/pull/12/merge", False),
+                             ("refs/tags/internal-1", False)):
+            with self.subTest(ref=ref):
+                run = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                     env={**os.environ, "GITHUB_REF": ref, "DEFAULT_BRANCH": "main"})
+                self.assertEqual(run.returncode == 0, allowed)
+
+    def test_build_only_rejects_tag(self):
+        script = step_script("Validate build-only inputs")
+        for tag, allowed in (("", True), ("v1.0.0-rc.3", False)):
+            with self.subTest(tag=tag):
+                run = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                     env={**os.environ, "REQUESTED_TAG": tag})
+                self.assertEqual(run.returncode == 0, allowed)
+
+    def test_launcher_dispatches_tagged_run_with_no_publish(self):
+        script = step_script("Start the complete release on the exact prepared tag")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stub = root / "gh"
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\n')
+            stub.chmod(0o755)
+            capture, summary = root / "argv", root / "summary"
+            run = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                 env={**os.environ, "PATH": str(root) + ":" + os.environ["PATH"],
+                                      "CAPTURE": str(capture), "GITHUB_STEP_SUMMARY": str(summary),
+                                      "GITHUB_REPOSITORY": "owner/repo", "GH_TOKEN": "fixture",
+                                      "PREPARED_TAG": "v1.0.0-rc.3", "BUILD_IOS": "false"})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(capture.read_text().splitlines(), [
+                "workflow", "run", "release.yml", "--repo", "owner/repo", "--ref", "v1.0.0-rc.3",
+                "-f", "mode=draft", "-f", "tag=v1.0.0-rc.3", "-f", "internal=false", "-f", "ios=false"])
+            self.assertIn("separate workflow", summary.read_text())
+
+    def test_release_event_gates_and_immutable_checkout(self):
+        # Guard the YAML routing too; actionlint validates the expression syntax in CI.
+        text = WORKFLOW.read_text()
+        self.assertIn("default: draft", text)
+        self.assertIn("inputs.mode != 'build' && !inputs.internal", text)
+        self.assertIn("steps.prepare.outputs.build_here == 'false'", text)
+        self.assertIn("needs.prepare-release.outputs.build_here == 'true'", text)
+        self.assertNotIn("SOURCE_REF:", text)
+        self.assertIn("ref: ${{ github.sha }}", text)
+        self.assertIn('if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then', text)
+
+
+class UploadedAssetsTests(unittest.TestCase):
+    def test_actual_upload_validation(self):
+        script = step_script("Create the draft release, or add the files to an existing one")
+        start = script.index("import json, os\n")
+        end = script.index("\nPYASSETS", start)
+        python = script[start:end]
+        for mutation in (None, "missing", "empty", "size", "duplicate", "published"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                dist = root / "evidence" / "dist"
+                dist.mkdir(parents=True)
+                (dist / "fixture.apk").write_bytes(b"signed fixture")
+                asset = {"name": "fixture.apk", "size": len(b"signed fixture")}
+                data = {"assets": [asset], "isDraft": True, "url": "https://example.test/draft"}
+                if mutation == "missing":
+                    data["assets"] = []
+                elif mutation == "empty":
+                    asset["size"] = 0
+                elif mutation == "size":
+                    asset["size"] += 1
+                elif mutation == "duplicate":
+                    data["assets"].append(asset.copy())
+                elif mutation == "published":
+                    data["isDraft"] = False
+                (root / "uploaded.json").write_text(json.dumps(data))
+                run = subprocess.run(["python3", "-c", python], cwd=root, capture_output=True, text=True,
+                                     env={**os.environ, "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                                          "PYTHONOPTIMIZE": ""})
+                self.assertEqual(run.returncode == 0, mutation is None, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

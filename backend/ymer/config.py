@@ -242,6 +242,29 @@ class Settings(BaseSettings):
     factory_preview_publish_host: str = "127.0.0.1"
     factory_preview_upstream_host: str = "127.0.0.1"
     factory_preview_network: str | None = None
+    # One-step deploy of released apps (ymer.factory.deploy). Hosted deploys are served
+    # by Ymer at their own address from this pattern: "*" is replaced by the name the
+    # team picks, e.g. "https://*.example.app", or "http://*.app.localhost:5000" in
+    # development. Empty: no hosted deploys (deploying over SSH still works).
+    factory_deploy_url: str | None = None
+    # Shorthand for production behind HTTPS: YMER_DEPLOY_DOMAIN=example.app means
+    # https://*.example.app (the bundle's Caddy serves that wildcard too). Must differ
+    # from the preview domain: deployed apps are public, previews are not.
+    deploy_domain: str | None = None
+    # Hosted server apps running at once on this server (static apps do not count).
+    factory_deploy_max: int = Field(default=20, ge=1)
+    # Limits of a hosted server app.
+    factory_deploy_memory: str = "512m"
+    factory_deploy_cpus: str = "0.5"
+    # SSH deploys: how long one may take (building the image on the server included),
+    # and whether the server may be a private, loopback or link-local address (only for
+    # servers on the same network as Ymer; it lets editors reach internal machines).
+    factory_deploy_timeout: int = Field(default=1200, ge=60)
+    factory_deploy_ssh_allow_private: bool = False
+    # A secret deploy keys were saved with before a rotation (the old
+    # YMER_AI_CREDENTIAL_SECRET, or the old YMER_SECRET_KEY when that was unset). Keys are
+    # read with it and saved again with the current secret (`flask deploy-rekey`).
+    deploy_secret_previous: str | None = None
     # Checks (CI) on built apps: lint, tests, build and a smoke run in the sandbox after
     # every passed build. With the gate on, a release needs the checks to have passed on
     # exactly the files it ships.

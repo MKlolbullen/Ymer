@@ -43,7 +43,14 @@ from ymer.factory.container import STEP as CONTAINER_STEP
 from ymer.factory.container import check_container
 from ymer.factory.design import STEP as DESIGN_STEP
 from ymer.factory.design import check_design
-from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
+from ymer.factory.lease import (
+    DEFAULT_LEASE_SECONDS,
+    LeaseLost,
+    executing_here,
+    held_here,
+    holding,
+    take_lease,
+)
 from ymer.factory.packs import PackError, pack_for
 from ymer.factory.releases import current_files, recorded_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
@@ -194,6 +201,22 @@ def execute_ci(
 
     Returns the id of a fix build it queued (auto-fix), or None. Like a build, the checks
     hold the run's lease, and stop quietly if it is taken away."""
+    with executing_here(FactoryCiRun, ci_id) as mine:
+        if not mine:
+            return None  # another thread of this process is running them already
+        return _claim_and_execute_ci(
+            session, ci_id, sandbox=sandbox, settings=settings, apphost=apphost
+        )
+
+
+def _claim_and_execute_ci(
+    session: Session,
+    ci_id: uuid.UUID,
+    *,
+    sandbox: Sandbox | None,
+    settings: Settings,
+    apphost: AppHost | None,
+) -> uuid.UUID | None:
     ci = session.get(FactoryCiRun, ci_id, populate_existing=True)
     if ci is None or ci.status not in ACTIVE_CI:
         return None
@@ -201,7 +224,9 @@ def execute_ci(
         if not claim_ci(session, ci_id, settings.factory_lease_seconds):
             return None
         session.refresh(ci)
-    token = ci.lease_token  # the claim's token; see execute_run
+    if not held_here(ci):
+        return None  # taken away before it started, or another worker's
+    token = ci.lease_token  # this worker's claim's token; see execute_run
     try:
         with holding(
             session,

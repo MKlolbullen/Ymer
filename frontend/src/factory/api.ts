@@ -76,6 +76,8 @@ export type FactoryRelease = {
   preview: boolean;
   /** "static": its files open in a frame. "live": its container runs at the factory's preview address. */
   preview_kind: "static" | "live" | null;
+  /** Can it be deployed to a server (a static web app or a server app)? */
+  deployable?: boolean;
   pushes: FactoryPush[];
   /** Change requests built and shipped in this release. */
   requests: { number: number; title: string }[];
@@ -743,3 +745,103 @@ const PLATFORMS: Record<string, string> = {
 
 /** "ios" -> "iOS"; names the list does not know keep their spelling. */
 export const platformLabel = (platform: string) => PLATFORMS[platform] ?? platform;
+
+// --- one-step deploy -------------------------------------------------------------------
+
+export type DeployStatus = "queued" | "deploying" | "live" | "failed" | "replaced" | "stopped";
+
+export type Deployment = {
+  id: string;
+  release_number: number | null;
+  kind: "hosted" | "ssh";
+  status: DeployStatus;
+  url: string | null;
+  static: boolean;
+  simulated: boolean;
+  error: string | null;
+  log: string | null;
+  by_customer: boolean;
+  created_at: string;
+  live_at: string | null;
+  stopped_at: string | null;
+  stop_reason: string | null;
+};
+
+export type DeployTarget = {
+  kind: "hosted" | "ssh";
+  auto_on_accept: boolean;
+  /** Why it cannot deploy now, or null. */
+  problem: string | null;
+  url: string | null;
+  name?: string | null;
+  host?: string | null;
+  port?: number;
+  user?: string | null;
+  public_port?: number;
+  public_url?: string | null;
+  /** The server's host key, pinned on the first deploy. */
+  host_key?: string | null;
+  has_key?: boolean;
+  /** Add this line to the server user's ~/.ssh/authorized_keys. */
+  public_key?: string | null;
+};
+
+export type DeployState = {
+  target: DeployTarget | null;
+  live: Deployment | null;
+  deploying: Deployment | null;
+  history: Deployment[];
+  hosted: { available: boolean; suffix: string | null; scheme: string | null; suggested_name: string };
+};
+
+export type DeployTargetInput = {
+  kind: "hosted" | "ssh";
+  name?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  private_key?: string;
+  new_key?: boolean;
+  public_port?: number;
+  public_url?: string;
+  auto_on_accept: boolean;
+  forget_host_key?: boolean;
+};
+
+export type DeployCheck = { ok: boolean; message: string; host_key?: string; host_key_matches?: boolean };
+
+const deployKey = (workspaceId: string, pageId: string) => ["factory-deploy", workspaceId, pageId];
+
+/** The factory's deploy target and deployments, polled every 3 s while one is going on. */
+export function useDeploy(workspaceId: string, pageId: string, enabled = true) {
+  return useQuery({
+    queryKey: deployKey(workspaceId, pageId),
+    queryFn: () => api<DeployState>(`${base(workspaceId, pageId)}/deploy`),
+    enabled,
+    refetchInterval: (q) => (q.state.data?.deploying ? 3_000 : 60_000),
+  });
+}
+
+export function useDeployActions(workspaceId: string, pageId: string) {
+  const qc = useQueryClient();
+  const set = (s: DeployState) => qc.setQueryData(deployKey(workspaceId, pageId), s);
+  return {
+    saveTarget: useMutation({
+      mutationFn: (body: DeployTargetInput) =>
+        api<DeployState>(`${base(workspaceId, pageId)}/deploy/target`, { method: "PUT", json: body }),
+      onSuccess: set,
+    }),
+    check: useMutation({
+      mutationFn: () => api<DeployCheck>(`${base(workspaceId, pageId)}/deploy/check`, { method: "POST" }),
+    }),
+    deploy: useMutation({
+      mutationFn: (number: number) =>
+        api<DeployState>(`${base(workspaceId, pageId)}/releases/${number}/deploy`, { method: "POST" }),
+      onSuccess: set,
+    }),
+    takeDown: useMutation({
+      mutationFn: () => api<DeployState>(`${base(workspaceId, pageId)}/deploy`, { method: "DELETE" }),
+      onSuccess: set,
+    }),
+  };
+}
