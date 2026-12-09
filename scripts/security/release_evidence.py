@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
 COMPONENTS = ("api", "collab", "web")
 ARCHES = ("amd64", "arm64")
@@ -167,6 +168,49 @@ def checksum_lines(dist):
     return "".join(f"{sha256(p)}  {p.name}\n" for p in flat_files(dist) if p.name != "SHA256SUMS")
 
 
+def validate_android_evidence(dist, version):
+    """Bind the package verifier's public results to both actual release files."""
+    report_path = dist / "android-verification.json"
+    require(report_path.is_file() and report_path.stat().st_size <= 1024 * 1024,
+            "missing or oversized Android verification report")
+    report = read_json(report_path)
+    require(report.get("schema_version") == 1 and report.get("version") == version
+            and report.get("package_id") == "app.ymer.mobile"
+            and type(report.get("version_code")) is int and report["version_code"] > 0
+            and report.get("native_library") == "libymer_desktop_lib.so",
+            "Android verification identity mismatch")
+    artifacts = report.get("artifacts", {})
+    require(isinstance(artifacts, dict) and set(artifacts) == {"apk", "aab"},
+            "Android verification must describe APK and AAB")
+    certificates = set()
+    for kind in ("apk", "aab"):
+        record = artifacts[kind]
+        name = f"Ymer-Android-{version}.{kind}"
+        require(NAME.fullmatch(name) and isinstance(record, dict) and record.get("filename") == name,
+                "Android package filename mismatch")
+        path = dist / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
+                "missing Android release package")
+        require(record.get("sha256") == sha256(path) and record.get("size") == path.stat().st_size,
+                "Android verification package hash/size mismatch")
+        cert = record.get("certificate_sha256", "")
+        require(isinstance(cert, str) and re.fullmatch(r"[0-9a-f]{64}", cert)
+                and record.get("signature_verified") is True
+                and record.get("abis") == ["arm64-v8a", "armeabi-v7a", "x86_64"],
+                "Android certificate/signature/ABI evidence is incomplete")
+        certificates.add(cert)
+    require(len(certificates) == 1, "Android package signing certificates differ")
+    require(artifacts["apk"].get("debuggable") is False
+            and artifacts["apk"].get("zipalign_page_size") == 16384,
+            "Android APK alignment/debuggable evidence is incomplete")
+    aab = artifacts["aab"]
+    require(aab.get("package_id") == report["package_id"] and aab.get("version") == version
+            and aab.get("version_code") == report["version_code"] and aab.get("debuggable") is False
+            and aab.get("bundle_config") == {"optimizations": {"uncompressNativeLibraries": {
+                "enabled": True, "alignment": "PAGE_ALIGNMENT_16K"}}},
+            "Android AAB manifest/alignment evidence is incomplete")
+
+
 def collect(args):
     meta = metadata()
     release_tag = os.environ.get("RELEASE_TAG", "")
@@ -175,6 +219,7 @@ def collect(args):
     dist = args.output / "dist"
     dist.mkdir()
     groups = collect_files(args.input, dist)
+    validate_android_evidence(dist, meta["version"])
     source = dist / f"ymer-{meta['version']}-source.tar.gz"
     require(source.is_file(), "missing source archive")
     with tempfile.TemporaryDirectory() as temp:
@@ -232,6 +277,7 @@ def verify(output, expected=None, expected_tag=None, *, allow_earlier_attempt=Fa
         path = dist / record["name"]
         require(path.stat().st_size == record["size"] and sha256(path) == record["sha256"],
                 "asset integrity failure")
+    validate_android_evidence(dist, manifest.get("version"))
     require((dist / "SHA256SUMS").read_text(encoding="utf-8") == checksum_lines(dist),
             "checksum inventory mismatch")
     validate_sbom(dist / "source.spdx.json")
@@ -269,6 +315,74 @@ def verify(output, expected=None, expected_tag=None, *, allow_earlier_attempt=Fa
     print("Release evidence verification passed")
 
 
+def github_release_request(endpoint):
+    """Read an exact REST endpoint; never classify stderr text as an HTTP 404."""
+    try:
+        response = subprocess.run(
+            ["gh", "api", "--hostname", "github.com", "--method", "GET", "--include",
+             "--header", "Accept: application/vnd.github+json",
+             "--header", "X-GitHub-Api-Version: 2022-11-28", endpoint],
+            check=False, capture_output=True, text=True, timeout=60, shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        raise ValueError("could not verify GitHub release state") from error
+    headers, separator, body = response.stdout.replace("\r\n", "\n").partition("\n\n")
+    status = re.fullmatch(r"HTTP/[0-9]+(?:\.[0-9]+)? ([0-9]{3})(?: [^\n]*)?",
+                          headers.split("\n", 1)[0])
+    require(separator and status, "invalid GitHub API HTTP response")
+    code = int(status[1])
+    require((code == 200 and response.returncode == 0)
+            or (code == 404 and response.returncode == 1),
+            f"GitHub API request failed (HTTP {code}, exit {response.returncode})")
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError) as error:
+        raise ValueError("invalid GitHub API JSON response") from error
+    return code, data
+
+
+def guard_release(repository, tag):
+    """Allow writes only to a missing release or a positively identified draft."""
+    require(isinstance(repository, str)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*",
+                             repository), "invalid GitHub repository")
+    require(isinstance(tag, str) and tag, "release guard requires a tag")
+    # Do not permit anonymous fallback (including on public repositories). CI tokens
+    # can check published releases with contents:read; draft visibility may require
+    # contents:write. No user-only /user probe is used for Actions installation tokens.
+    require(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"),
+            "release guard requires GH_TOKEN or GITHUB_TOKEN")
+    endpoint = f"repos/{repository}/releases"
+    code, release = github_release_request(f"{endpoint}/tags/{quote(tag, safe='')}")
+    if code == 404:
+        require(isinstance(release, dict) and release.get("message") == "Not Found"
+                and release.get("status", "404") == "404", "invalid release-not-found response")
+        # GitHub can hide inaccessible resources behind 404. Confirm authenticated
+        # release-list access too. The exact-tag endpoint only promises published
+        # releases, so search draft listings as gh release view does. Bound the scan
+        # and fail closed instead of assuming absence if the bound is exhausted.
+        for page in range(1, 101):
+            access_code, releases = github_release_request(f"{endpoint}?per_page=100&page={page}")
+            require(access_code == 200 and isinstance(releases, list),
+                    "could not confirm authenticated release access")
+            require(all(isinstance(item, dict) and isinstance(item.get("tag_name"), str)
+                        and type(item.get("draft")) is bool for item in releases),
+                    "invalid GitHub release listing")
+            matches = [item for item in releases if item["tag_name"] == tag]
+            if matches:
+                require(all(item["draft"] for item in matches),
+                        f"published release {tag} is immutable; refusing release writes")
+                return "draft"
+            if len(releases) < 100:
+                return "missing"
+        raise ValueError("could not establish release absence within 100 pages")
+    # REST calls the field 'draft'; gh release view calls the same field 'isDraft'.
+    require(isinstance(release, dict) and release.get("tag_name") == tag
+            and type(release.get("draft")) is bool, "invalid GitHub release identity or draft state")
+    require(release["draft"], f"published release {tag} is immutable; refusing release writes")
+    return "draft"
+
+
 def promote(output):
     tag = os.environ["RELEASE_TAG"]
     require(os.environ["IS_RELEASE"] == "true" and tag, "promotion requires a release")
@@ -276,6 +390,7 @@ def promote(output):
     require(prerelease in {"true", "false"}, "invalid prerelease flag")
     meta = metadata()
     verify(output, meta, tag, allow_earlier_attempt=True)
+    guard_release(os.environ["GITHUB_REPOSITORY"], tag)
     images = read_json(output / "dist" / "image-digests.json")["images"]
     tags = [meta["version"]]
     if prerelease == "false":
@@ -319,6 +434,9 @@ def main():
                     help="downstream only: reuse complete evidence from this same run")
     pr = sub.add_parser("promote")
     pr.add_argument("--output", type=Path, required=True)
+    gu = sub.add_parser("guard-release", help="refuse writes to an existing published release")
+    gu.add_argument("--repo", required=True)
+    gu.add_argument("--tag", required=True)
     args = parser.parse_args()
     if args.command == "image":
         image(args)
@@ -326,6 +444,8 @@ def main():
         collect(args)
     elif args.command == "promote":
         promote(args.output)
+    elif args.command == "guard-release":
+        print(guard_release(args.repo, args.tag))
     else:
         if args.current_run:
             tag = os.environ.get("RELEASE_TAG", "")
