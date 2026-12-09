@@ -221,11 +221,13 @@ The Software Factory turns workspace pages (specs, meeting notes, requirement ta
 |---|---|
 | **1. Sources and brief** | Attach workspace pages you can read. The AI drafts an editable Brief document (summary, users, prioritised features, constraints, out of scope, decisions) and surfaces open questions. Once answered, an editor approves and freezes the brief as a named version. |
 | **2. Architecture and 11 stacks** | Pick or let the AI choose among 11 stack packs: static web tool, Python CLI, Node.js CLI, FastAPI JSON API, Flask + React web app, plus experimental Expo / React Native mobile, Electron desktop, Next.js TypeScript web, Go HTTP API, Rust CLI and C# ASP.NET Core API ([stack packs](docs/engineering/stack-packs.md)). Generates an Architecture document with a product design direction, a System map mind map and a Tasks database board. |
-| **3. Models, skills and MCP** | Pick separate planning and build models per factory (Claude, OpenAI, xAI, Gemini, Venice or local Ollama/vLLM) and test tool-calling readiness with **Check it can build**. The unified agent runtime loads six versioned **skills** (`planning`, `implementation`, `architecture`, `security-review`, `test-gaps`, `handoff`) when relevant and calls admin-approved **MCP connectors** (`YMER_MCP_SERVERS`) with per-factory toggles, strict tool allowlists, audit logging and live revocation ([Agent runtime](docs/engineering/agent-runtime.md)). |
+| **3. Models, skills and MCP** | Pick separate planning and build models per factory (Claude, OpenAI, xAI, Gemini, Venice or local Ollama/vLLM) and test tool-calling readiness with **Check it can build**. On `main` (not in the rc.3 installers), the unified agent runtime loads six versioned **skills** (`planning`, `implementation`, `architecture`, `security-review`, `test-gaps`, `handoff`) when relevant and calls admin-approved **MCP connectors** (`YMER_MCP_SERVERS`) with per-factory toggles, strict tool allowlists, audit logging and live revocation ([Agent runtime](docs/engineering/agent-runtime.md)). |
 | **4. Sandboxed build** | Generated code never runs inside Ymer. Every command runs in a throwaway container with no network and CPU, memory and time caps — local Docker (`YMER_FACTORY_SANDBOX=docker`) or hosted [Modal](https://modal.com) (`YMER_FACTORY_SANDBOX=modal`). Watch progress in the live log, browse generated files, stop at any time and track monthly workspace token budgets. |
 | **5. CI and Design checks** | Every passed build runs lint, build, tests, a container/smoke check and a **Design** check (verifying colour contrast, form labels, accessible buttons, alt text, focus outlines and design-system token usage across web, desktop and mobile packs). Results are recorded in a **Checks** database with daily pass/fail charts. Failures queue a fix task and can auto-fix up to three times. Delivered apps include `.ymer-ci/` and GitHub Actions / GitLab CI workflows. |
 | **6. Review, preview and deploy** | Inspect file diffs since the last release and approve frozen numbered releases. Download a zip with `RELEASE.md` and `Dockerfile`, launch isolated live container previews, push one clean commit to GitHub, GitLab, Bitbucket or Codeberg, or deploy with **one button** either hosted by Ymer (`YMER_DEPLOY_DOMAIN`) or to your own Docker host over SSH with automatic rollback ([One-step deploy](DEVELOPMENT.md#one-step-deploy)). |
 | **7. Incremental iteration** | File change requests directly or detect edits made to source pages after release. Planning appends only the new tasks to the Tasks database so completed work stays Done and the next build starts from existing files. |
+
+**Factory in `v1.0.0-rc.3`:** One-step hosted and SSH deployment are included. Build-agent skills and Model Context Protocol (MCP) connectors landed on `main` after rc.3 and are not in its installers.
 
 <table>
   <tr>
@@ -425,7 +427,7 @@ Prebuilt server bundles and native client installers are published on the [GitHu
 
 Open `http://localhost:8080` (or your server's address) and create your first account. For production deployments, `ymerctl https ymer.example.com you@example.com` configures automatic Let's Encrypt HTTPS through Caddy, `ymerctl backup` and `restore` manage encrypted local or S3 archives, `YMER_MONITORING=true` enables Prometheus, Alertmanager and Grafana, and `ymerctl check` verifies readiness. See the [installation guide](INSTALLATION.MD) and [production guide](docs/production.md).
 
-> **Signing notice:** When release signing credentials are not configured on the repository, Windows installers are unsigned (SmartScreen warns on first launch) and Android packages carry a one-off release test key. Each release's notes state exact signing status and include `SHA256SUMS.txt`. Packaged server bundles run Factory builds on Modal or the demo sandbox; the local Docker sandbox uses the development setup below.
+> **Signing notice:** When release signing credentials are not configured on the repository, Windows installers are unsigned (SmartScreen warns on first launch) and Android packages carry a one-off release test key. Each release's notes state exact signing status and include `SHA256SUMS`. Packaged server bundles run Factory builds on Modal or the demo sandbox; the local Docker sandbox uses the development setup below.
 
 ## Quick start (development)
 
@@ -487,7 +489,7 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 
 - [Installation guide](INSTALLATION.MD) — Linux, Windows, Docker, private Vultr hosting and upgrades
 - [Production operations](docs/production.md) — HTTPS with Caddy, encrypted S3 backups, monitoring and alerts
-- [Documentation wiki](docs/wiki/Home.md) — Workspace, [Local AI](docs/wiki/Local-AI.md), [Factory](docs/wiki/Factory.md) and [Living Specs](docs/wiki/Living-Specs.md)
+- [GitHub Wiki](https://github.com/MKlolbullen/Ymer/wiki) — Workspace, Local AI, Factory and Living Specs. Page sources are in [docs/wiki](docs/wiki/Home.md).
 - [Development guide](DEVELOPMENT.md) — Service details, environment variables, [Other AI models](DEVELOPMENT.md#other-ai-models), [One-step deploy](DEVELOPMENT.md#one-step-deploy) and [Releasing](DEVELOPMENT.md#releasing)
 - [Engineering docs](docs/engineering/agent-runtime.md) — [Agent runtime](docs/engineering/agent-runtime.md), [Stack packs](docs/engineering/stack-packs.md), [1.0 release checklist](docs/engineering/release-candidate.md) and [Changelog](CHANGELOG.md)
 
