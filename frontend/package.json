@@ -27,7 +27,7 @@
     "@tiptap/y-tiptap": "^3.3.1",
     "@xyflow/react": "^13.0.3",
     "chart.js": "^4.6.2",
-    "lucide-react": "^1.70.0",
+    "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router": "^7.18.6",
