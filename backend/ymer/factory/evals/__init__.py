@@ -123,6 +123,9 @@ class IdeaResult:
     tokens: int = 0
     agent_steps: int = 0
     seconds: dict[str, float] = field(default_factory=dict)
+    # Skills the build agent loaded and connector calls it made, over all its builds.
+    skills_used: list[str] = field(default_factory=list)
+    connector_calls: int = 0
 
     @property
     def passed(self) -> bool:
@@ -184,6 +187,7 @@ def _run_idea(
     user_id: uuid.UUID,
     auto_fix: bool,
     models: dict[str, str] | None = None,
+    skills: list[str] | None = None,
 ) -> IdeaResult:
     from ymer.app import settings_for
     from ymer.db import db_session
@@ -214,6 +218,8 @@ def _run_idea(
         c.call("setup", "PUT", f"{url}/sources", (200,), json={"page_ids": [spec["id"]]})
         if models:
             c.call("setup", "PUT", f"{url}/ai-models", (200,), json=models)
+        if skills is not None:
+            c.call("setup", "PUT", f"{url}/agent-tools", (200,), json={"skills": skills})
 
         # F1: the brief. Every question is dismissed, as someone in a hurry would.
         data = c.call("brief", "POST", f"{url}/brief", (200, 201))["factory"]
@@ -254,6 +260,12 @@ def _run_idea(
         result.builds = len(runs)
         result.tokens = sum(r["tokens"] for r in runs)
         result.agent_steps = sum(r["steps"] for r in runs)
+        for r in runs:
+            agent = r.get("agent") or {}
+            result.skills_used += [
+                s for s in agent.get("skills_used", []) if s not in result.skills_used
+            ]
+            result.connector_calls += agent.get("connector_calls", 0)
         last = runs[0]  # newest first
         result.build_status = last["status"]
         result.tasks_done = last["tasks_done"]
@@ -354,12 +366,14 @@ def run_eval(
     usd_per_mtok: float | None = None,
     progress: Callable[[dict], None] | None = None,
     models: dict[str, str] | None = None,
+    skills: list[str] | None = None,
 ) -> dict:
     """Run every idea and return the report (see :func:`summarize` for the totals).
 
     ``models`` picks catalog models per role (``{"plan": id, "build": id}``, see
     ``ymer.ai.catalog``), so the same ideas can be run on several providers and the
-    reports compared with :func:`comparison_markdown`."""
+    reports compared with :func:`comparison_markdown`. ``skills`` limits the skills the
+    builds get (``[]`` for none); None leaves the server's defaults."""
     from ymer.app import settings_for
     from ymer.auth import hash_password
     from ymer.db import db_session
@@ -390,7 +404,7 @@ def run_eval(
     results: list[dict] = []
     try:
         for idea in ideas:
-            one = _run_idea(app, idea, workspace_id, user_id, auto_fix, models).to_json()
+            one = _run_idea(app, idea, workspace_id, user_id, auto_fix, models, skills).to_json()
             results.append(one)
             if progress:
                 progress(one)
@@ -420,6 +434,9 @@ def run_eval(
             "sandbox": settings.factory_sandbox,
             "auto_fix": auto_fix,
             "max_auto_fixes": settings.factory_ci_max_auto_fixes if auto_fix else 0,
+            "skills": skills
+            if skills is not None
+            else ("default" if settings.factory_skills else []),
         },
         "workspace_kept": str(workspace_id) if keep else None,
         "summary": summarize(results, usd_per_mtok),

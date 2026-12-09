@@ -487,6 +487,7 @@ def auto_fix(
         "provider",
         "model_choice",
         "personal_provider",
+        "agent_tools",  # the same skills and connectors as the build being fixed
     )
     context = {k: template.context[k] for k in keep if k in template.context}
     # The fix builds with the pack the failed checks used, so it fixes what they checked.

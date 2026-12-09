@@ -170,6 +170,15 @@ class Settings(BaseSettings):
     # those folders is loaded only when its exact digest is approved.
     factory_pack_dirs: str | None = None
     factory_pack_allow: str | None = None
+    # Skills (ymer.factory.skills): playbooks the build agent loads when a task calls for
+    # one. false turns them off on every build (builds then get only the built-in tools).
+    # More skill folders, comma separated, are added with factory_skill_dirs.
+    factory_skills: bool = True
+    factory_skill_dirs: str | None = None
+    # MCP servers a factory's builds may call as tools, approved by the admin: a JSON
+    # list (see ymer/factory/mcp/__init__.py). Header values are named by environment
+    # variable, never written here.
+    mcp_servers: str | None = None
     # Run builds in the request that starts them (development) instead of in
     # `flask --app wsgi factory-worker`.
     factory_run_inline: bool = False

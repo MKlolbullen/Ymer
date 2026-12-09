@@ -239,6 +239,7 @@ same build and review into the next release.
 | **Change requests** | Once the plan is approved, anyone who can edit asks for changes on the factory page, with a title and details. When a source page is edited after the brief, the factory notices, shows which pages changed, and turns the edits into change requests for you. |
 | **Rebuild only what changed** | Planning turns open change requests into new tasks at the end of the Tasks database. Tasks already Done stay Done, so the next build works only on the new ones, starting from the files the last build left. The review then shows what changed, and the release lists the requests it includes, also in its `RELEASE.md`. |
 | **Checks (CI)** | After every passed build, the app's checks run in the sandbox: lint (ruff, TypeScript, or Node's syntax check), build (the package or site is complete; mobile apps bundle their Android JavaScript), tests, and a smoke run that starts the app or command (a desktop app opens its window on a virtual display). Each step's output is on the factory page, and every run is a row in a **Checks** database under the factory, with a chart of passes and failures per day. A release needs the checks to have passed on exactly the files it ships. When they fail, a fix task with the failing output is added to the Tasks database, so the next build repairs it; turn on auto-fix and that build starts by itself, up to three times in a row. Delivered apps get the same check scripts (`.ymer-ci/`) and a GitHub Actions or GitLab CI workflow that runs them. Mobile apps also get a debug Android APK (and an iOS simulator build on request) from that workflow, and desktop apps get installers for Linux, Windows and macOS. |
+| **Skills and connectors** | The build agent can load **skills**, short versioned playbooks for planning, implementation, architecture, security review, test gaps and handoff, when a task calls for one. An admin can approve **MCP connectors** (outside tool servers such as library docs or an issue tracker) and editors turn them on per factory. Connector tools are allowlisted by the admin, every call is in the build log, what they send back is treated as data rather than instructions, and turning one off stops a running build from calling it. See [Agent runtime](docs/engineering/agent-runtime.md). |
 | **Budgets** | Every workspace has a monthly token budget for builds (20 million tokens unless the server sets another default). The build step shows how much is used. Workspace owners can raise, lower or remove the limit; when it runs out, builds stop and say why. |
 | **Sandbox** | Code the AI writes never runs inside Ymer. Each command runs in a throwaway container with no network and limits on memory, CPU and time: Docker on your own server (also with a read-only system, no privileges and a process limit), or a hosted Modal sandbox when the server has no Docker. Builds also have budgets for steps and tokens. In development a demo sandbox checks the files without running anything. |
 
@@ -320,6 +321,17 @@ same build and review into the next release.
   <tr>
     <td align="center"><sub>Checks that failed, with each step's output and the fix task they planned.</sub></td>
     <td align="center"><sub>Every run in the Checks database, with a chart view of passes per day.</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/screenshots/factory-agent-tools.png" alt="Change agent tools: six skills with what each is for and when to use it, two connectors with their host and approved tools, and a passed connection test"></td>
+    <td width="50%"><img src="docs/assets/screenshots/factory-build-log.png" alt="A build log where the agent loads the security-review skill before working on a task"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Pick the skills and connectors a factory's builds may use.</sub></td>
+    <td align="center"><sub>The build loads a skill when a task calls for it.</sub></td>
   </tr>
 </table>
 
@@ -560,6 +572,7 @@ The versioned [documentation wiki](docs/wiki/Home.md) covers the existing worksp
 | **M. Mobile and offline** | Phone layout, installable app (manifest, service worker), offline editing with local Yjs copies and background resync, offline start-up | ✅ Done |
 | **R. Beta release** | One version for every package, Docker images on GHCR, a Compose bundle with `ymerctl`, a `.deb` with a systemd service, a Windows installer, a desktop client for Windows, macOS and Linux, all built and drafted as a GitHub release from a version tag | ✅ Done |
 | **N. Native phone apps** | iOS and Android apps (Tauri) that bundle the web app and reach the server through a local relay, so they start and edit offline; Android built and signed in CI, iOS opt-in on macOS | ✅ Done |
+| **A. Agent runtime, skills and MCP (first slice)** | Driver contracts and terminal states for build agents, one toolbox and policy for every tool call, six versioned skills with trigger evals, admin-approved MCP connectors per factory with audit and revocation ([details](docs/engineering/agent-runtime.md)) | In review |
 | **5. Polish** | Exports, presence, public snapshots, row notes, live databases, personal dashboard, AI and Factory workbench | Release acceptance in progress — see [1.0 release candidate checklist](docs/engineering/release-candidate.md) |
 | **LA-01. Local AI** | Named local inference, account selection, probes, shared embeddings, Factory model catalog | Implemented; live endpoint verification pending |
 | **LS-01. Living Specs** | Durable human-reviewed document/database creation and title changes, optional Factory proposal tool | Merged; functional CI passed |

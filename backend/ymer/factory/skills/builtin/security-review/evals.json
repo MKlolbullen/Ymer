@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"task": "Sign-in with email and password", "detail": "Sessions last 30 days.", "use": true},
+    {"task": "Let people upload a profile picture", "detail": "Stored on disk next to the app.", "use": true},
+    {"task": "Show the total number of tasks in the header", "detail": "", "use": false}
+  ]
+}

@@ -1154,6 +1154,21 @@ Rollback: clear `YMER_AI_MODELS` and builds go back to the default model; factor
 picked a removed model get a clear error until someone picks another. Migration 0023
 only adds a nullable column.
 
+### Skills and MCP connectors
+
+Build agents get versioned skills (`backend/ymer/factory/skills/`) and, where an admin
+lists them in `YMER_MCP_SERVERS` and an editor turns them on, MCP connector tools. The
+design, settings, API and rollback are in
+[docs/engineering/agent-runtime.md](docs/engineering/agent-runtime.md). In short:
+
+```bash
+export YMER_FACTORY_SKILLS=true            # false: builds get only the built-in tools
+# export YMER_FACTORY_SKILL_DIRS=/srv/skills  # optional: more skill folders (each must exist)
+export YMER_MCP_SERVERS='[{"id": "docs", "url": "https://mcp.example.com/mcp", "tools": "read_only"}]'
+flask --app wsgi factory-skill-eval --model default   # do models load the right skills?
+flask --app wsgi factory-eval --skills none --out /tmp/no-skills.json
+```
+
 ## Releasing
 
 The version lives in `VERSION` as SemVer (`0.1.0-beta.1`). `scripts/version.py` copies it into
