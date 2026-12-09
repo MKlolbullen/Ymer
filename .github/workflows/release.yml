@@ -127,12 +127,9 @@ jobs:
             echo "::error::Internal builds must run from the default branch without a release tag."
             exit 1
           fi
-          # A private repository publishes the prerelease to its members. A public one
-          # keeps it as a draft, which only collaborators with write access can open.
-          visibility="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
-          [[ "$visibility" == private || "$visibility" == internal || "$visibility" == public ]] ||
-            { echo "::error::Could not read the repository visibility."; exit 1; }
-          echo "Repository visibility: $visibility"
+          # Actions artifacts are visible to signed-in readers even if the release is a draft.
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Internal builds require a private build repository; public draft releases do not make Actions artifacts private."; exit 1; }
       - name: Manual run needs an existing tag
         if: ${{ inputs.tag != '' }}
         env:
@@ -862,6 +859,14 @@ jobs:
             --expected-cert-file "$RUNNER_TEMP/android-cert.sha256" \
             --version "$VERSION" --version-code "$code" --output-dir dist "${extra[@]}"
           ls -l dist
+      - name: Recheck privacy before uploading internally signed Android packages
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Refusing to upload internally signed Android packages to a non-private repository."; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-android
@@ -1434,7 +1439,7 @@ jobs:
 
   publish-internal:
     name: Publish internal test build
-    needs: [version, test, smoke, windows-setup, desktop, android]
+    needs: [version, test, smoke, windows-setup, desktop, android, android-smoke]
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && inputs.internal
       && needs.version.outputs.release_tag == '' }}
@@ -1459,6 +1464,8 @@ jobs:
           default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
           [[ "$GITHUB_REF" == "refs/heads/$default_branch" ]]
           is_private() { [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]]; }
+          is_private ||
+            { echo "::error::Refusing to create an internal release outside a private repository."; exit 1; }
           mkdir internal-assets
           for file in \
             "dist-android/Ymer-Android-$VERSION.apk" \
@@ -1484,14 +1491,8 @@ jobs:
             --jq 'if .isDraft and all(.assets[]; .size > 0) then .assets[].name else error("Expected a complete draft") end' \
             > uploaded.txt
           [[ "$(LC_ALL=C sort uploaded.txt)" == "$expected" ]]
-          if ! is_private; then
-            # Publishing would show these test builds to everyone. A draft stays
-            # visible to collaborators with write access only, and creates no tag.
-            echo "::notice::The repository is not private: the internal build stays a draft release, visible to collaborators only."
-            gh release view "$tag" --json isDraft,url \
-              --jq 'if .isDraft then .url else error("Expected a draft") end'
-            exit 0
-          fi
+          is_private ||
+            { echo "::error::Repository is no longer private; refusing to publish."; exit 1; }
           gh release edit "$tag" --draft=false --prerelease --latest=false
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$SOURCE_SHA" ]]
           gh release view "$tag" --json isDraft,isPrerelease,url \
