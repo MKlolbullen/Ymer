@@ -35,7 +35,14 @@ from ymer.ai.providers import AiError, ChatProvider
 from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
-from ymer.factory.lease import DEFAULT_LEASE_SECONDS, LeaseLost, holding, take_lease
+from ymer.factory.lease import (
+    DEFAULT_LEASE_SECONDS,
+    LeaseLost,
+    executing_here,
+    held_here,
+    holding,
+    take_lease,
+)
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
@@ -526,15 +533,33 @@ def execute_run(
     chat: ChatProvider | None,
     sandbox: Sandbox | None,
     settings: Settings,
-) -> None:
+) -> bool:
     """Execute a build this worker claimed (or a queued one, which it claims here).
 
     The build holds the run's lease throughout: if the lease is taken away (the worker
     stalled and recovery gave the run up), the build stops without writing anything more.
+    Returns whether this call ran the build to its end, so only that caller follows it up
+    (queues its checks): a duplicate dispatch, or one for a run already finished, did not.
     """
+    with executing_here(FactoryRun, run_id) as mine:
+        if not mine:
+            return False  # another thread of this process is running it already
+        return _claim_and_execute_run(
+            session, run_id, chat=chat, sandbox=sandbox, settings=settings
+        )
+
+
+def _claim_and_execute_run(
+    session: Session,
+    run_id: uuid.UUID,
+    *,
+    chat: ChatProvider | None,
+    sandbox: Sandbox | None,
+    settings: Settings,
+) -> bool:
     run = session.get(FactoryRun, run_id, populate_existing=True)
     if run is None:
-        return
+        return False
     if run.status == RunStatus.QUEUED.value:
         # Claim it here (inline mode, tests); someone else may be claiming it too.
         run = session.scalars(
@@ -545,15 +570,17 @@ def execute_run(
         ).first()
         if run is None:
             session.rollback()
-            return
+            return False
         run.status, run.started_at = RunStatus.RUNNING.value, now()
         take_lease(run, settings.factory_lease_seconds)
         session.commit()
         session.refresh(run)
     elif run.status not in (RunStatus.RUNNING.value, RunStatus.STOPPING.value):
-        return  # finished, or recovered and failed while it waited
-    # The token of the claim that led here: if recovery took the run since, the first
-    # fenced commit fails and nothing runs.
+        return False  # finished, or recovered and failed while it waited
+    if not held_here(run):
+        return False  # taken away (or claimed by another worker) before it started
+    # The token of this worker's claim, read in the same row as the owner: if recovery
+    # took the run since, the first fenced commit fails and nothing runs.
     token = run.lease_token
     try:
         with holding(
@@ -568,6 +595,8 @@ def execute_run(
     except LeaseLost:
         session.rollback()
         log.warning("Factory run %s lost its lease; another worker or recovery took over", run_id)
+        return False
+    return True
 
 
 def _catalog_chat(settings: Settings, choice: str) -> ChatProvider:
