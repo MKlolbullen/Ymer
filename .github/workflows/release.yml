@@ -68,7 +68,9 @@ on:
       - "scripts/version.py"
       - "scripts/security/release_evidence.py"
       - "scripts/security/install-syft.sh"
-      - "scripts/tests/test_release_evidence.py"
+      - "scripts/tests/**"
+      - "scripts/verify_android_packages.py"
+      - "scripts/android_ui.py"
       - "backend/**"
       - "infra/factory/**"
       - "VERSION"
@@ -125,12 +127,9 @@ jobs:
             echo "::error::Internal builds must run from the default branch without a release tag."
             exit 1
           fi
-          # A private repository publishes the prerelease to its members. A public one
-          # keeps it as a draft, which only collaborators with write access can open.
-          visibility="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
-          [[ "$visibility" == private || "$visibility" == internal || "$visibility" == public ]] ||
-            { echo "::error::Could not read the repository visibility."; exit 1; }
-          echo "Repository visibility: $visibility"
+          # Actions artifacts are visible to signed-in readers even if the release is a draft.
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Internal builds require a private build repository; public draft releases do not make Actions artifacts private."; exit 1; }
       - name: Manual run needs an existing tag
         if: ${{ inputs.tag != '' }}
         env:
@@ -165,6 +164,11 @@ jobs:
           else
             python scripts/version.py check
           fi
+      - name: Refuse an already published release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
       - id: v
         run: |
           source_sha=$(git rev-parse HEAD)
@@ -239,6 +243,10 @@ jobs:
           cd ../frontend && npm ci
       - run: make lint
       - run: make test
+      - name: Mobile and release regression tests
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          node --test desktop/scripts/*.test.mjs
 
   build:
     name: Build source artifacts
@@ -822,63 +830,48 @@ jobs:
             echo "::warning::Android build failed (attempt $attempt of 3), retrying in $delay s"
             sleep "$delay"
           done
-      - name: Check and collect the packages
+      - name: Install checksum-verified bundletool
         run: |
           set -euo pipefail
-          fail() { echo "::error::$1"; exit 1; }
-          mkdir -p dist
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
+            -o "$RUNNER_TEMP/bundletool.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
+      - name: Check and collect the packages
+        env:
+          INTERNAL_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        run: |
+          set -euo pipefail
           out=desktop/src-tauri/gen/android/app/build/outputs
-          apk=$(find "$out/apk" -type f -name '*-release.apk' -print -quit)
-          aab=$(find "$out/bundle" -type f -name '*-release.aab' -print -quit)
+          mapfile -d '' -t apks < <(find "$out/apk" -type f -name '*-release.apk' -print0)
+          mapfile -d '' -t aabs < <(find "$out/bundle" -type f -name '*-release.aab' -print0)
+          if [[ "${#apks[@]}" -ne 1 || "${#aabs[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one universal release APK and one AAB."
+            exit 1
+          fi
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
-          [[ -n "$apk" && -n "$aab" ]] || fail "Could not locate both release packages."
-          [[ -x "$tools/apksigner" && -x "$tools/aapt2" ]] || fail "Android SDK Build Tools are incomplete."
-          expected="$(cat "$RUNNER_TEMP/android-cert.sha256")" || fail "Expected signing certificate digest file is missing."
-          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "Expected signing certificate digest is invalid."
-
-          echo "Checking APK signature."
-          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/apk-signers.txt" ||
-            fail "apksigner could not verify the APK signature."
-          # The signer label depends on the Build Tools version: older apksigner prints
-          # "Signer #1 certificate SHA-256 digest: <hex>", Build Tools 37 prints one line
-          # per scheme such as "V3.0 Signer: certificate SHA-256 digest: <hex>". Read
-          # every signer digest whatever the label (source stamps are not signers).
-          apk_certs="$({ grep -v '^Source Stamp' "$RUNNER_TEMP/apk-signers.txt" || true; } |
-            sed -nE 's/^.*[Ss]igner.* certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' | sort -u)"
-          apk_cert_count="$(printf '%s' "$apk_certs" | grep -c . || true)"
-          if [[ "$apk_cert_count" != 1 ]]; then
-            echo "apksigner reported:"; grep 'certificate SHA-256 digest:' "$RUNNER_TEMP/apk-signers.txt" || true
-            fail "Expected exactly one APK signing certificate; found $apk_cert_count."
-          fi
-          [[ "$apk_certs" == "$expected" ]] ||
-            fail "APK signer certificate $apk_certs does not match the configured certificate $expected."
-
-          echo "Checking AAB signature."
-          LC_ALL=C jarsigner -verify "$aab" > "$RUNNER_TEMP/aab-verification.txt" ||
-            fail "jarsigner could not verify the AAB signature."
-          grep -Fxq 'jar verified.' "$RUNNER_TEMP/aab-verification.txt" ||
-            fail "jarsigner did not confirm a verified signed AAB."
-          aab_cert="$(keytool -printcert -rfc -jarfile "$aab" | openssl x509 -outform DER | sha256sum | cut -d' ' -f1)" ||
-            fail "Could not extract the AAB signing certificate."
-          [[ "$aab_cert" == "$expected" ]] || fail "AAB signer certificate does not match the configured certificate."
-          echo "APK and AAB signatures verified against the configured certificate."
-
-          echo "Checking APK package ID and version code."
-          "$tools/aapt2" dump badging "$apk" > badging.txt || fail "aapt2 could not read APK metadata."
-          head -n3 badging.txt
-          grep -q "package: name='app.ymer.mobile'" badging.txt || fail "APK package ID is not app.ymer.mobile."
-          code=$(python3 scripts/version.py android-code) || fail "Could not calculate the expected Android version code."
-          grep -q "versionCode='$code'" badging.txt || fail "APK version code does not match expected value $code."
-          cp "$apk" "dist/Ymer-Android-$VERSION.apk"
-          cp "$aab" "dist/Ymer-Android-$VERSION.aab"
-          if [[ "${{ github.event_name == 'workflow_dispatch' && inputs.internal }}" == true ]]; then
-            cp "$RUNNER_TEMP/android-cert.sha256" dist/android-signer.sha256
-          fi
+          code=$(python3 scripts/version.py android-code)
+          extra=()
+          if [[ "$INTERNAL_BUILD" == true ]]; then extra+=(--signer-output dist/android-signer.sha256); fi
+          python3 scripts/verify_android_packages.py \
+            --apk "${apks[0]}" --aab "${aabs[0]}" --build-tools "$tools" \
+            --bundletool "$RUNNER_TEMP/bundletool.jar" \
+            --expected-cert-file "$RUNNER_TEMP/android-cert.sha256" \
+            --version "$VERSION" --version-code "$code" --output-dir dist "${extra[@]}"
           ls -l dist
+      - name: Recheck privacy before uploading internally signed Android packages
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Refusing to upload internally signed Android packages to a non-private repository."; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-android
           path: dist/
+          if-no-files-found: error
           retention-days: 7
       - name: Remove temporary signing material
         if: always()
@@ -921,7 +914,9 @@ jobs:
         if: always()
         with:
           name: android-first-launch
-          path: android-first-launch.png
+          path: |
+            android-first-launch.png
+            android-first-launch.xml
           if-no-files-found: ignore
           retention-days: 7
 
@@ -1326,6 +1321,7 @@ jobs:
       SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
       RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1401,11 +1397,25 @@ jobs:
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -euo pipefail
-          # A release made by hand in the GitHub UI (which is what creates the tag there)
-          # already exists when this job runs: add the files to it and leave its text
-          # and its draft or published state alone.
-          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > existing.txt 2>/dev/null; then
-            echo "Release $RELEASE_TAG already exists (draft: $(cat existing.txt)); uploading the files to it."
+          # Only drafts can be retried. API/auth/network errors never fall through
+          # into creation, and a published release must never have its assets replaced.
+          release_state="$(python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG")"
+          if [[ "$release_state" == draft ]]; then
+            gh release view "$RELEASE_TAG" --json body --jq .body > existing-notes.md
+            python3 - <<'PYNOTES'
+          from pathlib import Path
+          start, end = "<!-- ymer-installing -->", "<!-- /ymer-installing -->"
+          body = Path("existing-notes.md").read_text()
+          if start in body and end in body:
+              before, rest = body.split(start, 1)
+              body = before + rest.split(end, 1)[1]
+          signing = Path("signing.md").read_text()
+          Path("body.md").write_text(body.rstrip() + "\n\n" + start + "\n## Installing\n\n" + signing + end + "\n")
+          PYNOTES
+            # Recheck immediately before each mutating operation.
+            python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+            gh release edit "$RELEASE_TAG" --notes-file body.md
+            python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
             gh release upload "$RELEASE_TAG" evidence/dist/* --clobber
           else
             args=(--draft --verify-tag --title "Ymer $VERSION")
@@ -1429,7 +1439,7 @@ jobs:
 
   publish-internal:
     name: Publish internal test build
-    needs: [version, test, smoke, windows-setup, desktop, android]
+    needs: [version, test, smoke, windows-setup, desktop, android, android-smoke]
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && inputs.internal
       && needs.version.outputs.release_tag == '' }}
@@ -1454,6 +1464,8 @@ jobs:
           default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
           [[ "$GITHUB_REF" == "refs/heads/$default_branch" ]]
           is_private() { [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]]; }
+          is_private ||
+            { echo "::error::Refusing to create an internal release outside a private repository."; exit 1; }
           mkdir internal-assets
           for file in \
             "dist-android/Ymer-Android-$VERSION.apk" \
@@ -1479,14 +1491,8 @@ jobs:
             --jq 'if .isDraft and all(.assets[]; .size > 0) then .assets[].name else error("Expected a complete draft") end' \
             > uploaded.txt
           [[ "$(LC_ALL=C sort uploaded.txt)" == "$expected" ]]
-          if ! is_private; then
-            # Publishing would show these test builds to everyone. A draft stays
-            # visible to collaborators with write access only, and creates no tag.
-            echo "::notice::The repository is not private: the internal build stays a draft release, visible to collaborators only."
-            gh release view "$tag" --json isDraft,url \
-              --jq 'if .isDraft then .url else error("Expected a draft") end'
-            exit 0
-          fi
+          is_private ||
+            { echo "::error::Repository is no longer private; refusing to publish."; exit 1; }
           gh release edit "$tag" --draft=false --prerelease --latest=false
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$SOURCE_SHA" ]]
           gh release view "$tag" --json isDraft,isPrerelease,url \

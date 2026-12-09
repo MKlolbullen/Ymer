@@ -4,14 +4,15 @@ This builds installers for testing among the people who work on Ymer. It does
 not create an official `v*` release, promote container images, or issue
 attestations.
 
-Who can see the result depends on the repository:
+**Do not run internal builds on the public source repository.** A draft release
+does not protect Actions artifacts: signed-in readers of a public repository
+can download the workflow's uploads before the draft is created.
 
-- **Public repository (today):** the build stays a **draft** release. Drafts are
-  visible only to collaborators with write access, and no tag is created. Open
-  it from the Releases page while signed in, download the files, and delete the
-  draft when you are done.
-- **Private repository:** the build is published as a prerelease that every
-  member of the repository can see.
+Use a separate private build repository with only the intended participants as
+readers, or build locally on trusted machines and share the files through a
+restricted channel. The workflow below requires a private build repository and
+refuses to proceed on the public source repository. Keep the public source
+repository's visibility unchanged.
 
 ## Set up the internal Android key once
 
@@ -22,7 +23,7 @@ separately; do not send either in chat or commit them. Do not reuse the official
 release or Play key.
 
 ```powershell
-$repo = 'MKlolbullen/Ymer'
+$repo = 'OWNER/PRIVATE-BUILD-REPO'
 $keystore = Join-Path $PWD 'ymer-internal.p12'
 if (Test-Path $keystore) { throw 'Keep the existing internal key. Do not replace it.' }
 
@@ -49,10 +50,10 @@ From the repository's **Actions → Release → Run workflow**, select the defau
 branch, leave **tag** blank, and enable **internal**. Keep iOS unchecked. Or:
 
 ```powershell
-gh workflow run release.yml --repo MKlolbullen/Ymer --ref main -f internal=true
+gh workflow run release.yml --repo OWNER/PRIVATE-BUILD-REPO --ref main -f internal=true
 ```
 
-The run publishes only after all required build jobs succeed and draft assets
+The run publishes only after the required builds, Android emulator startup and other smoke checks succeed and draft assets
 are checked. The internal build includes the signed universal APK, unsigned
 Windows server and desktop setup EXEs, Linux deb/AppImage, SHA256SUMS, and the
 APK signing certificate fingerprint. Windows may show an unsigned-app warning.
