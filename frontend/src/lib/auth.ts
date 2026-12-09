@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from "react";
 
-import { wipeOfflineData } from "@/offline/store";
+import { OfflineCleanupError, wipeOfflineData } from "@/offline/store";
 
 import { api, loadSession } from "./api";
+// Register cache isolation for login/logout and API-driven session changes alike.
+import "./queryClient";
 import {
   getSession,
   getStatus,
@@ -17,9 +19,44 @@ import type { User } from "./types";
 
 type AuthResponse = { user: User; csrf_token: string };
 
-function store(response: AuthResponse): Session {
+const cleanupListeners = new Set<() => void>();
+let cleanupError: string | null = null;
+let cleanupOptions: { keepUser?: string } = {};
+
+async function cleanOfflineData(options: { keepUser?: string } = {}): Promise<void> {
+  cleanupOptions = options;
+  try {
+    await wipeOfflineData(options);
+    cleanupError = null;
+  } catch (error) {
+    cleanupError = error instanceof OfflineCleanupError ? error.message
+      : "Could not clear this device's offline data. Clear this site's data in settings before sharing this device.";
+    throw error;
+  } finally {
+    cleanupListeners.forEach((listener) => listener());
+  }
+}
+
+export function useOfflineCleanupError(): string | null {
+  return useSyncExternalStore((listener) => {
+    cleanupListeners.add(listener);
+    return () => cleanupListeners.delete(listener);
+  }, () => cleanupError);
+}
+
+export function retryOfflineCleanup(): Promise<void> {
+  return cleanOfflineData(cleanupOptions);
+}
+
+async function store(response: AuthResponse): Promise<Session> {
+  try {
+    await cleanOfflineData({ keepUser: response.user.id });
+  } catch (error) {
+    // The server has already changed cookies. Do not keep displaying the prior user.
+    setSession(null);
+    throw error;
+  }
   setCsrfToken(response.csrf_token);
-  void wipeOfflineData({ keepUser: response.user.id });
   const session = { user: response.user };
   setSession(session);
   return session;
@@ -62,10 +99,8 @@ export async function register(
 
 /** Sign out and delete this device's offline copies (edits not yet synced are lost). */
 export async function logout(): Promise<void> {
-  try {
-    await api("/auth/logout", { method: "POST" });
-  } finally {
-    setSession(null);
-    await wipeOfflineData();
-  }
+  // Cookies are httpOnly: a failed request cannot be treated as a local sign-out.
+  await api("/auth/logout", { method: "POST" });
+  setSession(null);
+  await cleanOfflineData();
 }

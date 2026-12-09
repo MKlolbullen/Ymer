@@ -111,9 +111,9 @@ export function pendingPages(userId: string): string[] {
 }
 
 /** Forget a page entirely (it was deleted, or the user lost access to it). */
-export function forgetPage(userId: string, pageId: string): void {
+export async function forgetPage(userId: string, pageId: string): Promise<void> {
+  await deleteDatabase(docName(userId, pageId));
   update(userId, (l) => ({ known: remove(l.known, pageId), pending: remove(l.pending, pageId) }));
-  deleteDatabase(docName(userId, pageId));
 }
 
 if (typeof window !== "undefined") {
@@ -137,13 +137,22 @@ export function usePendingPages(userId: string | undefined): string[] {
   return useSyncExternalStore(subscribe, () => (userId ? lists(userId).pending : EMPTY));
 }
 
+export class OfflineCleanupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OfflineCleanupError";
+  }
+}
+
 function deleteDatabase(name: string): Promise<void> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     try {
       const request = indexedDB.deleteDatabase(name);
-      request.onsuccess = request.onerror = request.onblocked = () => resolve();
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(new OfflineCleanupError("Could not delete offline data. Clear this site's data in browser settings before sharing this device."));
+      request.onblocked = () => reject(new OfflineCleanupError("Offline data is still open. Close other Ymer tabs or windows, then retry device cleanup."));
     } catch {
-      resolve();
+      reject(new OfflineCleanupError("Could not delete offline data. Clear this site's data in browser settings before sharing this device."));
     }
   });
 }
@@ -154,42 +163,45 @@ function deleteDatabase(name: string): Promise<void> {
  * user's pages); signing in as someone else deletes every other user's data.
  */
 export async function wipeOfflineData({ keepUser }: { keepUser?: string } = {}): Promise<void> {
-  const names = new Set<string>();
-  const userIds: string[] = [];
   try {
+    // Lists alone cannot find orphaned copies. Do not claim a wipe without enumeration.
+    if (typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function") {
+      throw new OfflineCleanupError("This browser cannot verify removal of offline data. Update your browser or Android System WebView, or clear this site's data in settings.");
+    }
+    const names = new Set<string>();
+    const userIds = new Set([...snapshots.keys(), ...[...memory.keys()]
+      .filter((key) => key.startsWith("ymer.offline."))
+      .map((key) => key.slice("ymer.offline.".length))]);
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key?.startsWith("ymer.offline.")) userIds.push(key.slice("ymer.offline.".length));
+      if (key?.startsWith("ymer.offline.")) userIds.add(key.slice("ymer.offline.".length));
     }
-  } catch {
-    // no storage access: fall back to what this tab knows
-  }
-  let others = false;
-  for (const id of new Set([...userIds, ...snapshots.keys()])) {
-    if (id === keepUser) continue;
-    others = true;
-    for (const page of read(id).known) names.add(docName(id, page));
-    writeRaw(storageKey(id), null);
-    snapshots.delete(id);
-  }
-  try {
-    // Also catches copies the lists lost track of (where the browser supports it).
-    for (const db of (await indexedDB.databases?.()) ?? []) {
+    userIds.delete(keepUser ?? "");
+    for (const id of userIds) {
+      for (const page of read(id).known) names.add(docName(id, page));
+    }
+    for (const db of await indexedDB.databases()) {
       if (!db.name?.startsWith(DOC_PREFIX)) continue;
       if (keepUser && db.name.startsWith(`${DOC_PREFIX}${keepUser}:`)) continue;
       names.add(db.name);
-      others = true;
     }
-  } catch {
-    // indexedDB.databases() is not available everywhere
-  }
-  await Promise.all([...names].map(deleteDatabase));
-  if (!keepUser || others) {
-    try {
-      await caches?.delete(API_CACHE);
-    } catch {
-      // Cache Storage unavailable (insecure context, private mode)
+    await Promise.all([...names].map(deleteDatabase));
+    // API responses are not account-scoped, even if there are no known page copies.
+    if (typeof caches !== "undefined") {
+      await caches.delete(API_CACHE);
+      if (await caches.has(API_CACHE)) {
+        throw new OfflineCleanupError("Could not clear cached data. Clear this site's data in browser settings before sharing this device.");
+      }
     }
+    // Retain recovery metadata on any deletion failure, including a blocked request.
+    for (const id of userIds) {
+      localStorage.removeItem(storageKey(id));
+      memory.delete(storageKey(id));
+      snapshots.delete(id);
+    }
+    listeners.forEach((listener) => listener());
+  } catch (error) {
+    if (error instanceof OfflineCleanupError) throw error;
+    throw new OfflineCleanupError("Could not clear this device's offline data. Close other Ymer tabs and retry, or clear this site's data in browser settings before sharing this device.");
   }
-  listeners.forEach((listener) => listener());
 }

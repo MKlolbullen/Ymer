@@ -22,6 +22,7 @@ const CSRF_KEY = "ymer.csrf";
 const SIGNAL_KEY = "ymer.auth";
 const USER_KEY = "ymer.user";
 const listeners = new Set<Listener>();
+const sessionChangeListeners = new Set<Listener>();
 let current: Session | null = null;
 let status: SessionStatus = "loading";
 
@@ -37,8 +38,15 @@ export function getStatus(): SessionStatus {
   return status;
 }
 
+/** Reset account-scoped state before subscribers can observe a different user. */
+export function beforeSessionChange(listener: Listener): () => void {
+  sessionChangeListeners.add(listener);
+  return () => sessionChangeListeners.delete(listener);
+}
+
 export function setSession(session: Session | null, { broadcast = true } = {}): void {
   const changedUser = current?.user.id !== session?.user.id;
+  if (changedUser) sessionChangeListeners.forEach((listener) => listener());
   current = session;
   status = session ? "signed-in" : "signed-out";
   if (!session) setCsrfToken(null);
