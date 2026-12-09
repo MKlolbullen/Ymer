@@ -20,10 +20,12 @@ from ymer.api.factory_deliver import deliver_bp, preview_bp
 from ymer.api.factory_deploy import deploy_bp
 from ymer.api.files import files_bp
 from ymer.api.health import health_bp
+from ymer.api.lineage import lineage_bp
 from ymer.api.live_preview import host_bp as preview_host_bp
 from ymer.api.pages import pages_bp
 from ymer.api.polish import polish_bp
 from ymer.api.portal import customer_bp, portal_admin_bp, public_bp
+from ymer.api.proposals import proposals_bp
 from ymer.api.search import search_bp
 from ymer.api.templates import templates_bp
 from ymer.api.workspaces import workspaces_bp
@@ -72,6 +74,8 @@ api_bp.register_blueprint(auth_bp)
 api_bp.register_blueprint(workspaces_bp)
 api_bp.register_blueprint(pages_bp)
 api_bp.register_blueprint(polish_bp)
+api_bp.register_blueprint(proposals_bp)
+api_bp.register_blueprint(lineage_bp)
 api_bp.register_blueprint(documents_bp)
 api_bp.register_blueprint(files_bp)
 api_bp.register_blueprint(databases_bp)

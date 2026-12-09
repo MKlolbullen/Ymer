@@ -21,12 +21,28 @@
 # Pull requests that touch packaging run every build (images are built but not
 # pushed) plus a smoke test and unsigned release evidence.
 # Signed manual releases must dispatch on the exact tagged commit; see the runbook.
+# Manual runs without a tag validate the selected commit without publishing.
+# Tagged releases must pass the reusable supply-chain workflow before staging images.
+#
+# Every installer is installed and started before it is published: the server bundle
+# (smoke job), Setup.exe (silent install), the desktop packages (in clean containers,
+# on Windows and on macOS) and the Android APK (on an emulator).
+#
+# Signing is used when it is configured and never blocks a release otherwise:
+#   - Windows: with the seven variables of the windows-release-signing environment
+#     (docs/engineering/windows-signing.md) the installers are Authenticode-signed;
+#     without them they are published unsigned.
+#   - Android: see below.
+#   - The draft release's notes say which of the two happened.
+#   Set the repository variable YMER_REQUIRE_SIGNED_RELEASE to true to make a tagged
+#   release fail instead of publishing unsigned Windows or test-signed Android files.
 #
 # Phone apps (desktop/src-tauri with tauri.android.conf.json / tauri.ios.conf.json):
 #   - Android builds on Linux every time. With the ANDROID_KEYSTORE_BASE64,
-#     ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets it is signed with that key
-#     (keep it: Play and installed apps only accept updates signed the same way);
-#     without them it is signed with a throwaway test key so it still installs.
+#     ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets a tagged release is signed
+#     with that key (keep it: Play and installed apps only accept updates signed the
+#     same way). Without them, and in untagged builds, a one-off test key is used:
+#     the APK installs, but a later version cannot update it in place.
 #   - iOS needs macOS, so it only runs when asked: tick "Build the iOS app" when
 #     running the workflow by hand, or set the repository variable YMER_IOS_BUILD to
 #     true for tag builds. With the APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8
@@ -42,21 +58,34 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - ".github/workflows/supply-chain.yml"
+      - "frontend/**"
+      - "collab/**"
+      - "scripts/security/**"
+      - "scripts/security_audit_summary.py"
       - "packaging/**"
       - "desktop/**"
       - "scripts/version.py"
       - "scripts/security/release_evidence.py"
       - "scripts/security/install-syft.sh"
-      - "scripts/tests/test_release_evidence.py"
+      - "scripts/tests/**"
+      - "scripts/verify_android_packages.py"
+      - "scripts/android_ui.py"
       - "backend/**"
       - "infra/factory/**"
       - "VERSION"
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build and draft (for example, v0.1.0-beta.2)
-        required: true
+        description: Existing version tag to build and draft; leave blank for a non-publishing candidate build
+        required: false
+        default: ''
         type: string
+      internal:
+        description: Internal test build from the default branch, no release tag (a draft only collaborators see while the repository is public)
+        required: false
+        default: false
+        type: boolean
       ios:
         description: Build the iOS app (needs a macOS runner)
         required: false
@@ -72,8 +101,8 @@ concurrency:
 
 env:
   SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
-  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
-  IS_RELEASE: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
+  RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
+  IS_RELEASE: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || inputs.tag != '' }}
 
 jobs:
   version:
@@ -86,6 +115,21 @@ jobs:
       release_tag: ${{ steps.v.outputs.release_tag }}
       source_sha: ${{ steps.v.outputs.source_sha }}
     steps:
+      - name: Validate internal mode
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG" || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Internal builds must run from the default branch without a release tag."
+            exit 1
+          fi
+          # Actions artifacts are visible to signed-in readers even if the release is a draft.
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Internal builds require a private build repository; public draft releases do not make Actions artifacts private."; exit 1; }
       - name: Manual run needs an existing tag
         if: ${{ inputs.tag != '' }}
         env:
@@ -120,6 +164,11 @@ jobs:
           else
             python scripts/version.py check
           fi
+      - name: Refuse an already published release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
       - id: v
         run: |
           source_sha=$(git rev-parse HEAD)
@@ -136,6 +185,16 @@ jobs:
             printf 'release_tag=%s\n' "$RELEASE_TAG"
             printf 'source_sha=%s\n' "$source_sha"
           } >> "$GITHUB_OUTPUT"
+
+  supply-chain:
+    name: Release supply-chain gate
+    needs: version
+    if: needs.version.outputs.release_tag != ''
+    uses: ./.github/workflows/supply-chain.yml
+    with:
+      source_sha: ${{ needs.version.outputs.source_sha }}
+    permissions:
+      contents: read
 
   test:
     name: Lint and test
@@ -184,6 +243,10 @@ jobs:
           cd ../frontend && npm ci
       - run: make lint
       - run: make test
+      - name: Mobile and release regression tests
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          node --test desktop/scripts/*.test.mjs
 
   build:
     name: Build source artifacts
@@ -270,7 +333,11 @@ jobs:
 
   images:
     name: Image ${{ matrix.image }}
-    needs: version
+    needs: [version, supply-chain]
+    if: >-
+      !cancelled() && needs.version.result == 'success'
+      && (needs.supply-chain.result == 'success'
+      || (needs.version.outputs.release_tag == '' && needs.supply-chain.result == 'skipped'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -458,7 +525,7 @@ jobs:
           if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Ymer\Start Ymer.lnk")) { throw "no Start menu shortcut" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: dist-windows
+          name: ${{ env.IS_RELEASE == 'true' && 'unsigned-windows' || 'dist-windows' }}
           path: dist/
           retention-days: 7
 
@@ -502,22 +569,151 @@ jobs:
       - name: Build
         working-directory: desktop
         shell: bash
+        env:
+          # No Apple certificate: sign ad hoc, or Apple Silicon Macs call the
+          # downloaded app "damaged". Ignored on Linux and Windows.
+          APPLE_SIGNING_IDENTITY: "-"
         run: |
           npm ci
           npm run icons
           npx tauri build --ci ${{ matrix.args }}
       - name: Collect the installers
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.name }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \
-            \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
-            -exec cp {} dist/ \;
-          # "Ymer Desktop_0.1.0-beta.1_x64-setup.exe" -> "Ymer-Desktop-0.1.0-beta.1_x64-setup.exe"
-          cd dist && for f in *; do mv "$f" "Ymer-Desktop-${f#*_}"; done && ls -l
+          if [[ "$MATRIX_OS" == Linux ]]; then
+            # linuxdeploy tools also end in .AppImage; only collect Tauri's versioned outputs.
+            for format in appimage deb rpm; do
+              extension="$format"
+              if [[ "$format" == appimage ]]; then extension=AppImage; fi
+              pattern="Ymer Desktop_${VERSION}_*.$extension"
+              if [[ "$format" == rpm ]]; then pattern="Ymer Desktop-${VERSION}-*.rpm"; fi
+              mapfile -d '' -t installers < <(
+                find desktop/src-tauri/target -type f -path "*/release/bundle/$format/*" \
+                  -name "$pattern" -print0
+              )
+              if [[ "${#installers[@]}" -ne 1 ]]; then
+                echo "::error::Expected one Ymer Linux $extension installer; found ${#installers[@]}."
+                exit 1
+              fi
+              filename="$(basename "${installers[0]}")"
+              filename="Ymer-Desktop-${filename#Ymer Desktop[ _-]}"
+              cp "${installers[0]}" "dist/$filename"
+              if [[ "$format" == deb && "$VERSION" == *-* ]]; then
+                # Tauri writes the version as it is, and dpkg sorts 1.0.0-rc.3 after
+                # 1.0.0: the final release would look like a downgrade. Debian's form
+                # is 1.0.0~rc.3 (the .rpm and the server .deb already use it).
+                unpacked="$(mktemp -d)"
+                dpkg-deb --raw-extract "dist/$filename" "$unpacked"
+                chmod 755 "$unpacked"  # mktemp makes it 700, and it becomes the package's "./"
+                sed -i "s/^Version: .*/Version: ${VERSION/-/\~}/" "$unpacked/DEBIAN/control"
+                dpkg-deb --root-owner-group --build "$unpacked" "dist/$filename" >/dev/null
+                rm -rf "$unpacked"
+                dpkg --compare-versions "$(dpkg-deb --field "dist/$filename" Version)" lt "${VERSION%%-*}"
+              fi
+            done
+          else
+            find desktop/src-tauri/target -path '*/release/bundle/*' -type f \
+              \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' \) \
+              -exec cp {} dist/ \;
+            # Keep desktop package names stable on the other platforms.
+            for f in dist/*; do mv "$f" "dist/Ymer-Desktop-${f#*_}"; done
+          fi
+          ls -l dist
+      # Each installer must really install and open its window, on a machine that
+      # has only what the installer itself brings or asks for.
+      - name: Install and start the Linux packages
+        if: matrix.name == 'Linux'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          DEBIAN_IMAGE: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          FEDORA_IMAGE: fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
+        run: |
+          set -euo pipefail
+          packaging/desktop-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.deb" "$DEBIAN_IMAGE"
+          packaging/desktop-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.AppImage" "$DEBIAN_IMAGE"
+          rpm=(dist/Ymer-Desktop-*.rpm)
+          packaging/desktop-smoke.sh "${rpm[0]}" "$FEDORA_IMAGE"
+      - name: Install and start the Windows packages
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Test-App([string]$label, [string[]]$roots) {
+            $exe = $roots | ForEach-Object { Join-Path $_ 'Ymer Desktop\ymer-desktop.exe' } |
+              Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $exe) { throw "${label}: ymer-desktop.exe was not installed under $($roots -join ', ')" }
+            $app = Start-Process -FilePath $exe -PassThru
+            Start-Sleep -Seconds 20
+            if ($app.HasExited) { throw "${label}: the app exited during start-up with code $($app.ExitCode)" }
+            $app.Refresh()
+            if (-not $app.MainWindowTitle) { throw "${label}: the app is running but opened no window" }
+            Write-Output "${label}: running from $exe (window title: '$($app.MainWindowTitle)')"
+            Stop-Process -Id $app.Id -Force
+            Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+          function Assert-Absent([string]$when) {
+            $left = @($env:LOCALAPPDATA, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'Ymer Desktop\ymer-desktop.exe' } |
+              Where-Object { Test-Path -LiteralPath $_ }
+            if ($left) { throw "${when}: ymer-desktop.exe is still present at $($left -join ', ')" }
+          }
+          $setup = @(Get-ChildItem dist -Filter '*-setup.exe')
+          $msi = @(Get-ChildItem dist -Filter '*.msi')
+          if ($setup.Count -ne 1 -or $msi.Count -ne 1) { throw 'Expected one setup EXE and one MSI.' }
+
+          # The MSI goes first and is removed again before the setup EXE runs: each installer
+          # reuses the folder the other one left in the registry, so they are tried one at a time.
+          Assert-Absent 'Before the MSI'
+          $log = Join-Path $env:RUNNER_TEMP 'msi.log'
+          $run = Start-Process -FilePath msiexec.exe -ArgumentList '/i', "`"$($msi[0].FullName)`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "The MSI exited with code $($run.ExitCode)." }
+          Test-App 'msi' @($env:ProgramFiles)
+          $run = Start-Process -FilePath msiexec.exe -ArgumentList '/x', "`"$($msi[0].FullName)`"", '/qn', '/norestart' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "Removing the MSI exited with code $($run.ExitCode)." }
+          Assert-Absent 'After removing the MSI'
+
+          $run = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The setup EXE exited with code $($run.ExitCode)." }
+          Test-App 'setup.exe' @($env:LOCALAPPDATA, $env:ProgramFiles)
+          $uninstall = @($env:LOCALAPPDATA, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'Ymer Desktop\uninstall.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $uninstall) { throw 'The setup EXE installed no uninstaller.' }
+      - name: Open the macOS disk image and start the app
+        if: matrix.name == 'macOS'
+        run: |
+          set -euo pipefail
+          dmg=(dist/*.dmg)
+          [[ "${#dmg[@]}" -eq 1 ]]
+          mount="$RUNNER_TEMP/ymer-dmg"
+          hdiutil attach "${dmg[0]}" -nobrowse -readonly -mountpoint "$mount"
+          trap 'hdiutil detach "$mount" -force >/dev/null 2>&1 || true' EXIT
+          app=("$mount"/*.app)
+          [[ -d "${app[0]}" ]] || { echo "::error::The disk image holds no app."; exit 1; }
+          cp -R "${app[0]}" "$RUNNER_TEMP/Ymer.app"
+          binary="$RUNNER_TEMP/Ymer.app/Contents/MacOS/ymer-desktop"
+          archs="$(lipo -archs "$binary")"
+          echo "architectures: $archs"
+          [[ "$archs" == *x86_64* && "$archs" == *arm64* ]] || { echo "::error::The app is not universal."; exit 1; }
+          # Apple Silicon refuses code without at least an ad-hoc signature.
+          codesign --verify --deep --strict "$RUNNER_TEMP/Ymer.app"
+          codesign -dv "$RUNNER_TEMP/Ymer.app" 2>&1 | grep -E 'Signature|Identifier|TeamIdentifier' || true
+          "$binary" > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 20
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat "$RUNNER_TEMP/app.log"
+            echo "::error::The app exited during start-up."
+            exit 1
+          fi
+          echo "The app is running."
+          kill "$pid" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: dist-desktop-${{ matrix.name }}
+          name: ${{ env.IS_RELEASE == 'true' && matrix.name == 'Windows' && 'unsigned-desktop-Windows' || format('dist-desktop-{0}', matrix.name) }}
           path: dist/
           retention-days: 7
 
@@ -525,6 +721,8 @@ jobs:
     name: Android app
     needs: version
     runs-on: ubuntu-24.04
+    outputs:
+      signing: ${{ steps.key.outputs.signing }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -552,56 +750,174 @@ jobs:
         working-directory: desktop/src-tauri
         run: cargo test -p ymer-relay --locked
       - name: Signing key
+        id: key
         working-directory: desktop/src-tauri/gen/android
         env:
+          REQUIRE_SIGNED: ${{ vars.YMER_REQUIRE_SIGNED_RELEASE }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INTERNAL_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+          INTERNAL_KEYSTORE: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEYSTORE_BASE64 || '' }}
+          INTERNAL_CERT_SHA256: ${{ vars.YMER_INTERNAL_ANDROID_CERT_SHA256 }}
+          INTERNAL_ALIAS: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEY_ALIAS || '' }}
+          INTERNAL_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEY_PASSWORD || '' }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          set -euo pipefail
+          umask 077
+          if [ "$INTERNAL_BUILD" = true ]; then
+            if [ -z "$INTERNAL_KEYSTORE" ] || [ -z "$INTERNAL_ALIAS" ] || [ -z "$INTERNAL_PASSWORD" ]; then
+              echo "::error::Internal Android signing secrets are missing. See docs/engineering/internal-builds.md."
+              exit 1
+            fi
+            printf '%s' "$INTERNAL_KEYSTORE" | base64 -d > "$RUNNER_TEMP/upload.jks"
+            alias="$INTERNAL_ALIAS"; pass="$INTERNAL_PASSWORD"
+            keytool -list -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" -storepass:env INTERNAL_PASSWORD >/dev/null
+            echo "::notice::Android is using the dedicated internal signing key."
+            echo "signing=internal" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_RELEASE" = true ] && [ -n "$ANDROID_KEYSTORE_BASE64$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" ]; then
+            if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::Android release signing is half configured: set all of ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD, or none."
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
             alias="$ANDROID_KEY_ALIAS"; pass="$ANDROID_KEY_PASSWORD"
+            keytool -list -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" -storepass:env ANDROID_KEY_PASSWORD >/dev/null
+            echo "signing=release" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret: the Android app is signed with a throwaway test key."
+            if [ "$IS_RELEASE" = true ]; then
+              if [ "$REQUIRE_SIGNED" = true ]; then
+                echo "::error::YMER_REQUIRE_SIGNED_RELEASE is true, but ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD are not set."
+                exit 1
+              fi
+              echo "::warning::No Android release key is configured: this release's Android packages are signed with a one-off test key. They install, but a later version will not update them in place. See DEVELOPMENT.md, 'Signing and stores'."
+            else
+              echo "::notice::Non-release Android build: using an ephemeral test signing key."
+            fi
+            echo "signing=test" >> "$GITHUB_OUTPUT"
             alias=ymer-test; pass="$(openssl rand -hex 16)"
             keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
               -keyalg RSA -keysize 2048 -validity 10000 -storepass "$pass" -keypass "$pass" \
               -dname "CN=Ymer test build"
           fi
           printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/upload.jks" "$alias" "$pass" > keystore.properties
+          # Record the expected public certificate digest, not credentials.
+          export YMER_SIGNING_PASSWORD="$pass"
+          keytool -exportcert -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
+            -storepass:env YMER_SIGNING_PASSWORD | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/android-cert.sha256"
+          unset YMER_SIGNING_PASSWORD
+          if [[ "$INTERNAL_BUILD" == true && "$(cat "$RUNNER_TEMP/android-cert.sha256")" != "$INTERNAL_CERT_SHA256" ]]; then
+            echo "::error::Internal key does not match the pinned public certificate. See docs/engineering/internal-builds.md."
+            exit 1
+          fi
       - name: Build
         working-directory: desktop
         run: |
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           npm ci
           npm run icons
-          # Gradle downloads its plugins from Maven Central, which sometimes answers 429
-          # (rate limited). Rust is already built by then, so a second try is cheap.
+          # Gradle asks Google's mirror of Maven Central first (gen/android/build.gradle.kts
+          # and buildSrc), because Maven Central answers 429 (rate limited) to CI runners.
+          # Rust is already built after the first try, so trying again is cheap.
           build() { npx tauri android build --ci --apk --aab --target aarch64 --target armv7 --target x86_64; }
-          build || { echo "::warning::Android build failed, retrying once in 60 s"; sleep 60; build; }
-      - name: Check and collect the packages
+          for attempt in 1 2 3; do
+            if build; then break; fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::The Android build failed three times."
+              exit 1
+            fi
+            delay=$((attempt * 90))
+            echo "::warning::Android build failed (attempt $attempt of 3), retrying in $delay s"
+            sleep "$delay"
+          done
+      - name: Install checksum-verified bundletool
         run: |
-          mkdir -p dist
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
+            -o "$RUNNER_TEMP/bundletool.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
+      - name: Check and collect the packages
+        env:
+          INTERNAL_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        run: |
+          set -euo pipefail
           out=desktop/src-tauri/gen/android/app/build/outputs
-          apk=$(find "$out/apk" -type f -name '*-release.apk' -print -quit)
-          aab=$(find "$out/bundle" -type f -name '*-release.aab' -print -quit)
+          mapfile -d '' -t apks < <(find "$out/apk" -type f -name '*-release.apk' -print0)
+          mapfile -d '' -t aabs < <(find "$out/bundle" -type f -name '*-release.aab' -print0)
+          if [[ "${#apks[@]}" -ne 1 || "${#aabs[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one universal release APK and one AAB."
+            exit 1
+          fi
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
-          test -n "$apk"
-          test -n "$aab"
-          test -n "$tools"
-          "$tools/apksigner" verify --print-certs "$apk"
-          "$tools/aapt2" dump badging "$apk" > badging.txt
-          head -n3 badging.txt
-          grep -q "package: name='app.ymer.mobile'" badging.txt
           code=$(python3 scripts/version.py android-code)
-          grep -q "versionCode='$code'" badging.txt
-          cp "$apk" "dist/Ymer-Android-$VERSION.apk"
-          cp "$aab" "dist/Ymer-Android-$VERSION.aab"
+          extra=()
+          if [[ "$INTERNAL_BUILD" == true ]]; then extra+=(--signer-output dist/android-signer.sha256); fi
+          python3 scripts/verify_android_packages.py \
+            --apk "${apks[0]}" --aab "${aabs[0]}" --build-tools "$tools" \
+            --bundletool "$RUNNER_TEMP/bundletool.jar" \
+            --expected-cert-file "$RUNNER_TEMP/android-cert.sha256" \
+            --version "$VERSION" --version-code "$code" --output-dir dist "${extra[@]}"
           ls -l dist
+      - name: Recheck privacy before uploading internally signed Android packages
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
+            { echo "::error::Refusing to upload internally signed Android packages to a non-private repository."; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-android
           path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/android-cert.sha256" "$RUNNER_TEMP/apk-signers.txt" "$RUNNER_TEMP/aab-verification.txt" desktop/src-tauri/gen/android/keystore.properties
+
+  android-smoke:
+    name: Android app starts (emulator)
+    needs: [version, android]
+    # Set the repository variable YMER_SKIP_ANDROID_EMULATOR to true if the hosted
+    # runners cannot run an emulator; the release then goes ahead without this check.
+    if: vars.YMER_SKIP_ANDROID_EMULATOR != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.version.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-android
+          path: dist
+      - name: Let the emulator use hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install the APK on an emulator and start it
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash packaging/android-smoke.sh "dist/Ymer-Android-${VERSION}.apk" android-first-launch.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: android-first-launch
+          path: |
+            android-first-launch.png
+            android-first-launch.xml
+          if-no-files-found: ignore
           retention-days: 7
 
   ios:
@@ -678,17 +994,153 @@ jobs:
       - name: Evidence regression tests
         run: python3 -m unittest discover -s scripts/tests -p test_release_evidence.py
 
+  windows-sign:
+    name: Windows installers (Authenticode when configured)
+    needs: [version, supply-chain, windows-setup, desktop]
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.version.outputs.release_tag != '' && needs.supply-chain.result == 'success'
+      && needs.windows-setup.result == 'success' && needs.desktop.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    environment: windows-release-signing
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      signed: ${{ steps.config.outputs.sign }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      SIGN_ENDPOINT: ${{ vars.YMER_WINDOWS_SIGNING_ENDPOINT }}
+      SIGN_ACCOUNT: ${{ vars.YMER_WINDOWS_SIGNING_ACCOUNT }}
+      SIGN_PROFILE: ${{ vars.YMER_WINDOWS_SIGNING_PROFILE }}
+      SIGN_SUBJECT: ${{ vars.YMER_WINDOWS_PUBLISHER_SUBJECT }}
+      REQUIRE_SIGNED: ${{ vars.YMER_REQUIRE_SIGNED_RELEASE }}
+    steps:
+      # The signing variables live in the windows-release-signing environment. With all
+      # seven set the installers are signed and verified; with none set they are passed
+      # on unsigned (unless YMER_REQUIRE_SIGNED_RELEASE is true); a partial set fails.
+      - name: Check the signing configuration
+        id: config
+        shell: pwsh
+        run: |
+          $names = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'SIGN_ENDPOINT', 'SIGN_ACCOUNT', 'SIGN_PROFILE', 'SIGN_SUBJECT')
+          $missing = @($names | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($missing.Count -eq $names.Count) {
+            if ($env:REQUIRE_SIGNED -eq 'true') {
+              throw 'YMER_REQUIRE_SIGNED_RELEASE is true, but Windows signing is not configured. See docs/engineering/windows-signing.md.'
+            }
+            Write-Output '::warning::Windows signing is not configured: this release ships unsigned Windows installers (SmartScreen warns on first launch). See docs/engineering/windows-signing.md.'
+            "sign=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($missing.Count) {
+            throw "Windows signing is half configured. Missing: $($missing -join ', '). See docs/engineering/windows-signing.md."
+          }
+          if ($env:SIGN_ENDPOINT -notmatch '^https://[a-z0-9]+\.codesigning\.azure\.net/?$') {
+            throw 'Expected a regional Microsoft Artifact Signing HTTPS endpoint.'
+          }
+          "sign=true" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-windows
+          path: to-sign/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-desktop-Windows
+          path: to-sign/desktop
+      - name: Check expected installer inputs
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem -LiteralPath 'to-sign/setup' -File -Force)
+          $desktop = @(Get-ChildItem -LiteralPath 'to-sign/desktop' -File -Force)
+          if ($setup.Count -ne 1 -or $setup[0].Name -cne "Ymer-Setup-$env:VERSION.exe") {
+            throw 'Expected exactly the versioned Windows server installer.'
+          }
+          if ($desktop.Count -ne 2 -or
+              @($desktop | Where-Object Name -like "Ymer-Desktop-${env:VERSION}_*-setup.exe").Count -ne 1 -or
+              @($desktop | Where-Object Name -like "Ymer-Desktop-${env:VERSION}_*.msi").Count -ne 1) {
+            throw 'Expected exactly the versioned desktop setup EXE and MSI.'
+          }
+          if (@(Get-ChildItem -LiteralPath 'to-sign/setup', 'to-sign/desktop' -Directory -Force).Count) {
+            throw 'Unexpected directories in Windows packages.'
+          }
+      - name: Authenticate to Microsoft Artifact Signing
+        if: steps.config.outputs.sign == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and timestamp Windows installers
+        if: steps.config.outputs.sign == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.YMER_WINDOWS_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.YMER_WINDOWS_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.YMER_WINDOWS_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}/to-sign
+          files-folder-filter: exe,msi
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-azure-cli-credential: false
+      - name: Verify Windows trust, publisher and timestamp
+        if: steps.config.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $tool = Get-ChildItem -LiteralPath $sdk -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' -and (Test-Path -LiteralPath "$($_.FullName)\x64\signtool.exe") } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (-not $tool) { throw 'SignTool was not found in the Windows SDK.' }
+          $signTool = "$($tool.FullName)\x64\signtool.exe"
+          $files = @(Get-ChildItem -LiteralPath 'to-sign/setup', 'to-sign/desktop' -File -Force)
+          if ($files.Count -ne 3) { throw 'Windows signing inputs changed unexpectedly.' }
+          foreach ($file in $files) {
+            & $signTool verify /pa /all /tw /v $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed for $($file.Name)." }
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate -or
+                $signature.SignerCertificate.Subject -cne $env:SIGN_SUBJECT) {
+              throw "Invalid signature, absent timestamp, or unexpected publisher for $($file.Name)."
+            }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-windows
+          path: to-sign/setup/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-desktop-Windows
+          path: to-sign/desktop/
+          if-no-files-found: error
+          retention-days: 7
+
   evidence:
     name: Assemble release evidence
     if: >-
-      always() && needs.version.result == 'success' && needs.test.result == 'success'
+      !cancelled() && needs.version.result == 'success' && needs.test.result == 'success'
       && needs.build.result == 'success' && needs.server-packages.result == 'success'
       && needs.images.result == 'success' && needs.smoke.result == 'success'
       && needs.windows-setup.result == 'success'
       && needs.desktop.result == 'success'
       && needs.android.result == 'success'
+      && (needs.android-smoke.result == 'success' || needs.android-smoke.result == 'skipped')
+      && (needs.windows-sign.result == 'success'
+      || (needs.version.outputs.release_tag == '' && needs.windows-sign.result == 'skipped'))
+      && (needs.supply-chain.result == 'success'
+      || (needs.version.outputs.release_tag == '' && needs.supply-chain.result == 'skipped'))
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped') && needs.evidence-contract.result == 'success'
-    needs: [version, test, build, server-packages, images, smoke, windows-setup, desktop, android, ios, evidence-contract]
+    needs: [version, supply-chain, test, build, server-packages, images, smoke, windows-setup, desktop, windows-sign, android, android-smoke, ios, evidence-contract]
 
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -731,7 +1183,10 @@ jobs:
   attest:
     name: Sign release evidence
     needs: [version, evidence]
-    if: needs.evidence.result == 'success' && needs.version.outputs.release_tag != ''
+    # Override the implicit success() check: optional iOS can be skipped upstream.
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.evidence.result == 'success' && needs.version.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -849,7 +1304,10 @@ jobs:
   promote:
     name: Promote signed images
     needs: [version, evidence, attest]
-    if: needs.attest.result == 'success' && needs.version.outputs.release_tag != ''
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.evidence.result == 'success' && needs.attest.result == 'success'
+      && needs.version.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -863,6 +1321,7 @@ jobs:
       SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
       RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -883,8 +1342,11 @@ jobs:
 
   release:
     name: Draft GitHub release
-    needs: [version, evidence, attest, promote]
-    if: needs.promote.result == 'success' && needs.version.outputs.release_tag != ''
+    needs: [version, evidence, attest, promote, android, windows-sign]
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success'
+      && needs.evidence.result == 'success' && needs.attest.result == 'success'
+      && needs.promote.result == 'success' && needs.version.outputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -893,6 +1355,8 @@ jobs:
       RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
       SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
       GH_TOKEN: ${{ github.token }}
+      ANDROID_SIGNING: ${{ needs.android.outputs.signing }}
+      WINDOWS_SIGNED: ${{ needs.windows-sign.outputs.signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -915,15 +1379,121 @@ jobs:
             on { print }
           ' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || echo "CHANGELOG.md has no notes for $VERSION; GitHub will generate them."
-      - name: Create the draft release
+      - name: Say how the installers are signed
+        run: |
+          {
+            if [ "$WINDOWS_SIGNED" != true ]; then
+              echo "- **Windows:** the installers are not code-signed. Windows SmartScreen warns on first launch: choose **More info**, then **Run anyway**."
+            fi
+            if [ "$ANDROID_SIGNING" != release ]; then
+              echo "- **Android:** the packages are signed with a one-off test key. They install on a phone, but a later version will not update them in place (uninstall first), and the \`.aab\` cannot go to Google Play."
+            fi
+            echo "- **macOS:** the desktop client is not notarized. Right-click the app and choose **Open** the first time."
+            echo "- Check any download with \`sha256sum --check SHA256SUMS\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+          } > signing.md
+          cat signing.md
+      - name: Create the draft release, or add the files to an existing one
         env:
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
-          args=(--draft --verify-tag --title "Ymer $VERSION")
-          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
-          if grep -q '[^[:space:]]' notes.md; then
-            args+=(--notes-file notes.md)
+          set -euo pipefail
+          # Only drafts can be retried. API/auth/network errors never fall through
+          # into creation, and a published release must never have its assets replaced.
+          release_state="$(python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG")"
+          if [[ "$release_state" == draft ]]; then
+            gh release view "$RELEASE_TAG" --json body --jq .body > existing-notes.md
+            python3 - <<'PYNOTES'
+          from pathlib import Path
+          start, end = "<!-- ymer-installing -->", "<!-- /ymer-installing -->"
+          body = Path("existing-notes.md").read_text()
+          if start in body and end in body:
+              before, rest = body.split(start, 1)
+              body = before + rest.split(end, 1)[1]
+          signing = Path("signing.md").read_text()
+          Path("body.md").write_text(body.rstrip() + "\n\n" + start + "\n## Installing\n\n" + signing + end + "\n")
+          PYNOTES
+            # Recheck immediately before each mutating operation.
+            python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+            gh release edit "$RELEASE_TAG" --notes-file body.md
+            python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" evidence/dist/* --clobber
           else
-            args+=(--generate-notes)
+            args=(--draft --verify-tag --title "Ymer $VERSION")
+            if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+            if grep -q '[^[:space:]]' notes.md; then
+              { cat notes.md; printf '\n## Installing\n\n'; cat signing.md; } > body.md
+              args+=(--notes-file body.md)
+            else
+              args+=(--generate-notes --notes "$(printf '## Installing\n\n'; cat signing.md)")
+            fi
+            gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
           fi
-          gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
+          # Do not report success on a partial upload.
+          (cd evidence/dist && printf '%s\n' * | LC_ALL=C sort) > expected.txt
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.size > 0) | .name' | LC_ALL=C sort > uploaded.txt
+          if ! diff -u expected.txt uploaded.txt; then
+            echo "::error::The release does not hold every file; rerun this job."
+            exit 1
+          fi
+          echo "Release $RELEASE_TAG holds $(wc -l < uploaded.txt) files: $(gh release view "$RELEASE_TAG" --json url --jq .url)"
+
+  publish-internal:
+    name: Publish internal test build
+    needs: [version, test, smoke, windows-setup, desktop, android, android-smoke]
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.internal
+      && needs.version.outputs.release_tag == '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-*
+          path: packages
+      - name: Verify and publish the internal downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GH_REPO="$GITHUB_REPOSITORY"
+          [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
+          default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
+          [[ "$GITHUB_REF" == "refs/heads/$default_branch" ]]
+          is_private() { [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]]; }
+          is_private ||
+            { echo "::error::Refusing to create an internal release outside a private repository."; exit 1; }
+          mkdir internal-assets
+          for file in \
+            "dist-android/Ymer-Android-$VERSION.apk" \
+            "dist-android/android-signer.sha256" \
+            "dist-windows/Ymer-Setup-$VERSION.exe" \
+            "dist-desktop-Windows/Ymer-Desktop-${VERSION}_x64-setup.exe" \
+            "dist-desktop-Linux/Ymer-Desktop-${VERSION}_amd64.deb" \
+            "dist-desktop-Linux/Ymer-Desktop-${VERSION}_amd64.AppImage"; do
+            test -s "packages/$file"
+            cp -- "packages/$file" internal-assets/
+          done
+          signer="$(cat internal-assets/android-signer.sha256)"
+          [[ "$signer" =~ ^[0-9a-f]{64}$ ]]
+          (cd internal-assets && sha256sum -- * > SHA256SUMS && sha256sum --check SHA256SUMS)
+
+          tag="internal-$VERSION-$GITHUB_RUN_ID"
+          gh release create "$tag" internal-assets/* --draft --prerelease --latest=false \
+            --target "$SOURCE_SHA" --title "Ymer $VERSION (internal)" \
+            --notes "Private testing only. Android is signed with the internal key (certificate SHA-256: $signer). Windows installers are unsigned; Linux downloads have SHA-256 checksums. Not the official signed Ymer release. Source: $SOURCE_SHA."
+          # Do not publish a partial upload. Compare exact sorted asset names.
+          expected="$(cd internal-assets && printf '%s\n' * | LC_ALL=C sort)"
+          gh release view "$tag" --json isDraft,assets \
+            --jq 'if .isDraft and all(.assets[]; .size > 0) then .assets[].name else error("Expected a complete draft") end' \
+            > uploaded.txt
+          [[ "$(LC_ALL=C sort uploaded.txt)" == "$expected" ]]
+          is_private ||
+            { echo "::error::Repository is no longer private; refusing to publish."; exit 1; }
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$SOURCE_SHA" ]]
+          gh release view "$tag" --json isDraft,isPrerelease,url \
+            --jq 'if (.isDraft | not) and .isPrerelease then .url else error("Expected a published prerelease") end'

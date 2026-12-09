@@ -804,7 +804,7 @@ proxy). Table `factory_previews` (migration 0024).
 
 Code: `ymer/factory/deploy/` (targets, the queue, `hosted.py`, `ssh.py`, `secrets.py`),
 `ymer/api/factory_deploy.py` (the API), `ymer/api/deployed.py` (the public proxy for
-hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migration 0026).
+hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migration 0028).
 
 - **What deploys**: a static web app (pack preview `static`), and a server app whose pack
   ships a container with a port (packs v2 of `python-api` and `flask-react` today). Tools,
@@ -1193,15 +1193,38 @@ builds everything in parallel:
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
 | Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download) |
 | Windows Setup.exe | `packaging/windows/ymer.iss` with Inno Setup, then a silent install to check the files and shortcuts |
-| Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal) |
-| Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2` |
+| Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal). Every package is then installed and started: the `.deb`, `.AppImage` and `.rpm` in clean containers (`packaging/desktop-smoke.sh`), the setup `.exe` and `.msi` on Windows, the `.dmg` on macOS |
+| Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2`, then installed and started on an emulator (`packaging/android-smoke.sh`) |
 | iOS app (opt-in) | `desktop/` with `tauri ios build` on macOS: an `.ipa` and a zipped Simulator `.app` |
 | Source artifacts | backend wheel and sdist, frontend static files, collab and source tarballs |
 
-If a desktop build is cancelled rather than failed (GitHub cancels macOS jobs straight away on accounts without
-macOS runner minutes), the release goes ahead without those files. Last, it creates a **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes. If that section is missing or empty, GitHub generates the release notes instead.
-Alpha, beta and rc versions are marked as pre-releases. Publish the draft once it looks right. Pull requests that
-touch `packaging/`, `desktop/` or the workflow run every job except the push and the release.
+Every build job must succeed, the desktop builds on all three systems included. Last, the workflow creates a
+**draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
+"Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
+generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
+it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
+the release.
+
+**Push the matching tag, then review the draft.** `git tag` and `git push` as above start the workflow, which
+creates a draft. An existing draft may be retried; an already published release is refused before image
+promotion and again before asset upload. Do not publish an empty release in the GitHub UI to create its tag.
+The tag must be `v` followed by exactly what `VERSION` holds on the tagged commit
+(`v1.0.0-rc.3` for `1.0.0-rc.3`), or the first job fails and nothing is built. Never move an old tag to repair
+a version mismatch: prepare and validate a new version instead.
+
+**What a release needs.** Nothing beyond the repository itself:
+
+| Setting | Without it | With it |
+|---|---|---|
+| Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | Android packages are signed with a one-off test key: they install, but the next version cannot update them in place | Signed with your key |
+| Environment `windows-release-signing` with its seven variables ([Windows signing](docs/engineering/windows-signing.md)) | Windows installers are unsigned (SmartScreen warns) | Authenticode-signed and verified |
+| Variable `YMER_REQUIRE_SIGNED_RELEASE=true` | Releases go out as above | A tagged release fails rather than publish unsigned Windows or test-signed Android files |
+| Variable `YMER_IOS_BUILD=true` and the `APPLE_*` secrets | No iOS files | An `.ipa` (signed with the secrets) and a Simulator build |
+| Variable `YMER_SKIP_ANDROID_EMULATOR=true` | The APK must start on an emulator | That check is skipped |
+
+The secret scan that gates a release reads the whole Git history. Findings that were checked and are not secrets
+are listed, one exact commit and line each, in `scripts/security/secret-baseline.txt`
+(see [supply chain](docs/engineering/supply-chain.md)).
 
 After the first release, open the three `ymer-*` packages under your GitHub profile's **Packages** tab and set
 their visibility to public, so the bundle can pull them without signing in to ghcr.io.
@@ -1269,6 +1292,20 @@ How it fits together:
 - Android's version code comes from `VERSION` (`python scripts/version.py android-code`, kept in
   `tauri.android.conf.json` by `version.py set`).
 
+Android collection runs `scripts/verify_android_packages.py` before uploading either package. It verifies APK
+and AAB certificates against the build's expected public certificate, application ID and both version fields,
+non-debuggable metadata, the `arm64-v8a`, `armeabi-v7a` and `x86_64` native libraries, and ELF load-segment
+alignment for the two 64-bit ABIs. SDK `zipalign` checks 16-KiB APK packaging; checksum-pinned bundletool checks
+the AAB manifest and 16-KiB bundle configuration. `android-verification.json` records package hashes, sizes,
+certificate and native checks, and is included in release evidence. These checks do not replace testing on
+a 16-KiB device.
+
+The emulator smoke test requires the rendered server-picker heading, server-address label and enabled Connect
+control. A running process with a blank WebView fails. Its screenshot and UI hierarchy are retained for
+diagnosis. Server changes keep the relay blocked when deletion of old offline data fails; update Android
+System WebView if database enumeration is unavailable, or close and reopen the app to release a blocked
+document before retrying cleanup.
+
 Try the bundled app in a desktop browser, with a Ymer server running (for example `npm run preview` in
 `frontend/`, which proxies to the dev API and collab service):
 
@@ -1297,8 +1334,10 @@ private CA certificate is not accepted yet, so use http on a trusted LAN or a pu
 
 **Signing and stores.** Release CI (see [Releasing](#releasing)) signs Android with the `ANDROID_KEYSTORE_BASE64`,
 `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` secrets (store and key share the password), or with a throwaway
-test key when they are missing. Keep the real key safe: Google Play and installed apps only take updates signed
-with it. Create one with
+test key when they are missing. A release signed with the test key says so in its notes: the APK installs, but
+because every build gets a new test key, people must uninstall it before installing the next version, and the
+`.aab` cannot be uploaded to Google Play. Set all three secrets or none; a partial set fails the build. Keep the
+real key safe: Google Play and installed apps only take updates signed with it. Create one with
 `keytool -genkeypair -keystore upload.jks -alias ymer -keyalg RSA -keysize 2048 -validity 10000` and store
 `base64 -w0 upload.jks` as the secret. iOS needs an Apple Developer account: add an App Store Connect API key as
 `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key id), `APPLE_API_KEY_P8` (the `.p8` file's contents) and
@@ -1356,3 +1395,39 @@ then ai-worker after changing the embedding configuration. Local vector spaces
 are distinguished by endpoint and model; if weights change behind the same
 endpoint/model, use a new model ID and reindex. The local adapter uses no HTTP
 proxy/redirect or automatic retry; model capability probes use synthetic input.
+
+
+### Living Specs LS-01 — proposal-only workspace tools
+
+Migration 0026 adds a durable review queue. Workspace editors (or guests with
+editor access to the selected parent/target) can submit typed proposals for new
+documents, empty databases and page-title changes. Review checks both the current
+reviewer and initiating actor. Proposal acceptance locks the proposal and
+applies a single transaction; duplicate acceptance does not create another page.
+Rename proposals record the original title and reject stale edits. Existing
+document bodies are never replaced out of band from Yjs.
+
+Set YMER_FACTORY_WORKSPACE_PROPOSALS=true on API/Factory workers to expose
+propose_document to real build agents. The worker binds the source run and actor
+itself and can only propose documents directly inside its Factory page; proposal
+and audit are persisted by the fenced worker transaction. Replays of the same
+call ID are deduplicated and a run is capped at 20 proposals. The demo agent does
+not generate these calls. The review queue checks current permissions and is
+excluded from offline disk caches. No direct-write mode is implemented.
+
+See [Living Specs](docs/wiki/Living-Specs.md) for user and API details. Full
+lineage edges, shared memory, database row changes, mind-map/link tools and
+live-document patches remain future increments.
+
+
+### LS-02 — Living specification lineage
+
+Migration 0027 stores typed lineage_edges with indexed source/target endpoints
+and foreign keys to the supporting page, proposal, run and release. Writes are
+server-derived, idempotent and transactional with accepted proposals, passed
+runs and approved releases. Existing recorded relationships are backfilled.
+The read API checks current visibility of both endpoints before its 100-edge
+limit; proposal nodes require review access. No agent-supplied edge endpoint,
+raw prompt, payload, build context or public link is exposed. Page and Factory
+run panels show the graph. Deleting a supporting entity cascades its edges.
+This records provenance, not a claim that every spec has been implemented.

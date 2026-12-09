@@ -1,10 +1,11 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router";
 
 import { AskPage } from "./ai/AskPage";
-import { ApiError } from "./lib/api";
+import { OfflineCleanupWarning } from "./components/SignOutButton";
 import { startSession, useSession, useSessionStatus } from "./lib/auth";
+import { queryClient } from "./lib/queryClient";
 import { AuthPage } from "./pages/AuthPage";
 import { AiSettingsPage } from "./pages/AiSettingsPage";
 import { AuditPage } from "./pages/AuditPage";
@@ -12,21 +13,11 @@ import { UpdatePrompt } from "./offline/UpdatePrompt";
 import { MembersPage } from "./pages/MembersPage";
 import { PageView } from "./pages/PageView";
 import { PublicPage } from "./pages/PublicPage";
+import { ProposalsPage } from "./proposals/ProposalsPage";
 import { IntakePage } from "./portal/IntakePage";
 import { PortalPage } from "./portal/PortalPage";
 import { PortalSettingsPage } from "./portal/PortalSettingsPage";
 import { Home, NewWorkspace, WorkspaceHome, WorkspaceLayout } from "./pages/workspace";
-
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 30_000,
-      // Always try the request: offline, the service worker answers from its cache.
-      networkMode: "offlineFirst",
-      retry: (count, error) => navigator.onLine && !(error instanceof ApiError && error.status < 500) && count < 2,
-    },
-  },
-});
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const session = useSession();
@@ -55,6 +46,7 @@ export function AppRoutes() {
         <Route path="settings" element={<AiSettingsPage />} />
         <Route path="members" element={<MembersPage />} />
         <Route path="activity" element={<AuditPage />} />
+        <Route path="proposals" element={<ProposalsPage />} />
         <Route path="portal" element={<PortalSettingsPage />} />
         <Route path="ask" element={<AskPage />} />
         <Route path="ask/:conversationId" element={<AskPage />} />
@@ -65,9 +57,12 @@ export function AppRoutes() {
 }
 
 export default function App() {
+  // A changed identity retires the old client before session subscribers are notified.
+  const session = useSession();
   useEffect(startSession, []);
   return (
-    <QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={queryClient} key={session?.user.id ?? "signed-out"}>
+      <OfflineCleanupWarning />
       <BrowserRouter>
         <AppRoutes />
       </BrowserRouter>

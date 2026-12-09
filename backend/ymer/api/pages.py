@@ -234,7 +234,7 @@ def move_page(workspace_id: uuid.UUID, page_id: uuid.UUID):
         db_session.scalars(
             scope.pages_query()
             .where(same_parent, Page.id != page.id)
-            .order_by(Page.position, Page.created_at)
+            .order_by(Page.position, Page.created_at, Page.id)
             .with_for_update()
         )
     )

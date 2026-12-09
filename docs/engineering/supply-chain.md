@@ -65,6 +65,27 @@ Audit-tool lock: scripts/security/audit-tools.txt was generated and installed su
 The follow-up to merged PR #42 replaces fresh Python resolution with uv lock --check and uv export --locked --all-extras --no-hashes --no-emit-project. The separate build audit uses the exact pinned build requirement. Results cover the Python 3.12/Linux marker selection; no claim of all-platform vulnerability coverage. Dependabot uses uv for the backend. No frontend or history findings are suppressed.
 
 
+## Reviewed historical findings
+
+The secret scan reads the whole Git history, and history cannot be changed without
+rewriting every commit after it. Three old findings were inspected and are not
+credentials: a test-only secret key literal, a tuple of one-letter field names, and a
+file checksum in a test fixture. Since tagged releases must pass this scan, these
+three are listed in `scripts/security/secret-baseline.txt`.
+
+- Each entry is one exact Gitleaks fingerprint, `<commit>:<file>:<rule>:<line>`. It
+  names a single finding in a single commit and cannot match anything in a later
+  commit. `scripts/security_audit_summary.py baseline` rejects patterns, entries
+  without a full commit, duplicates and long lists.
+- The list applies to the history scans only. The scan of a pull request's own commits
+  uses an empty list, so a pull request cannot excuse what it adds.
+- Repository-provided Gitleaks configuration, `.gitleaksignore` files and inline
+  `gitleaks:allow` comments are still ignored, and the synthetic control must still be
+  detected under both lists.
+- Add an entry only after inspecting the value privately (next section) and finding it
+  is not a credential. Say what it is in a comment above the line. A real secret is
+  revoked and rotated, never listed.
+
 ## Private historical-finding triage
 
 The public CI policy remains unchanged. On a trusted Linux x86_64 machine, from a
@@ -93,3 +114,18 @@ and coordinate removal from reachable history, including affected branches/tags
 and other clones. If a synthetic fixture, document its provenance and propose
 a separately reviewed narrow exception if appropriate. No automatic exception,
 history rewrite or credential rotation is performed by this helper.
+
+
+## 2026-12-07 release gate
+
+The current main scan fails RustSec for serde_json 1.0.154 and the redacted
+historical scan. RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are fixed in 1.0.157.
+Resolve with Cargo (cargo update -p serde_json --precise 1.0.157), review
+the committed lockfile delta, rerun locked builds and the live audit.
+The supply-chain workflow can also be called by Release with an exact source
+SHA; tag builds cannot publish staging images or sign release evidence unless
+it succeeds. The existing negative control, all-ref history scan and strict
+audit status handling are retained. Separate source-history and all-ref counts
+distinguish the selected source's ancestry from other fetched refs without
+printing finding locations or bypassing either scan. Historical findings require private
+classification/rotation/cleanup, not a workflow suppression.

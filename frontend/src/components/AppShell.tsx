@@ -6,7 +6,7 @@ import { useAiStatus } from "@/ai/api";
 import { useWorkspaceDatabaseEvents } from "@/database/live";
 import { useDashboard } from "@/dashboard/api";
 import { CHANGE_SERVER_URL, IN_APP } from "@/lib/app";
-import { logout, useSession } from "@/lib/auth";
+import { useSession } from "@/lib/auth";
 import { usePages } from "@/lib/queries";
 import { WorkspacePresence } from "./WorkspacePresence";
 import { useOnline } from "@/offline/connectivity";
@@ -20,6 +20,7 @@ import { ApiStatus } from "./ApiStatus";
 import { Icon, PageIcon } from "./icons";
 import { NewPageButton, PageTree } from "./PageTree";
 import { SearchDialog } from "./SearchDialog";
+import { SignOutButton } from "./SignOutButton";
 
 type Props = {
   workspace: Workspace;
@@ -43,17 +44,6 @@ export function AppShell({ workspace, workspaces, header, searchOpen, setSearchO
   const databaseLive = useWorkspaceDatabaseEvents(workspace.id, session?.user.id, workspace.role !== null, online);
   const pending = usePendingPages(session?.user.id);
   useBackgroundSync(session?.user.id);
-
-  const signOut = () => {
-    if (
-      pending.length &&
-      !window.confirm(
-        `${pending.length === 1 ? "1 page has" : `${pending.length} pages have`} offline edits that have not synced yet. Signing out deletes them. Sign out anyway?`,
-      )
-    )
-      return;
-    void logout();
-  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -95,6 +85,9 @@ export function AppShell({ workspace, workspaces, header, searchOpen, setSearchO
       <div className="space-y-0.5 px-1">
         <NavLink end to={`/w/${workspace.id}`} className={navClass} onClick={() => setMenuOpen(false)}>
           <Icon icon={House} /> Home
+        </NavLink>
+        <NavLink to={`/w/${workspace.id}/proposals`} className={navClass} onClick={() => setMenuOpen(false)}>
+          <Icon icon={Inbox} /> Proposals
         </NavLink>
         <button
           onClick={() => {
@@ -179,14 +172,7 @@ export function AppShell({ workspace, workspaces, header, searchOpen, setSearchO
           <span className="truncate text-sm" title={session?.user.email}>
             {session?.user.display_name}
           </span>
-          <button
-            onClick={signOut}
-            disabled={!online}
-            title={online ? undefined : "Reconnect to sign out"}
-            className="text-xs text-zinc-500 hover:text-zinc-900 disabled:opacity-50 dark:hover:text-white"
-          >
-            Sign out
-          </button>
+          <SignOutButton online={online} pendingCount={pending.length} />
         </div>
         <NavLink to={`/w/${workspace.id}/settings`} className={navClass} onClick={() => setMenuOpen(false)}>
           <Icon icon={Settings} /> AI settings

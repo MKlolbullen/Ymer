@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ymer.factory.package import changes_between
 from ymer.factory.packs import DEFAULT, PackError, pack_for
+from ymer.lineage import record_release
 from ymer.models import (
     ChangeStatus,
     FactoryChange,
@@ -107,6 +108,7 @@ def create_release(
     )
     session.add(release)
     session.flush()
+    record_release(session, release)
     # The change requests built since the last release ship in this one.
     for change in session.scalars(
         select(FactoryChange).where(
