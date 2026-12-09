@@ -50,7 +50,7 @@ Useful bundle commands:
 | Back up data | `./ymerctl backup` |
 | Update the installed images | `./ymerctl update` |
 
-For Windows, use `ymerctl.ps1`; for the Debian package, use `sudo ymerctl` and `systemctl`.
+For Windows, use `ymerctl.ps1` for the supported lifecycle, status, logs and update commands. Backups and the production commands `restore`, `https` and `check` require the Linux `ymerctl` through WSL with Docker Desktop integration enabled; run `./ymerctl backup` there before updating, because the PowerShell update command does not create a safety backup. For the Debian package, use `sudo ymerctl` and `systemctl`.
 
 ## Windows installer
 
