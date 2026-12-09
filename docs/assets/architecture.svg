@@ -1,124 +1,164 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 760" width="960" height="760" role="img" aria-label="Ymer architecture: browser, Flask API, Hocuspocus collab service, Postgres, Redis, MinIO, the AI layer, and the Factory worker with its sandbox">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 820" width="1040" height="820" role="img" aria-label="Ymer architecture: Web, Desktop, Phone and Customer Portal clients connect to Flask 3 API and Hocuspocus 4 collab service; Flask uses PostgreSQL 16 with pgvector, Redis 7, MinIO S3 and the AI and MCP layer; Factory workers execute agent builds in isolated Docker or Modal sandboxes and deploy releases.">
   <defs>
+    <linearGradient id="logo-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#4338ca"/>
+    </linearGradient>
+    <pattern id="dot-grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#2d4759" opacity="0.48"/>
+    </pattern>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#52525b"/>
+      <path d="M0 0 L10 5 L0 10 z" fill="#94acbc"/>
     </marker>
-    <marker id="arrow-brand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#4f46e5"/>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#64dec6"/>
     </marker>
-    <marker id="arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0 L10 5 L0 10 z" fill="#a1a1aa"/>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#818cf8"/>
     </marker>
     <style>
-      text { font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; fill: #18181b; }
-      .title { font-size: 16px; font-weight: 700; }
-      .body { font-size: 12.5px; fill: #3f3f46; }
-      .small { font-size: 11.5px; fill: #52525b; }
-      .label { font-size: 11.5px; fill: #4f46e5; font-weight: 600; }
-      .muted { fill: #a1a1aa; }
-      .box { fill: #ffffff; stroke: #d4d4d8; stroke-width: 1.5; }
-      .brand { fill: #eef2ff; stroke: #6366f1; stroke-width: 1.5; }
-      .store { fill: #f4f4f5; stroke: #a1a1aa; stroke-width: 1.5; }
-      .planned { fill: #fafafa; stroke: #a1a1aa; stroke-width: 1.5; stroke-dasharray: 6 5; }
-      .line { stroke: #52525b; stroke-width: 1.6; fill: none; }
-      .line-brand { stroke: #4f46e5; stroke-width: 1.8; fill: none; }
-      .line-muted { stroke: #a1a1aa; stroke-width: 1.5; fill: none; stroke-dasharray: 5 5; }
+      text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6f2f3; }
+      .header-title { font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+      .header-sub { font-size: 12.5px; fill: #a4bccc; }
+      .title { font-size: 15px; font-weight: 700; fill: #e6f2f3; }
+      .body { font-size: 12px; fill: #c0d3df; }
+      .small { font-size: 11px; fill: #94acbc; }
+      .label-teal { font-size: 11.5px; fill: #8ae9d8; font-weight: 600; }
+      .label-indigo { font-size: 11.5px; fill: #c7d2fe; font-weight: 600; }
+      .label-muted { font-size: 11px; fill: #a4bccc; font-weight: 500; }
+      .pill-text { font-size: 11px; font-weight: 600; fill: #8ae9d8; }
+      .pill-indigo { font-size: 11px; font-weight: 600; fill: #c7d2fe; }
+      .box { fill: #112237; stroke: #20394c; stroke-width: 1.5; }
+      .teal-box { fill: #112a38; stroke: #64dec6; stroke-width: 1.5; }
+      .indigo-box { fill: #161f3d; stroke: #818cf8; stroke-width: 1.5; }
+      .store { fill: #162c40; stroke: #2d4759; stroke-width: 1.5; }
+      .pill-bg { fill: #183d40; stroke: #64dec6; stroke-opacity: 0.45; stroke-width: 1; }
+      .pill-indigo-bg { fill: #1e234a; stroke: #818cf8; stroke-opacity: 0.5; stroke-width: 1; }
+      .line { stroke: #94acbc; stroke-width: 1.6; fill: none; }
+      .line-teal { stroke: #64dec6; stroke-width: 1.8; fill: none; }
+      .line-indigo { stroke: #818cf8; stroke-width: 1.7; fill: none; }
     </style>
   </defs>
 
-  <rect width="960" height="760" rx="16" fill="#ffffff"/>
+  <!-- Midnight canvas -->
+  <rect width="1040" height="820" rx="18" fill="#0c1a2a" stroke="#20394c" stroke-width="1.5"/>
+  <rect width="1040" height="820" rx="18" fill="url(#dot-grid)"/>
 
-  <!-- Browser -->
-  <rect class="brand" x="250" y="24" width="460" height="92" rx="12"/>
-  <text class="title" x="270" y="52">Browser: React 18 + TypeScript + Tailwind 4</text>
-  <text class="body" x="270" y="74">TipTap 3 editor bound to a Yjs doc, live cursors and presence</text>
-  <text class="body" x="270" y="94">React Query for server state, react-router 7 (Vite dev server :5173)</text>
+  <!-- Header bar -->
+  <rect x="28" y="22" width="34" height="34" rx="9" fill="url(#logo-grad)"/>
+  <path d="M37 31 L45 40 L53 31 M45 40 L45 49" stroke="#ffffff" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="37" cy="31" r="2.6" fill="#c7d2fe" stroke="#ffffff" stroke-width="1"/>
+  <circle cx="53" cy="31" r="2.6" fill="#c7d2fe" stroke="#ffffff" stroke-width="1"/>
+  <circle cx="45" cy="49" r="2.6" fill="#a5b4fc" stroke="#ffffff" stroke-width="1"/>
+  <text class="header-title" x="74" y="38">Ymer System Architecture</text>
+  <text class="header-sub" x="74" y="55">One permission authority in Flask, one Yjs realtime layer, and isolated sandboxes for generated code</text>
+  <rect class="pill-bg" x="816" y="26" width="196" height="26" rx="13"/>
+  <text class="pill-text" x="836" y="43">Self-Hosted · Docker &amp; Tauri</text>
+  <line x1="28" y1="70" x2="1012" y2="70" stroke="#20394c" stroke-width="1"/>
 
-  <!-- Flask API -->
-  <rect class="box" x="60" y="200" width="380" height="150" rx="12"/>
-  <text class="title" x="80" y="228">Flask 3 API  (:5000)</text>
-  <text class="body" x="80" y="252">JWT auth, workspaces, members, page tree</text>
-  <text class="body" x="80" y="272">WorkspaceScope permissions (404, never 403)</text>
-  <text class="body" x="80" y="292">Comments, versions, files, databases, AI, Factory</text>
-  <text class="body" x="80" y="312">SQLAlchemy 2 + Alembic migrations</text>
-  <text class="small" x="80" y="336">Only writer of the schema. Only place permissions are decided.</text>
+  <!-- Row 1: Clients -->
+  <rect class="teal-box" x="140" y="92" width="760" height="96" rx="13"/>
+  <text class="title" x="162" y="120">Clients: Web PWA, Desktop (Win / Mac / Linux), Phone (Android / iOS) &amp; Portal</text>
+  <text class="body" x="162" y="143">React 18 + TypeScript + Tailwind 4 · TipTap 3, React Flow 12, Excalidraw, Chart.js 4</text>
+  <text class="body" x="162" y="164">Tauri 2 desktop &amp; phone apps bundle the web app with a local relay; IndexedDB keeps pages editable offline</text>
+  <rect class="pill-bg" x="760" y="101" width="122" height="22" rx="11"/>
+  <text class="pill-text" x="774" y="116">Offline-first Yjs</text>
 
-  <!-- Collab -->
-  <rect class="box" x="520" y="200" width="380" height="150" rx="12"/>
-  <text class="title" x="540" y="228">Collab service  (:1234)</text>
-  <text class="body" x="540" y="252">Hocuspocus 4 on Node 22, Yjs over WebSockets</text>
-  <text class="body" x="540" y="272">One room per page; read-only for viewers</text>
-  <text class="body" x="540" y="292">Docs, mind maps and drawings live</text>
-  <text class="body" x="540" y="312">Debounced saves (2 s, at most 10 s)</text>
-  <text class="small" x="540" y="336">Never touches Postgres directly.</text>
+  <!-- Arrows: Clients -> API & Collab -->
+  <path class="line-teal" d="M360 188 L270 256" marker-end="url(#arrow-teal)"/>
+  <text class="label-teal" x="200" y="226">REST  /api</text>
 
-  <!-- Browser -> API -->
-  <path class="line-brand" d="M330 116 L250 198" marker-end="url(#arrow-brand)"/>
-  <text class="label" x="182" y="158">REST  /api</text>
-  <!-- Browser -> collab -->
-  <path class="line-brand" d="M630 116 L710 198" marker-end="url(#arrow-brand)"/>
-  <text class="label" x="684" y="158">WebSocket  /collab</text>
+  <path class="line-teal" d="M680 188 L770 256" marker-end="url(#arrow-teal)"/>
+  <text class="label-teal" x="738" y="226">WebSocket  /collab</text>
 
-  <!-- collab -> API internal -->
-  <path class="line" d="M518 275 L442 275" marker-end="url(#arrow)"/>
-  <text class="small" x="451" y="264">/internal/</text>
-  <text class="small" x="451" y="296">collab/*</text>
+  <!-- Clients -> MinIO presigned -->
+  <path class="line-indigo" d="M900 140 L1002 140 L1002 440 L740 440 L708 470" marker-end="url(#arrow-indigo)" stroke-dasharray="4 4"/>
+  <text class="label-indigo" x="908" y="130">presigned GET</text>
 
-  <!-- Stores -->
-  <rect class="store" x="60" y="430" width="250" height="120" rx="12"/>
-  <text class="title" x="80" y="458">PostgreSQL 16</text>
-  <text class="body" x="80" y="480">pgvector + pg_trgm enabled</text>
-  <text class="body" x="80" y="500">users, pages, permissions,</text>
-  <text class="body" x="80" y="520">Yjs state, versions, databases,</text>
-  <text class="body" x="80" y="540">AI chunks, Factory builds</text>
+  <!-- Row 2: Flask API & Collab -->
+  <rect class="box" x="48" y="260" width="420" height="156" rx="13"/>
+  <text class="title" x="70" y="288">Flask 3 API  (:5000)</text>
+  <rect class="pill-indigo-bg" x="314" y="271" width="136" height="22" rx="11"/>
+  <text class="pill-indigo" x="331" y="286">Single authority</text>
+  <text class="body" x="70" y="313">Cookie + CSRF sessions, workspaces, roles &amp; page tree</text>
+  <text class="body" x="70" y="333">WorkspaceScope permissions (returns 404, never 403)</text>
+  <text class="body" x="70" y="353">Databases, formulas, proposals, lineage, portal &amp; Factory API</text>
+  <text class="body" x="70" y="373">SQLAlchemy 2 + Alembic migrations · pycrdt search indexing</text>
+  <text class="small" x="70" y="397">Only writer of PostgreSQL. Decides every permission check.</text>
 
-  <rect class="store" x="350" y="430" width="200" height="120" rx="12"/>
-  <text class="title" x="370" y="458">Redis 7</text>
-  <text class="body" x="370" y="480">Health-checked;</text>
-  <text class="body" x="370" y="500">AI rate limits per</text>
-  <text class="body" x="370" y="520">user per minute;</text>
-  <text class="body" x="370" y="540">kept for presence</text>
+  <rect class="box" x="572" y="260" width="400" height="156" rx="13"/>
+  <text class="title" x="594" y="288">Collab service  (:1234)</text>
+  <rect class="pill-bg" x="830" y="271" width="124" height="22" rx="11"/>
+  <text class="pill-text" x="847" y="286">Hocuspocus 4</text>
+  <text class="body" x="594" y="313">Node 22 WebSocket server, one Yjs room per page</text>
+  <text class="body" x="594" y="333">Live cursors &amp; presence; read-only rooms for viewers</text>
+  <text class="body" x="594" y="353">Syncs documents, mind maps, drawings &amp; row notes</text>
+  <text class="body" x="594" y="373">Debounced saves (2 s, max 10 s) via internal API</text>
+  <text class="small" x="594" y="397">Never touches PostgreSQL directly.</text>
 
-  <rect class="store" x="590" y="430" width="160" height="120" rx="12"/>
-  <text class="title" x="610" y="458">MinIO (S3)</text>
-  <text class="body" x="610" y="480">File bytes;</text>
-  <text class="body" x="610" y="500">browser reads via</text>
-  <text class="body" x="610" y="520">5-minute presigned</text>
-  <text class="body" x="610" y="540">URLs</text>
+  <!-- Collab -> API internal -->
+  <path class="line" d="M570 338 L472 338" marker-end="url(#arrow)"/>
+  <text class="label-muted" x="490" y="328">/internal/</text>
+  <text class="label-muted" x="493" y="354">collab/*</text>
 
-  <rect class="box" x="790" y="430" width="140" height="120" rx="12"/>
-  <text class="title" x="808" y="458">AI layer</text>
-  <text class="small" x="808" y="480">LLM proxy (Claude,</text>
-  <text class="small" x="808" y="500">OpenAI-compatible,</text>
-  <text class="small" x="808" y="520">demo), embeddings</text>
-  <text class="small" x="808" y="540">+ ai-worker queue</text>
+  <!-- Row 3: Data stores & AI layer -->
+  <rect class="store" x="48" y="474" width="252" height="132" rx="13"/>
+  <text class="title" x="68" y="502">PostgreSQL 16</text>
+  <text class="body" x="68" y="525">pgvector + pg_trgm enabled</text>
+  <text class="body" x="68" y="545">Users, pages, Yjs state, versions,</text>
+  <text class="body" x="68" y="565">databases, proposals, lineage,</text>
+  <text class="body" x="68" y="585">AI chunks, Factory builds &amp; audit</text>
 
-  <!-- API -> stores -->
-  <path class="line" d="M170 352 L170 428" marker-end="url(#arrow)"/>
-  <path class="line" d="M330 352 L430 428" marker-end="url(#arrow)"/>
-  <path class="line" d="M420 352 L630 428" marker-end="url(#arrow)"/>
-  <path class="line" d="M440 340 C640 380 780 390 840 428" marker-end="url(#arrow)"/>
+  <rect class="store" x="322" y="474" width="188" height="132" rx="13"/>
+  <text class="title" x="342" y="502">Redis 7</text>
+  <text class="body" x="342" y="525">API &amp; AI rate limits</text>
+  <text class="body" x="342" y="545">per address &amp; account;</text>
+  <text class="body" x="342" y="565">live workspace events</text>
+  <text class="body" x="342" y="585">&amp; active presence</text>
 
-  <!-- Browser -> MinIO presigned (around the right side) -->
-  <path class="line-brand" d="M712 70 L930 70 L930 380 L720 380 L700 428" marker-end="url(#arrow-brand)" stroke-dasharray="2 4"/>
-  <text class="label" x="790" y="62">presigned GET</text>
+  <rect class="store" x="532" y="474" width="194" height="132" rx="13"/>
+  <text class="title" x="552" y="502">MinIO (S3)</text>
+  <text class="body" x="552" y="525">Uploaded images, files</text>
+  <text class="body" x="552" y="545">&amp; release archives;</text>
+  <text class="body" x="552" y="565">5-minute presigned</text>
+  <text class="body" x="552" y="585">download URLs</text>
 
-  <!-- Factory worker and sandbox -->
-  <rect class="box" x="60" y="620" width="380" height="110" rx="12"/>
-  <text class="title" x="80" y="648">Factory worker</text>
-  <text class="body" x="80" y="672">flask factory-worker: claims queued builds,</text>
-  <text class="body" x="80" y="692">runs the agent task by task, logs each step</text>
-  <text class="small" x="80" y="714">Writes the app's files and task statuses to Postgres.</text>
+  <rect class="indigo-box" x="748" y="474" width="244" height="132" rx="13"/>
+  <text class="title" x="768" y="502">AI &amp; MCP Layer</text>
+  <text class="body" x="768" y="525">Claude, OpenAI, xAI, Gemini,</text>
+  <text class="body" x="768" y="545">Venice, local Ollama / vLLM</text>
+  <text class="body" x="768" y="565">ai-worker pgvector indexing</text>
+  <text class="body" x="768" y="585">Admin-approved MCP servers</text>
 
-  <rect class="brand" x="560" y="620" width="340" height="110" rx="12"/>
-  <text class="title" x="580" y="648">Sandbox (Docker)</text>
-  <text class="body" x="580" y="672">One throwaway container per command</text>
-  <text class="body" x="580" y="692">No network, read-only, no privileges</text>
-  <text class="small" x="580" y="714">Generated code never runs inside Ymer.</text>
+  <!-- API -> Stores & AI -->
+  <path class="line" d="M166 416 L166 470" marker-end="url(#arrow)"/>
+  <path class="line" d="M310 416 L396 470" marker-end="url(#arrow)"/>
+  <path class="line" d="M404 416 L598 470" marker-end="url(#arrow)"/>
+  <path class="line-indigo" d="M468 390 C630 418 760 426 836 470" marker-end="url(#arrow-indigo)"/>
 
-  <path class="line" d="M170 618 L170 552" marker-end="url(#arrow)"/>
-  <path class="line" d="M400 618 C560 600 800 590 850 552" marker-end="url(#arrow)"/>
-  <path class="line" d="M442 675 L558 675" marker-end="url(#arrow)"/>
-  <text class="small" x="462" y="666">run tests</text>
+  <!-- Row 4: Factory worker, Sandbox & Delivery -->
+  <rect class="box" x="48" y="666" width="374" height="122" rx="13"/>
+  <text class="title" x="68" y="694">Factory worker (flask factory-worker)</text>
+  <text class="body" x="68" y="718">Claims queued builds; runs agent runtime task by task</text>
+  <text class="body" x="68" y="738">Loads 6 versioned skills &amp; allowlisted MCP connectors</text>
+  <text class="small" x="68" y="764">Logs every tool call; updates files, Tasks DB &amp; Checks DB.</text>
 
+  <rect class="teal-box" x="478" y="666" width="268" height="122" rx="13"/>
+  <text class="title" x="498" y="694">Sandbox (Docker / Modal)</text>
+  <text class="body" x="498" y="718">Throwaway container per command</text>
+  <text class="body" x="498" y="738">No network, read-only, CPU/RAM cap</text>
+  <text class="small" x="498" y="764">Runs build, tests, lint &amp; Design check.</text>
+
+  <rect class="indigo-box" x="772" y="666" width="220" height="122" rx="13"/>
+  <text class="title" x="792" y="694">Preview &amp; Deploy</text>
+  <text class="body" x="792" y="718">Live container previews</text>
+  <text class="body" x="792" y="738">One-step hosted or SSH</text>
+  <text class="small" x="792" y="764">Rollback-safe · Git push · Zip</text>
+
+  <!-- Worker -> Postgres, AI, Sandbox, Deploy -->
+  <path class="line" d="M166 666 L166 610" marker-end="url(#arrow)"/>
+  <path class="line-indigo" d="M380 666 C560 638 780 634 842 610" marker-end="url(#arrow-indigo)"/>
+  <path class="line-teal" d="M422 727 L474 727" marker-end="url(#arrow-teal)"/>
+  <text class="label-teal" x="427" y="717">run</text>
+  <path class="line-indigo" d="M746 727 L768 727" marker-end="url(#arrow-indigo)"/>
 </svg>
