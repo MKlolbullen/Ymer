@@ -1,0 +1,181 @@
+{
+  "repo": "MKlolbullen/Ymer",
+  "tag": "v1.0.0-rc.3",
+  "source_sha": "df3c99d31d5487bcda907849b2a1a92223b27a88",
+  "assets": [
+    {
+      "name": "android-verification.json",
+      "size": 2618,
+      "sha256": "c6631bd841837f2ccd62d7e9e86201a6e5aabac7a85cb5c5a310e8f821f18740",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/android-verification.json"
+    },
+    {
+      "name": "image-api-amd64.spdx.json",
+      "size": 6745775,
+      "sha256": "262c4c84bd1bd408ff10095a035728e89f9098da865a1a427274eec175f86e99",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-api-amd64.spdx.json"
+    },
+    {
+      "name": "image-api-arm64.spdx.json",
+      "size": 6751061,
+      "sha256": "13fa7615a406375914234e9de35b701c4487c725c34e4ef13113ca3a4871631c",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-api-arm64.spdx.json"
+    },
+    {
+      "name": "image-collab-amd64.spdx.json",
+      "size": 3051105,
+      "sha256": "566b952b7d1f6947b56bdf847050bbccc830246b9aa67426d7ad7c571b08d12e",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-collab-amd64.spdx.json"
+    },
+    {
+      "name": "image-collab-arm64.spdx.json",
+      "size": 3051052,
+      "sha256": "5248f195ad15094d8a819a91f99414d9a3cc1d1ac9e65e18bfa7df02b142c75d",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-collab-arm64.spdx.json"
+    },
+    {
+      "name": "image-digests.json",
+      "size": 2623,
+      "sha256": "3ce3da2f0ff40605b331e18d0ee812c6901505bdb36874d46714bbee69cdea26",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-digests.json"
+    },
+    {
+      "name": "image-web-amd64.spdx.json",
+      "size": 1057071,
+      "sha256": "048b27d1a9cdf61718fe2b6d3fbfbd6035bef9ca349ecdb76f34285d308a9daf",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-web-amd64.spdx.json"
+    },
+    {
+      "name": "image-web-arm64.spdx.json",
+      "size": 1057142,
+      "sha256": "27d5c8122b3a9d21c8591fcc393d9d2027ca4df8ae153761c2ca9738b02b2d24",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/image-web-arm64.spdx.json"
+    },
+    {
+      "name": "install-ymer.sh",
+      "size": 17162,
+      "sha256": "40ec6c07e1a7f5e666d8e9ff6f281bcdb38c3e5ce037c3a2960a81a9480ffaab",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/install-ymer.sh"
+    },
+    {
+      "name": "release-manifest.json",
+      "size": 4943,
+      "sha256": "d67b9d1d5d41ae38a05e794fceb281cf3524e16d7d2f28768277d70029a7f8a2",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/release-manifest.json"
+    },
+    {
+      "name": "SHA256SUMS",
+      "size": 2641,
+      "sha256": "bc113e450ecb20cf6629b48f564aaec8a3c0c448d5393ef77fa92b05df68120f",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/SHA256SUMS"
+    },
+    {
+      "name": "source.spdx.json",
+      "size": 2291145,
+      "sha256": "57d3bec02f9f13eaa75dc87a185a41c1e20a5f405f3327f6843aa2247ffe4532",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/source.spdx.json"
+    },
+    {
+      "name": "ymer-1.0.0-rc.3-source.tar.gz",
+      "size": 7749432,
+      "sha256": "26dfbf2a42704215eb6e8cc987faa3f46af9c4c2fb8e4a5de425d48f02c4a873",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-1.0.0-rc.3-source.tar.gz"
+    },
+    {
+      "name": "ymer-1.0.0rc3-py3-none-any.whl",
+      "size": 609471,
+      "sha256": "0e9a60384b2a4d0e550eb7170279d760213d4b5a8db705d4d54eccb592198925",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-1.0.0rc3-py3-none-any.whl"
+    },
+    {
+      "name": "ymer-1.0.0rc3.tar.gz",
+      "size": 713315,
+      "sha256": "c45fce8621d1983fdaa9abb5ef9faee38fc0a82a519401f4e264a592e890f212",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-1.0.0rc3.tar.gz"
+    },
+    {
+      "name": "Ymer-Android-1.0.0-rc.3.aab",
+      "size": 57780206,
+      "sha256": "20487e52d7859b6b10b57ba63b548a4342572ce9bd1c90d506a2070b060866a8",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Android-1.0.0-rc.3.aab"
+    },
+    {
+      "name": "Ymer-Android-1.0.0-rc.3.apk",
+      "size": 66984787,
+      "sha256": "bd8ef2c5dde39df602fad20e418a856f0fd8dd7791d5c74efc8e2e64756d2db7",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Android-1.0.0-rc.3.apk"
+    },
+    {
+      "name": "ymer-collab-1.0.0-rc.3.tar.gz",
+      "size": 13344,
+      "sha256": "8ad7a63c44ebfb82cb53670dd2e6f7fbb52560234d35439846fc39228a1a44d6",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-collab-1.0.0-rc.3.tar.gz"
+    },
+    {
+      "name": "Ymer-Desktop-1.0.0-rc.3-1.x86_64.rpm",
+      "size": 1593268,
+      "sha256": "e26cf13ae2d030f9f71ff7a7e774ad0c2be9b12a91043c5012262f845dfbc8b0",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Desktop-1.0.0-rc.3-1.x86_64.rpm"
+    },
+    {
+      "name": "Ymer-Desktop-1.0.0-rc.3_amd64.AppImage",
+      "size": 80132600,
+      "sha256": "a7e2a8b50458935af5aaef45cdbcd27594df1a1047e7c3375ef98e56b3883c60",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Desktop-1.0.0-rc.3_amd64.AppImage"
+    },
+    {
+      "name": "Ymer-Desktop-1.0.0-rc.3_amd64.deb",
+      "size": 1256782,
+      "sha256": "84ddf7a381597a03a756bb149b930776f63459041dac092eba59b9ae84f700e1",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Desktop-1.0.0-rc.3_amd64.deb"
+    },
+    {
+      "name": "Ymer-Desktop-1.0.0-rc.3_universal.dmg",
+      "size": 3136183,
+      "sha256": "27a99328427d8dd47002ac1b498acd70f9dabb74b4016d188164663ba4b1f84f",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Desktop-1.0.0-rc.3_universal.dmg"
+    },
+    {
+      "name": "Ymer-Desktop-1.0.0-rc.3_x64-setup.exe",
+      "size": 1153107,
+      "sha256": "0396936153ffe76298183ac48b96c1ed200f3289a33b503de09b0611ae6c3471",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Desktop-1.0.0-rc.3_x64-setup.exe"
+    },
+    {
+      "name": "Ymer-Desktop-1.0.0-rc.3_x64_en-US.msi",
+      "size": 1662976,
+      "sha256": "6d360e130117d90e149e08c55e13d78530faec9a7bc09cc9c48d9c7426b1ab7d",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Desktop-1.0.0-rc.3_x64_en-US.msi"
+    },
+    {
+      "name": "ymer-frontend-1.0.0-rc.3.tar.gz",
+      "size": 16303321,
+      "sha256": "265f45df49c302b4e8f75b59bcce0c1ad0b819a87befea3c48a4c5f73d3517f3",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-frontend-1.0.0-rc.3.tar.gz"
+    },
+    {
+      "name": "ymer-server-1.0.0-rc.3.tar.gz",
+      "size": 19487,
+      "sha256": "b6035eb2bba9e96d04e4aba81f5da1ddf282c94abdc0c40a5db77a4e55264bad",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-server-1.0.0-rc.3.tar.gz"
+    },
+    {
+      "name": "ymer-server-1.0.0-rc.3.zip",
+      "size": 25723,
+      "sha256": "f1cb385045dd4fd2f207afb6165750385650e8334c0a1cc07f3c3b89ae0c5d0e",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer-server-1.0.0-rc.3.zip"
+    },
+    {
+      "name": "Ymer-Setup-1.0.0-rc.3.exe",
+      "size": 2118501,
+      "sha256": "a3e088e6688f9725e7d453074bf70df51899eb1dfe8c730c8d9a8a453eb9fa1d",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/Ymer-Setup-1.0.0-rc.3.exe"
+    },
+    {
+      "name": "ymer_1.0.0-rc.3_all.deb",
+      "size": 20828,
+      "sha256": "ea02bcede86d2d941d06bcac91096639572cb5c1065b3719a0dd3303b18d6160",
+      "url": "https://github.com/MKlolbullen/Ymer/releases/download/v1.0.0-rc.3/ymer_1.0.0-rc.3_all.deb"
+    }
+  ]
+}
