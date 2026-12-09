@@ -595,3 +595,20 @@ def test_checks_dispatched_twice_in_one_process_run_once(app, client, team):
         with SessionLocal() as session:
             ci = session.get(FactoryCiRun, ci_id)
             assert ci.status == "running" and ci.steps == []
+
+
+def test_a_late_duplicate_dispatch_does_not_queue_checks_again(app, client, team):
+    """A second dispatch of a build that returns once the first has passed it must not
+    queue another set of checks for the same build."""
+    from ymer.factory.runner import run_now
+
+    _planned(client, team)
+    run_id = _start(client, team)
+    assert work_once(app) is True  # the build passes and its checks run
+    with SessionLocal() as session:
+        assert session.get(FactoryRun, run_id).status == "passed"
+        checks = session.scalar(select(func.count()).select_from(FactoryCiRun))
+    assert checks == 1
+    run_now(app, run_id)
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count()).select_from(FactoryCiRun)) == checks
