@@ -172,6 +172,14 @@ def update_workspace(workspace_id: uuid.UUID):
 def delete_workspace(workspace_id: uuid.UUID):
     scope = scope_for(workspace_id)
     scope.require_workspace_role(Role.OWNER)
+    from ymer.factory.deploy import blocking_delete
+
+    if blocking_delete(db_session, workspace_id=workspace_id):
+        raise Conflict(
+            "A Factory app in this workspace is deployed (or deploying). Take it down from "
+            "its Deliver tab first, so it does not keep running where Ymer can no longer "
+            "stop it."
+        )
     audit.record(
         "workspace.delete",
         actor=current_user(),

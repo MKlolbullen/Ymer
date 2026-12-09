@@ -152,6 +152,9 @@ POSTGRES_PASSWORD=$(secret)
 MINIO_ROOT_PASSWORD=$(secret)
 YMER_SECRET_KEY=$(secret)
 YMER_COLLAB_SECRET=$(secret)
+# Encrypts saved credentials (personal AI keys, Factory deploy keys). Keep it when you
+# rotate YMER_SECRET_KEY.
+YMER_AI_CREDENTIAL_SECRET=$(secret)
 
 # Accounts: set false to stop sign-ups; then add people with
 #   ymerctl compose exec api flask --app wsgi create-user
@@ -173,6 +176,11 @@ YMER_FACTORY_SANDBOX=fake
 # YMER_DOMAIN, and a wildcard DNS record *.apps.example.com pointing at this server).
 # With YMER_FACTORY_SANDBOX=modal the apps run on Modal; with fake they are demo pages.
 # YMER_PREVIEW_DOMAIN=apps.example.com
+# One-click deploys of built apps to this server, each public at <name>.YMER_DEPLOY_DOMAIN
+# (another domain than the previews', with its own wildcard DNS record). Needs HTTPS set
+# up first (YMER_DOMAIN above, then ymerctl https): wildcard DNS alone starts no TLS.
+# Static web apps are served here; apps with a server deploy to your own server over SSH.
+# YMER_DEPLOY_DOMAIN=example.app
 
 # Logs: text for reading in a terminal, json for a log pipeline.
 YMER_LOG_FORMAT=$log_format

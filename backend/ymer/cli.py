@@ -1,5 +1,7 @@
 """Flask CLI commands: ``flask --app wsgi <command>``."""
 
+import logging
+
 import click
 from botocore.exceptions import ClientError
 from flask import Flask, current_app
@@ -7,6 +9,8 @@ from flask import Flask, current_app
 from ymer.app import settings_for
 from ymer.extensions import get_s3
 from ymer.observability import heartbeat
+
+log = logging.getLogger(__name__)
 
 
 def register_cli(app: Flask) -> None:
@@ -81,7 +85,13 @@ def register_cli(app: Flask) -> None:
 
         from flask import current_app
 
-        from ymer.factory.runner import apphost_for, sandbox_for, work_once, work_previews_once
+        from ymer.factory.runner import (
+            apphost_for,
+            sandbox_for,
+            work_deploys_once,
+            work_once,
+            work_previews_once,
+        )
 
         flask_app = current_app._get_current_object()
         sandbox = sandbox_for(flask_app)
@@ -98,14 +108,28 @@ def register_cli(app: Flask) -> None:
                 if not work_previews_once(flask_app):
                     time.sleep(interval)
 
+        def deploys_loop() -> None:
+            while True:
+                try:
+                    worked = work_deploys_once(flask_app)
+                except Exception:  # noqa: BLE001 - keep deploying after any one failure
+                    log.exception("The Factory deploy loop failed; trying again")
+                    worked = False
+                if not worked:
+                    time.sleep(interval)
+
         if not once:
-            # Live previews have a thread of their own, so they never wait for a build.
+            # Live previews and deploys have threads of their own, so they never wait for
+            # a build (or each other).
             threading.Thread(target=previews_loop, name="factory-previews", daemon=True).start()
+            threading.Thread(target=deploys_loop, name="factory-deploys", daemon=True).start()
         while True:
             heartbeat("factory-worker")
             worked = work_once(flask_app)
             if once and not worked:
                 while work_previews_once(flask_app):
+                    pass
+                while work_deploys_once(flask_app, raise_errors=True):
                     pass
                 return
             if not worked:
@@ -132,6 +156,16 @@ def register_cli(app: Flask) -> None:
 
         keep = days if days is not None else settings_for(current_app).audit_retention_days
         click.echo(f"Deleted {prune(keep)} audit event(s) older than {keep} days.")
+
+    @app.cli.command("deploy-rekey")
+    def deploy_rekey() -> None:
+        """Save Factory deploy keys again with the current secret (after rotating it, with
+        the old one in YMER_DEPLOY_SECRET_PREVIOUS)."""
+        from ymer.db import db_session
+        from ymer.factory.deploy.secrets import rekey
+
+        done, bad = rekey(db_session, settings_for(current_app))
+        click.echo(f"Saved {done} deploy keys again; {bad} could not be read.")
 
     @app.cli.command("factory-eval")
     @click.option("--ideas", "only", help="Comma-separated idea ids (default: all of them).")

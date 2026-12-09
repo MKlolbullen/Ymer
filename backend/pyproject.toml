@@ -22,6 +22,8 @@ dependencies = [
   "anthropic>=2.13",
   "markdown-it-py>=3.0",
   "prometheus-client>=0.21",
+  # One-step deploy to a server over SSH (ymer.factory.deploy.ssh).
+  "paramiko>=4.0",
 ]
 
 [project.optional-dependencies]

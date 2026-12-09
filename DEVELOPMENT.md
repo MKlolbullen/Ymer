@@ -800,6 +800,92 @@ proxy). Table `factory_previews` (migration 0024).
   (`YMER_TEST_IMAGE_NETWORK=host` where the internet is only reachable through a proxy on
   the machine).
 
+### One-step deploy
+
+Code: `ymer/factory/deploy/` (targets, the queue, `hosted.py`, `ssh.py`, `secrets.py`),
+`ymer/api/factory_deploy.py` (the API), `ymer/api/deployed.py` (the public proxy for
+hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migration 0028).
+
+- **What deploys**: a static web app (pack preview `static`), and a server app whose pack
+  ships a container with a port (packs v2 of `python-api` and `flask-react` today). Tools,
+  mobile and desktop apps are downloads; their releases say `deployable: false`.
+- **Target, set once per factory** (`PUT /deploy/target`, editor), behind the `Target`
+  interface (`deploy`, `retire`, `take_down`):
+  - `hosted`: this Ymer server serves the app at `<name>.YMER_DEPLOY_DOMAIN` (or
+    `YMER_FACTORY_DEPLOY_URL`, like `http://*.app.localhost:5000` in development). The
+    name is unique on the server. A static app is served from the release's files (no
+    container, so it works on every server). A server app runs on the app host
+    (`YMER_FACTORY_APPS=docker` only: Modal sandboxes cannot run for good) with
+    `--restart unless-stopped`, `YMER_FACTORY_DEPLOY_MEMORY`/`_CPUS` limits, a label
+    `ymer.deploy`, and a volume `ymer-deploy-<factory>-data` at `/data` that survives
+    deploys (`DATA_DIR` and `DATABASE_URL=sqlite:////data/app.db` are set; apps that keep
+    SQLite elsewhere lose data on redeploy). At most `YMER_FACTORY_DEPLOY_MAX` (20) server
+    apps per server. Deployed apps are public; the deploy domain must differ from the
+    preview domain, or hosting is off.
+  - `ssh`: a Linux server with Docker that the team or customer owns. Ymer makes an
+    Ed25519 key (or takes a pasted one without a passphrase), keeps it encrypted
+    (AES-GCM bound to the factory, key from `YMER_AI_CREDENTIAL_SECRET`, which
+    `ymerctl init` sets, or `YMER_SECRET_KEY`; `YMER_DEPLOY_SECRET_PREVIOUS` and `flask
+    deploy-rekey` carry keys across a rotation) and only ever shows its public half. The host key is pinned on the
+    first connection. Private, loopback and link-local server addresses are refused
+    unless `YMER_FACTORY_DEPLOY_SSH_ALLOW_PRIVATE=true`. `POST /deploy/check` connects and
+    asks Docker for its version.
+- **A deploy** (`POST /releases/<n>/deploy`, editor; or by itself when the customer
+  accepts a newer release in the portal and the target has `auto_on_accept`) queues a
+  `factory_deployments` row; the factory worker runs it in a thread of its own
+  (`YMER_FACTORY_RUN_INLINE`: a request thread). One deploy runs per factory; one more
+  may wait behind it (asking for another release replaces the waiting one; asking for
+  the same one again returns it). The checks run under a lock on the target row, so the
+  customer's "only if newer" and an editor's move of the target see each other.
+- **Going live**: hosted, the new container must answer HTTP below 500 on its health
+  path before the proxy switches to it, so a failure leaves the live release serving.
+  Over SSH there is one public port, so the switch is not seamless: `docker build -`
+  with the release as a tar on stdin (static apps get an nginx image), the running
+  container is stopped and kept aside as `<name>-previous`, the new one starts on the
+  target's public port and is asked for its health path through an SSH tunnel to the
+  server's own loopback (or with curl or wget on the server when it allows no tunnels).
+  Requests in between fail or reach the new release before it is checked. If anything
+  after the stop fails (including a timeout), the new container is removed and the
+  previous one started again, and the log says whether that worked. Images but the last
+  three are removed (a failure there does not fail the deploy). Commands time out after
+  `YMER_FACTORY_DEPLOY_TIMEOUT` (1200 s) at most; a watchdog closes the SSH connection
+  when Paramiko itself would wait longer.
+- **Data during a switch**: the new release mounts the same `/data` while it starts, so
+  its data changes must keep working for the release before it (add tables and columns;
+  rename or drop them in a later release), or a release that then fails leaves the live
+  one with data it cannot read.
+- **When things go wrong**: a worker runs a deploy only with the claim it got
+  (`deploy.Claim`: id and `claimed_at`) and checks it again, locked, before going live.
+  One that `fail_stale` gave up on never goes live later: a hosted container it started
+  is removed (by its own name), and over SSH the server is left alone for the next
+  deploy. A hosted container's name is saved, together with a place under
+  `YMER_FACTORY_DEPLOY_MAX` (counted under an advisory lock), before it starts, so a
+  failed or lost deploy's container is found and removed. Clean-ups that fail keep the
+  reason `cleaning up` and are retried by the worker. Over SSH, if anything from the
+  stop on fails, Ymer looks at what is on the server (over a new connection if the old
+  one was lost) and starts the release before again; a release left as
+  `<name>-previous` is put back before the next deploy; `-previous` is removed only once
+  the new release is recorded as live. The SSH host key is pinned as soon as the first
+  connection succeeds (only for the server that deploy reached), and the server's
+  address is resolved once and checked before connecting (no DNS rebinding to a private
+  address).
+- **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server, and
+  `-previous` there), cancels a queued deploy, and keeps the data volume. While a deploy
+  is running it answers 409: both would act on the same container. A page or workspace
+  with a deployed (or deploying) app with a container cannot be deleted until it is
+  taken down, since Ymer would forget how to reach it. Deploying an earlier release is the rollback.
+- **TLS**: `GET /api/factory-preview-host?domain=` also answers 200 for names with a live
+  hosted deploy, so the bundle's Caddy gets certificates for those only.
+- **Proxy**: a hosted server app gets the request path still percent-encoded, its query
+  and cookies untouched, and its public address as `Host` (so redirects it builds point
+  there). Hosting is off when `YMER_COOKIE_DOMAIN` covers the deploy domain (Ymer's
+  session cookies would reach the apps), and Ymer's own address is never a hosted name. A static app's directory without a slash (`/docs`) is
+  redirected to `/docs/`, so relative links work.
+- **Tests**: `tests/test_factory_deploy.py` (a stand-in app host, a fake SSH server and
+  the proxy). Live: `YMER_TEST_SSH_DEPLOY=user@host:port` with
+  `YMER_TEST_SSH_KEY_FILE` runs `tests/test_factory_deploy.py -m live` against a real
+  server with Docker.
+
 ### Stage F5: iterating on a built app
 
 Migration `0012` adds `factory_changes` (change requests, numbered per factory, with
@@ -1088,12 +1174,38 @@ git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
 ```
 
 Before a release, an administrator must protect `v*` tags from updates and deletion;
-see [release provenance](docs/engineering/release-provenance.md). To rerun a release
-manually, dispatch **Release** on the exact existing tagged commit and enter that tag:
+see [release provenance](docs/engineering/release-provenance.md).
+
+To create the release from the accepted default-branch commit, open **Actions → Release →
+Run workflow**, select the default branch, choose **draft** mode and leave **tag** blank:
 
 ```sh
-gh workflow run release.yml --ref v0.1.0-beta.2 -f tag=v0.1.0-beta.2
+gh workflow run release.yml --ref main -f mode=draft
 ```
+
+The launcher validates every version manifest, creates or reuses `v<VERSION>` only on that
+exact commit, then dispatches the full workflow on the tag. It never moves a conflicting
+tag or replaces an already published release. The launcher finishes before the separate
+tagged build; open the Release runs linked in its summary for the installer build and
+complete draft. A tag created with `GITHUB_TOKEN` does not trigger another push run, so
+the explicit dispatch is required. Release signing still runs on the protected tag ref.
+
+To rerun an existing release candidate, select that exact tag and enter it:
+
+```sh
+gh workflow run release.yml --ref v0.1.0-beta.2 -f mode=draft -f tag=v0.1.0-beta.2
+```
+
+To test a feature branch without creating a tag or release, explicitly select **build** mode:
+
+```sh
+gh workflow run release.yml --ref my-branch -f mode=build
+```
+
+PR runs are also build-only, even when they are green. Their downloads live under Actions
+artifacts, not Releases. The first job states this in its summary. Manual **draft** mode is
+the default; it prepares a release rather than silently doing another rehearsal. The
+private-repository **internal** option remains separate and requires its dedicated key.
 
 Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
 failed signing or publication jobs cannot reuse evidence from an earlier attempt.
@@ -1112,14 +1224,16 @@ builds everything in parallel:
 | iOS app (opt-in) | `desktop/` with `tauri ios build` on macOS: an `.ipa` and a zipped Simulator `.app` |
 | Source artifacts | backend wheel and sdist, frontend static files, collab and source tarballs |
 
-Every build job must succeed, the desktop builds on all three systems included. Last, the workflow creates a
+Every build job must succeed, the desktop builds on all three systems included. Evidence requires actual
+Windows setup EXE and MSI, Linux DEB/RPM/AppImage, and Android APK/AAB files—not just successful job names.
+Last, the workflow creates a
 **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
 "Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
 generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
 it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
 the release.
 
-**Push the matching tag, then review the draft.** `git tag` and `git push` as above start the workflow, which
+**Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
 creates a draft. An existing draft may be retried; an already published release is refused before image
 promotion and again before asset upload. Do not publish an empty release in the GitHub UI to create its tag.
 The tag must be `v` followed by exactly what `VERSION` holds on the tagged commit

@@ -76,6 +76,15 @@ export type PortalProject = {
   questions: PortalQuestion[];
   releases: PortalRelease[];
   can_request_changes: boolean;
+  /** Where the app is live, and a deploy going on (null before the first deploy). */
+  live: {
+    url: string | null;
+    release_number: number | null;
+    live_at: string | null;
+    /** A demo server recorded the deploy, but nothing runs at the address. */
+    simulated?: boolean;
+    deploying_release: number | null;
+  } | null;
   events: CustomerEvent[];
   submitted_at: string;
 };

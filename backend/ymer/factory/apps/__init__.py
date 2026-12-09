@@ -10,7 +10,8 @@ while. An :class:`AppHost` does that, separately from the sandbox:
 - ``run_once``: run a tool's image once with some arguments (``--help``) and return;
 - ``start`` / ``stop`` / ``alive`` / ``logs``: keep a server's image running with limits
   and a lifetime, and say where it answers (``upstream``, a base URL Ymer's preview proxy
-  forwards to).
+  forwards to). With ``deploy``, it is a hosted deploy instead
+  (``ymer.factory.deploy``): it has no lifetime, restarts by itself and keeps a volume.
 
 Backends (``YMER_FACTORY_APPS``; ``auto`` follows ``YMER_FACTORY_SANDBOX``):
 
@@ -62,6 +63,19 @@ class Limits:
     lifetime: int = 4 * 3600
 
 
+@dataclass
+class Deploy:
+    """What a deployed app gets that a preview does not."""
+
+    # A named volume mounted at /data, kept across deploys of the factory.
+    volume: str
+    env: dict[str, str] = field(default_factory=dict)
+
+
+# Where a deployed app's volume is mounted, and what it is told about it.
+DATA_DIR = "/data"
+
+
 class AppHost(Protocol):
     name: str
 
@@ -73,7 +87,19 @@ class AppHost(Protocol):
 
     def run_once(self, image: str, args: list[str], *, timeout: int) -> tuple[int, str]: ...
 
-    def start(self, image: str, *, name: str, port: int, limits: Limits) -> Started: ...
+    def start(
+        self,
+        image: str,
+        *,
+        name: str,
+        port: int,
+        limits: Limits,
+        deploy: Deploy | None = None,
+    ) -> Started:
+        """Start ``image``. With ``deploy`` it is a deployed app: it keeps running (and
+        starts again after a crash or a reboot) until :meth:`stop`, with a volume for its
+        data. Hosts that cannot keep an app running raise :class:`AppHostError`."""
+        ...
 
     def stop(self, handle: str) -> None: ...
 

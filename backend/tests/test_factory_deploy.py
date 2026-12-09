@@ -1,0 +1,917 @@
+# ruff: noqa: F811  (fixtures are imported from other test modules)
+"""One-step deploy: targets, the deploy proxy, SSH deploys and deploying on acceptance."""
+
+import io
+import tarfile
+import uuid
+from pathlib import Path
+
+import pytest
+
+import ymer.factory.deploy.ssh as ssh_module
+from tests.test_factory import _approved_brief, team  # noqa: F401 (fixture)
+from tests.test_factory_previews import EchoHost, _host_of, echo  # noqa: F401 (fixture)
+from tests.test_portal import _request, shop  # noqa: F401 (fixture)
+from ymer.db import db_session
+from ymer.factory import deploy
+from ymer.factory.apps import Started
+from ymer.factory.deploy import secrets
+from ymer.factory.deploy.hosted import HostedTarget
+from ymer.factory.deploy.ssh import SshTarget, names
+from ymer.factory.packs import get_pack
+from ymer.factory.runner import work_deploys_once, work_once
+from ymer.models import FactoryDeployment, FactoryDeployTarget
+
+DEPLOY_URL = "http://*.app.test"
+
+
+class DeployHost(EchoHost):
+    """The echo app host, which also takes deploys."""
+
+    def __init__(self, upstream: str, **kwargs) -> None:
+        super().__init__(upstream, **kwargs)
+        self.deploys: dict[str, object] = {}
+
+    def start(self, image, *, name, port, limits, deploy=None):
+        self.apps[name] = image
+        if deploy is not None:
+            self.deploys[name] = deploy
+        upstream = self.upstream if self.answers else "http://127.0.0.1:9"
+        return Started(handle=name, upstream=upstream)
+
+
+def _use(app, host=None, targets=None, **settings) -> None:
+    if host is not None:
+        app.extensions["ymer_factory_apphost"] = host
+    app.extensions.pop("ymer_factory_deploy_targets", None)
+    if targets is not None:
+        app.extensions["ymer_factory_deploy_targets"] = targets
+    app.extensions["ymer_settings"] = app.extensions["ymer_settings"].model_copy(
+        update={"factory_deploy_url": DEPLOY_URL, **settings}
+    )
+
+
+def _released(app, client, team, stack="python-api", count=1):
+    h = team.editor.headers
+    _approved_brief(client, team)
+    client.post(f"{team.url}/architecture", json={"stack": stack}, headers=h)
+    client.post(f"{team.url}/approve-plan", headers=h)
+    client.post(f"{team.url}/runs", headers=h)
+    work_once(app)
+    for number in range(count):
+        if number:  # another release needs other files
+            from ymer.models import FactoryFile
+
+            row = (
+                db_session.query(FactoryFile)
+                .filter_by(factory_id=uuid.UUID(team.factory["id"]))
+                .order_by(FactoryFile.path)
+                .first()
+            )
+            row.content += f"\n# v{number + 1}\n"
+            db_session.commit()
+            client.post(f"{team.url}/checks", headers=h)
+            work_once(app)
+        resp = client.post(f"{team.url}/releases", json={}, headers=h)
+        assert resp.status_code == 201, resp.get_json()
+
+
+# --- pure helpers ----------------------------------------------------------------------------
+
+
+def test_hosted_addresses_and_names(app):
+    settings = app.extensions["ymer_settings"].model_copy(
+        update={"factory_deploy_url": None, "deploy_domain": None, "cookie_domain": None}
+    )
+    assert deploy.hosted_pattern(settings) is None
+    on = settings.model_copy(update={"deploy_domain": "example.app"})
+    assert deploy.hosted_url(on, "shop") == "https://shop.example.app"
+    assert deploy.name_from_host(on, "shop.example.app") == "shop"
+    assert deploy.name_from_host(on, "SHOP.example.app:443") == "shop"
+    assert deploy.name_from_host(on, "a.b.example.app") is None
+    assert deploy.name_from_host(on, "example.app") is None
+    # Deployed apps are public and previews private: they never share a domain.
+    same = on.model_copy(update={"preview_domain": "example.app"})
+    assert deploy.hosted_pattern(same) is None
+    # Nor a domain Ymer's session cookies cover: they would reach every deployed app.
+    for cookie in ("example.app", ".example.app"):
+        assert deploy.hosted_pattern(on.model_copy(update={"cookie_domain": cookie})) is None
+    assert deploy.hosted_pattern(on.model_copy(update={"cookie_domain": "ymer.test"}))
+    # Ymer's own address is never taken for a deployed app.
+    own = on.model_copy(update={"cors_origins": ["https://shop.example.app"]})
+    assert deploy.name_from_host(own, "shop.example.app") is None
+    # A public URL is kept as given (its path and query may matter).
+    assert deploy.check_public_url("https://a.test/open?next=/docs/") == (
+        "https://a.test/open?next=/docs/"
+    )
+    assert deploy.check_name(" My-Shop ".lower()) == "my-shop"
+    for bad in ("ab", "-shop", "shop-", "my--shop", "www", "api", "a" * 43, "shöp"):
+        with pytest.raises(ValueError):
+            deploy.check_name(bad)
+    fid = uuid.uuid4()
+    name = deploy.suggest_name("Bike Repair Shop!", fid)
+    assert name == f"bike-repair-shop-{fid.hex[:6]}" and deploy.check_name(name) == name
+    assert deploy.suggest_name("", fid) == f"app-{fid.hex[:8]}"
+
+
+def test_ssh_hosts_users_and_addresses(app):
+    settings = app.extensions["ymer_settings"]
+    assert deploy.check_ssh_host("8.8.8.8", settings) == "8.8.8.8"
+    for private in ("127.0.0.1", "10.0.0.5", "192.168.1.2", "169.254.169.254", "::1", "0.0.0.0"):
+        with pytest.raises(ValueError, match="private or local"):
+            deploy.check_ssh_host(private, settings)
+    with pytest.raises(ValueError):
+        deploy.check_ssh_host("bad host;rm -rf", settings)
+    allowed = settings.model_copy(update={"factory_deploy_ssh_allow_private": True})
+    assert deploy.check_ssh_host("127.0.0.1", allowed) == "127.0.0.1"
+    assert deploy.check_ssh_user("deploy") == "deploy"
+    for bad in ("", "root;id", "a b", "-x"):
+        with pytest.raises(ValueError):
+            deploy.check_ssh_user(bad)
+    assert deploy.check_public_url("https://shop.example.com/") == "https://shop.example.com"
+    for bad in ("ftp://x", "https://user:pw@x.com", "x.com"):
+        with pytest.raises(ValueError):
+            deploy.check_public_url(bad)
+
+
+def test_which_apps_deploy():
+    assert deploy.mode_for(get_pack("static-web"), {"index.html": ""}) == "static"
+    assert deploy.mode_for(get_pack("static-web"), {"app.js": ""}) is None
+    assert deploy.mode_for(get_pack("python-api"), {}) == "container"
+    assert deploy.mode_for(get_pack("flask-react"), {}) == "container"
+    assert deploy.mode_for(get_pack("python-cli"), {}) is None  # a tool: --help only
+    assert deploy.mode_for(get_pack("expo-mobile"), {}) is None
+
+
+def test_deploy_keys_are_made_kept_encrypted_and_never_shown(app):
+    settings = app.extensions["ymer_settings"]
+    private = secrets.generate()
+    assert private.startswith("-----BEGIN OPENSSH PRIVATE KEY-----")
+    line = secrets.public_line(private, "c")
+    assert line.startswith("ssh-ed25519 ") and line.endswith(" c")
+    fid = uuid.uuid4()
+    blob = secrets.encrypt(settings, fid, private)
+    assert private.encode() not in blob
+    target = FactoryDeployTarget(factory_id=fid, kind="ssh", ssh_key_encrypted=blob)
+    assert secrets.decrypt(settings, target) == private
+    other = FactoryDeployTarget(factory_id=uuid.uuid4(), kind="ssh", ssh_key_encrypted=blob)
+    with pytest.raises(deploy.DeployError):
+        secrets.decrypt(settings, other)  # bound to its factory
+    with pytest.raises(ValueError):
+        secrets.load("not a key")
+
+
+# --- hosted ----------------------------------------------------------------------------------
+
+
+def test_a_static_app_is_hosted_from_its_files(app, client, team):
+    _use(app)
+    _released(app, client, team, stack="static-web")
+    h = team.editor.headers
+    state = client.get(f"{team.url}/deploy", headers=team.viewer.headers).get_json()
+    assert state["target"] is None and state["hosted"]["available"]
+    assert state["hosted"]["suffix"] == ".app.test"
+    name = state["hosted"]["suggested_name"]
+
+    # Viewers cannot choose the target or deploy.
+    body = {"kind": "hosted", "name": name}
+    assert (
+        client.put(f"{team.url}/deploy/target", json=body, headers=team.viewer.headers).status_code
+        == 403
+    )
+    assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 409  # no target
+    bad = client.put(f"{team.url}/deploy/target", json={"kind": "hosted", "name": "www"}, headers=h)
+    assert bad.status_code == 422
+    state = client.put(f"{team.url}/deploy/target", json=body, headers=h).get_json()
+    assert (
+        state["target"]["url"] == f"http://{name}.app.test" and state["target"]["problem"] is None
+    )
+    assert (
+        client.post(f"{team.url}/releases/1/deploy", headers=team.viewer.headers).status_code == 403
+    )
+
+    resp = client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert resp.status_code == 202 and resp.get_json()["deploying"]["status"] == "queued"
+    again = client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert (
+        again.status_code == 200
+        and again.get_json()["deploying"]["id"] == resp.get_json()["deploying"]["id"]
+    )
+    base = f"http://{name}.app.test"
+    visitor = app.test_client()
+    assert visitor.get("/", base_url=base).status_code == 404  # not live yet
+    assert work_deploys_once(app) is True
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["status"] == "live" and state["live"]["static"]
+    assert state["live"]["url"] == base and state["deploying"] is None
+
+    page = visitor.get("/", base_url=base)
+    assert page.status_code == 200 and page.mimetype == "text/html"
+    assert "X-Robots-Tag" not in page.headers  # public, unlike previews
+    assert visitor.get("/some/route", base_url=base).data == page.data  # client-side routes
+    assert visitor.get("/missing.js", base_url=base).status_code == 404
+    assert visitor.post("/", base_url=base).status_code == 405
+    assert visitor.get("/../../etc/passwd", base_url=base).data == page.data
+    # A folder with its own index.html is redirected to its slash form, so its relative
+    # links resolve inside it.
+    from ymer.models import FactoryRelease
+
+    release = db_session.get(FactoryRelease, db_session.query(FactoryDeployment).one().release_id)
+    release.files = {**release.files, "docs/index.html": "<p>docs</p>"}
+    db_session.commit()
+    moved = visitor.get("/docs?a=1", base_url=base)
+    assert moved.status_code == 301 and moved.headers["Location"].endswith("/docs/?a=1")
+    assert visitor.get("/docs/", base_url=base).data == b"<p>docs</p>"
+
+    # Caddy's on-demand TLS gets certificates for live names only.
+    ask = "/api/factory-preview-host?domain="
+    assert client.get(f"{ask}{name}.app.test").status_code == 200
+    assert client.get(f"{ask}other-name.app.test").status_code == 404
+
+    # The address cannot move while the app is live; another factory cannot take it.
+    moved = client.put(
+        f"{team.url}/deploy/target", json={"kind": "hosted", "name": "elsewhere"}, headers=h
+    )
+    assert moved.status_code == 409
+    # Taking it down.
+    down = client.delete(f"{team.url}/deploy", headers=h).get_json()
+    assert down["live"] is None and down["history"][0]["status"] == "stopped"
+    assert visitor.get("/", base_url=base).status_code == 404
+    assert client.get(f"{ask}{name}.app.test").status_code == 404
+
+
+def test_a_server_app_is_hosted_in_its_container(app, client, team, echo, monkeypatch):
+    host = DeployHost(echo)
+    _use(app, host)
+    _released(app, client, team, count=2)
+    h = team.editor.headers
+    client.put(
+        f"{team.url}/deploy/target", json={"kind": "hosted", "name": "orders-api"}, headers=h
+    )
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    built = list(host.builds)
+    work_deploys_once(app)
+    assert host.builds == built  # reused the image the container check built
+    first = db_session.query(FactoryDeployment).one()
+    assert first.status == "live" and first.upstream == echo and first.handle in host.deploys
+    sent = host.deploys[first.handle]
+    assert sent.volume.startswith("ymer-deploy-") and sent.env["DATA_DIR"] == "/data"
+
+    base = "http://orders-api.app.test"
+    visitor = app.test_client()  # no token, no cookie: deployed apps are public
+    data = visitor.get("/docs?x=1", base_url=base).get_json()
+    assert data["path"] == "/docs?x=1" and data["forwarded_host"] == "orders-api.app.test"
+    assert visitor.post("/api/items", json={"a": 1}, base_url=base).get_json()["body"] == '{"a": 1}'
+    # The app's own path encoding, query and cookies reach it as they came.
+    data = visitor.get("/files/a%20b%2Fc?ymer_preview_token=order-1", base_url=base).get_json()
+    assert data["path"] == "/files/a%20b%2Fc?ymer_preview_token=order-1"
+    visitor.set_cookie("ymer_preview", "app-owned", domain="orders-api.app.test")
+    assert "ymer_preview=app-owned" in visitor.get("/", base_url=base).get_json()["cookie"]
+
+    # Release 2 replaces it once it answers; the old container is removed.
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["release_number"] == 2
+    assert [r["status"] for r in state["history"]] == ["live", "replaced"]
+    assert first.handle in host.stopped
+
+    # A release that does not answer leaves the live one alone.
+    host.answers = False
+    monkeypatch.setattr(
+        "ymer.factory.deploy.hosted.wait_http", lambda *a, **k: (False, "no answer")
+    )
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["release_number"] == 2
+    assert state["history"][0]["status"] == "failed"
+    assert "stays live" in state["history"][0]["error"]
+
+
+def test_hosting_needs_an_address_and_containers(app, client, team, echo):
+    _use(app, DeployHost(echo), factory_deploy_url=None, deploy_domain=None)
+    _released(app, client, team)
+    h = team.editor.headers
+    client.put(f"{team.url}/deploy/target", json={"kind": "hosted", "name": "shop-one"}, headers=h)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert not state["hosted"]["available"] and "YMER_DEPLOY_DOMAIN" in state["target"]["problem"]
+    assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 409
+
+    # Without app containers, a server app cannot be hosted (a static one could).
+    _use(app, None, factory_apps="off")
+    app.extensions["ymer_factory_apphost"] = None
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    failed = client.get(f"{team.url}/deploy", headers=h).get_json()["history"][0]
+    assert failed["status"] == "failed" and "SSH" in failed["error"]
+
+
+def test_a_tool_is_not_deployed(app, client, team):
+    _use(app)
+    _released(app, client, team, stack="python-cli")
+    h = team.editor.headers
+    client.put(f"{team.url}/deploy/target", json={"kind": "hosted", "name": "my-tool"}, headers=h)
+    resp = client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert resp.status_code == 409 and "not deployed" in resp.get_json()["message"]
+
+
+# --- SSH -------------------------------------------------------------------------------------
+
+
+class FakeRemote:
+    host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeHostKey"
+
+    def __init__(self, server: "FakeServer") -> None:
+        self.server = server
+
+    def run(self, command, *, stdin=None, timeout=120):
+        self.server.commands.append(command)
+        if stdin is not None:
+            self.server.uploads.append(stdin)
+        return self.server.answer(command)
+
+    def http_status(self, port, path, *, timeout=10):
+        self.server.asked.append((port, path))
+        return self.server.status
+
+    def close(self):
+        self.server.closed += 1
+
+
+class FakeClock:
+    """Time that moves only when someone sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeServer:
+    """A Docker host that keeps track of its containers by name and whether they run."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+        self.uploads: list[bytes] = []
+        self.asked: list[tuple[int, str]] = []
+        self.closed = 0
+        self.status: int | None = 200
+        self.containers: dict[str, bool] = {}  # name -> running
+        self.build_fails = False
+
+    @property
+    def running(self) -> bool:
+        return any(self.containers.values())
+
+    def answer(self, command: str) -> tuple[int, str]:
+        words = command.split()
+        if command.startswith("docker version"):
+            return 0, "27.3.1\n"
+        if command.startswith("docker build"):
+            return (1, "npm ERR!") if self.build_fails else (0, "Successfully built")
+        if command.startswith("docker container inspect"):
+            return (0, "[]") if words[-1] in self.containers else (1, "No such container")
+        if command.startswith("docker run"):
+            name = words[words.index("--name") + 1]
+            if name in self.containers:
+                return 125, "Conflict. The container name is already in use"
+            self.containers[name] = True
+            return 0, "abc123"
+        if command.startswith("docker inspect"):
+            return 0, "true\n" if self.containers.get(words[-1]) else "false\n"
+        if command.startswith("docker rm -f"):
+            self.containers.pop(words[-1], None)
+            return 0, ""
+        if command.startswith("docker stop"):
+            if words[-1] not in self.containers:
+                return 1, "No such container"
+            self.containers[words[-1]] = False
+            return 0, ""
+        if command.startswith("docker rename"):
+            old, new = words[-2], words[-1]
+            if old not in self.containers or new in self.containers:
+                return 1, "Error response from daemon: rename failed"
+            self.containers[new] = self.containers.pop(old)
+            return 0, ""
+        if command.startswith("docker start"):
+            if words[-1] not in self.containers:
+                return 1, "No such container"
+            self.containers[words[-1]] = True
+            return 0, ""
+        if command.startswith("docker image ls"):
+            return 0, ""
+        return 0, ""
+
+    def connect(self, target, settings):
+        return FakeRemote(self)
+
+
+def _ssh(app, server: FakeServer):
+    def targets(kind):
+        settings = app.extensions["ymer_settings"]
+        if kind == "ssh":
+            return SshTarget(settings, connect=server.connect)
+        return HostedTarget(app.extensions.get("ymer_factory_apphost"), settings)
+
+    _use(app, targets=targets)
+
+
+def test_deploying_to_a_server_over_ssh(app, client, team, monkeypatch):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    h = team.editor.headers
+    body = {"kind": "ssh", "host": "10.1.2.3", "user": "deploy", "public_port": 8081}
+    refused = client.put(f"{team.url}/deploy/target", json=body, headers=h)
+    assert refused.status_code == 422 and "private" in refused.get_json()["message"]
+    body["host"] = "8.8.8.8"
+    state = client.put(f"{team.url}/deploy/target", json=body, headers=h).get_json()
+    target = state["target"]
+    # Ymer made a key: only its public half comes back.
+    assert target["has_key"] and target["public_key"].startswith("ssh-ed25519 ")
+    assert "PRIVATE" not in str(state) and target["url"] == "http://8.8.8.8:8081"
+    assert target["host_key"] is None
+
+    check = client.post(f"{team.url}/deploy/check", headers=h).get_json()
+    assert check["ok"] and "27.3.1" in check["message"] and check["host_key_matches"]
+
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["status"] == "live", state["history"][0]
+    assert state["live"]["url"] == "http://8.8.8.8:8081"
+    assert state["target"]["host_key"] == FakeRemote.host_key  # pinned on first use
+    container, repo, volume = names(
+        db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+    )
+    build = next(c for c in server.commands if c.startswith("docker build"))
+    assert f"-t {repo}:r1-" in build and build.endswith(" -")
+    with tarfile.open(fileobj=io.BytesIO(server.uploads[0])) as tar:
+        sent = set(tar.getnames())
+    assert "Dockerfile" in sent and "app/main.py" in sent  # the app plus what it ships
+    run = next(c for c in server.commands if c.startswith("docker run"))
+    assert f"--name {container}" in run and "--restart unless-stopped" in run
+    assert "--publish 8081:8000" in run and f"--volume {volume}:/data" in run
+    assert server.asked[-1] == (8081, "/docs") and server.closed >= 2
+
+    # A second release keeps the first aside, and removes it once the new one answers.
+    server.commands.clear()
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    assert f"docker rename {container} {container}-previous" in server.commands
+    renamed = server.commands.index(f"docker rename {container} {container}-previous")
+    assert f"docker rm -f {container}-previous" in server.commands[renamed + 1 :]
+    assert client.get(f"{team.url}/deploy", headers=h).get_json()["live"]["release_number"] == 2
+
+    # One that does not answer is removed, and the one before it starts again.
+    server.commands.clear()
+    server.status = 503
+    monkeypatch.setattr(ssh_module, "time", FakeClock())
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["release_number"] == 2
+    assert state["history"][0]["status"] == "failed"
+    assert f"docker rename {container}-previous {container}" in server.commands
+    assert f"docker start {container}" in server.commands
+
+    # Taking it down removes the container on the server (its data volume stays).
+    server.commands.clear()
+    client.delete(f"{team.url}/deploy", headers=h)
+    assert server.commands == [f"docker rm -f {container}", f"docker rm -f {container}-previous"]
+
+
+def test_ssh_failures_say_what_to_do(app, client, team):
+    server = FakeServer()
+    server.build_fails = True
+    _ssh(app, server)
+    _released(app, client, team)
+    h = team.editor.headers
+    body = {"kind": "ssh", "host": "8.8.8.8", "user": "deploy"}
+    client.put(f"{team.url}/deploy/target", json=body, headers=h)
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    failed = client.get(f"{team.url}/deploy", headers=h).get_json()["history"][0]
+    assert failed["status"] == "failed" and "did not build" in failed["error"]
+    assert "npm ERR!" in failed["log"]
+    assert not any(c.startswith("docker run") for c in server.commands)
+
+    # A pasted key is checked, and a passphrase-protected or broken one refused.
+    bad = client.put(
+        f"{team.url}/deploy/target", json=body | {"private_key": "-----BEGIN junk"}, headers=h
+    )
+    assert bad.status_code == 422
+    good = secrets.generate()
+    state = client.put(
+        f"{team.url}/deploy/target", json=body | {"private_key": good}, headers=h
+    ).get_json()
+    assert state["target"]["public_key"].split()[:2] == secrets.public_line(good).split()[:2]
+    # Forgetting the pinned host key.
+    target = db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+    target.ssh_host_key = "ssh-ed25519 AAAA"
+    db_session.commit()
+    state = client.put(
+        f"{team.url}/deploy/target", json=body | {"forget_host_key": True}, headers=h
+    ).get_json()
+    assert state["target"]["host_key"] is None
+
+
+def _ssh_target(client, team, **more):
+    body = {"kind": "ssh", "host": "8.8.8.8", "user": "deploy", **more}
+    resp = client.put(f"{team.url}/deploy/target", json=body, headers=team.editor.headers)
+    assert resp.status_code == 200, resp.get_json()
+    return db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+
+
+def test_the_host_key_is_pinned_even_when_the_deploy_fails(app, client, team):
+    server = FakeServer()
+    server.build_fails = True
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    target = db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+    assert target.ssh_host_key == FakeRemote.host_key
+
+
+class BrokenServer(FakeServer):
+    """A server where, once armed, one command times out (raises) or fails."""
+
+    def __init__(self, raises: str = "", fails: str = "") -> None:
+        super().__init__()
+        self.raises, self.fails, self.armed = raises, fails, False
+
+    def answer(self, command):
+        if self.armed and self.raises and command.startswith(self.raises):
+            raise deploy.DeployError("A command on the server took longer than 120s.")
+        if self.armed and self.fails and command.startswith(self.fails):
+            return 1, "port is already allocated"
+        return super().answer(command)
+
+
+def _live_then_armed(app, client, team, server):
+    """Release 1 live on the server, then the server armed for the second deploy."""
+    _ssh(app, server)
+    _released(app, client, team)
+    container, _repo, _volume = names(_ssh_target(client, team))
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    server.armed = True
+    server.commands.clear()
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    rows = db_session.query(FactoryDeployment).order_by(FactoryDeployment.created_at).all()
+    return container, rows
+
+
+def test_ssh_brings_the_previous_release_back_when_cutover_raises(app, client, team):
+    server = BrokenServer(raises="docker run")
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "running again" in second.error
+    assert first.status == "live"
+    assert server.containers == {container: True}
+
+
+def test_ssh_brings_it_back_when_the_stop_itself_fails(app, client, team):
+    server = BrokenServer(raises="docker rename")
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "running again" in second.error
+    assert server.containers == {container: True}
+
+
+def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    container, (_first, second) = _live_then_armed(app, client, team, server)
+    assert "failed" in second.error and f"kept on the server as {container}" in second.error
+    assert server.containers == {container: False}
+
+
+def test_ssh_puts_a_release_left_aside_back_before_the_next_deploy(app, client, team):
+    server = BrokenServer()
+    container, _rows = _live_then_armed(app, client, team, server)
+    # As if a deploy died between setting the old release aside and starting the new.
+    server.containers = {f"{container}-previous": False}
+    server.commands.clear()
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    assert f"docker rename {container}-previous {container}" in server.commands
+    assert server.containers == {container: True}
+
+
+def test_ssh_without_tunnels_asks_with_curl_on_the_server(app, client, team, monkeypatch):
+    class NoTunnels(FakeServer):
+        probe = "200"
+
+        def answer(self, command):
+            if command.startswith("if command -v curl"):
+                return 0, self.probe
+            return super().answer(command)
+
+    server = NoTunnels()
+
+    def refuse(self, port, path, *, timeout=10):
+        raise deploy.DeployError("no tunnels")
+
+    monkeypatch.setattr(FakeRemote, "http_status", refuse)
+    monkeypatch.setattr(ssh_module, "time", FakeClock())
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    assert client.get(f"{team.url}/deploy", headers=h).get_json()["live"]["release_number"] == 1
+
+    # A server with neither curl nor wget cannot vouch for the app: it is not promoted.
+    server.probe = "no-client"
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["live"]["release_number"] == 1
+    assert "AllowTcpForwarding" in state["history"][0]["log"] + state["history"][0]["error"]
+
+
+def test_deploys_wait_their_turn_and_take_down_waits_for_a_running_one(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    first = client.post(f"{team.url}/releases/1/deploy", headers=h).get_json()["deploying"]
+    # Another release while one is queued takes its place.
+    second = client.post(f"{team.url}/releases/2/deploy", headers=h)
+    assert second.status_code == 202 and second.get_json()["deploying"]["id"] == first["id"]
+    assert second.get_json()["deploying"]["release_number"] == 2
+    # Once one runs, another waits behind it and is not claimed meanwhile.
+    held = deploy.claim_next(db_session)
+    behind = client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert behind.status_code == 202
+    assert behind.get_json()["deploying"]["id"] != str(held.deployment_id)
+    assert deploy.claim_next(db_session) is None
+    # Only the worker holding the claim runs it.
+    from ymer.factory.runner import deploy_targets_for
+
+    targets = deploy_targets_for(app)
+    settings = app.extensions["ymer_settings"]
+    deploy.execute(db_session, held.deployment_id, targets, settings)  # not claimable
+    assert not server.commands
+
+    # Taking the app down waits for the running deploy (both would act on one container).
+    refused = client.delete(f"{team.url}/deploy", headers=h)
+    assert refused.status_code == 409 and "running" in refused.get_json()["message"]
+    deploy.execute(db_session, held, targets, settings)
+    statuses = {r.status for r in db_session.query(FactoryDeployment).all()}
+    assert statuses == {"live", "queued"}
+    # Then it takes the app down and cancels the one waiting.
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+    assert {r.status for r in db_session.query(FactoryDeployment).all()} == {"stopped"}
+    assert not server.running
+
+
+def test_a_deploy_given_up_on_does_not_go_live_later(app, client, team):
+    from ymer.factory.runner import deploy_targets_for
+
+    class GivenUpMeanwhile(FakeServer):
+        def answer(self, command):
+            if command.startswith("docker build"):
+                row = db_session.get(FactoryDeployment, held.deployment_id)
+                row.status, row.stop_reason = "failed", "worker lost"
+                db_session.commit()
+            return super().answer(command)
+
+    server = GivenUpMeanwhile()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    held = deploy.claim_next(db_session)
+    deploy.execute(db_session, held, deploy_targets_for(app), app.extensions["ymer_settings"])
+    row = db_session.get(FactoryDeployment, held.deployment_id)
+    assert row.status == "failed" and "given up on" in row.log
+
+
+def test_a_factory_with_a_running_app_cannot_be_deleted(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    page_url = f"{team.base}/pages/{team.factory['id']}"
+    refused = client.delete(page_url, headers=team.owner.headers)
+    assert refused.status_code == 409 and "Take it down" in refused.get_json()["message"]
+    assert client.delete(team.base, headers=team.owner.headers).status_code == 409
+    client.delete(f"{team.url}/deploy", headers=h)
+    assert client.delete(page_url, headers=team.owner.headers).status_code == 204
+
+
+def test_the_public_port_cannot_change_under_a_live_app(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team, public_port=8080)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    body = {"kind": "ssh", "host": "8.8.8.8", "user": "deploy", "public_port": 8081}
+    assert client.put(f"{team.url}/deploy/target", json=body, headers=h).status_code == 409
+
+
+def test_deploy_keys_survive_a_secret_rotation(app, client, team):
+    settings = app.extensions["ymer_settings"].model_copy(
+        update={"ai_credential_secret": None, "secret_key": "a" * 40}
+    )
+    target = FactoryDeployTarget(factory_id=uuid.UUID(team.factory["id"]), kind="ssh")
+    key = secrets.generate()
+    target.ssh_key_encrypted = secrets.encrypt(settings, target.factory_id, key)
+    db_session.add(target)
+    db_session.commit()
+    rotated = settings.model_copy(update={"secret_key": "b" * 40})
+    with pytest.raises(deploy.DeployError, match="YMER_DEPLOY_SECRET_PREVIOUS"):
+        secrets.decrypt(rotated, target)
+    carried = rotated.model_copy(update={"deploy_secret_previous": "a" * 40})
+    before = target.ssh_key_encrypted
+    assert secrets.decrypt(carried, target) == key
+    assert target.ssh_key_encrypted == before  # reading never rewrites it
+    assert secrets.rekey(db_session, carried) == (1, 0)
+    db_session.expire_all()
+    target = db_session.get(FactoryDeployTarget, target.factory_id)
+    assert secrets.decrypt(rotated, target) == key  # saved with the new secret
+    assert secrets.rekey(db_session, carried) == (0, 0)
+
+
+# --- the customer accepts ----------------------------------------------------------------------
+
+
+def test_accepting_a_release_deploys_it(app, client, shop):
+    _use(app)
+    portal, factory = _request(client, shop)
+    h = shop.editor.headers
+    client.post(f"{factory}/customer/accept", headers=h)
+    client.patch(f"{factory}/customer", json={"require_signoff": False}, headers=h)
+    data = client.post(f"{factory}/brief", headers=h).get_json()["factory"]
+    for q in data["questions"]:
+        client.patch(f"{factory}/questions/{q['id']}", json={"status": "dismissed"}, headers=h)
+    client.post(f"{factory}/approve", headers=h)
+    client.post(f"{factory}/architecture", json={"stack": "static-web"}, headers=h)
+    client.post(f"{factory}/approve-plan", headers=h)
+    client.post(f"{factory}/runs", headers=h)
+    work_once(app)
+    client.post(f"{factory}/releases", json={}, headers=h)
+    assert client.get(portal).get_json()["project"]["live"] is None
+
+    target = {"kind": "hosted", "name": "acme-shop", "auto_on_accept": True}
+    assert client.put(f"{factory}/deploy/target", json=target, headers=h).status_code == 200
+    project = client.post(f"{portal}/releases/1/accept", json={}).get_json()["project"]
+    assert project["live"]["deploying_release"] == 1 and project["live"]["url"] is None
+    work_deploys_once(app)
+    live = client.get(portal).get_json()["project"]["live"]
+    assert live["url"] == "http://acme-shop.app.test" and live["release_number"] == 1
+    row = db_session.query(FactoryDeployment).one()
+    assert row.customer_id is not None and row.started_by_id is None
+    state = client.get(f"{factory}/deploy", headers=h).get_json()
+    assert state["live"]["by_customer"]
+    # Accepting it again does not deploy it again.
+    client.post(f"{portal}/releases/1/accept", json={})
+    assert db_session.query(FactoryDeployment).count() == 1
+
+
+# --- for real: Docker on this machine, and a server over SSH ---------------------------------
+
+
+def _docker_or_skip():
+    import shutil
+    import subprocess
+
+    if shutil.which("docker") is None:
+        pytest.skip("Docker is not installed")
+    if subprocess.run(["docker", "info"], capture_output=True, check=False).returncode != 0:
+        pytest.skip("The Docker daemon is not running")
+
+
+@pytest.mark.live
+def test_live_a_server_app_is_hosted_in_docker(app, client, team):
+    """Builds the FastAPI release's own image, runs it as a deployed app and opens it through
+    the deploy proxy; then replaces it with release 2 and takes it down."""
+    import os
+    import subprocess
+
+    from ymer.factory.apps.docker import DockerAppHost
+
+    _docker_or_skip()
+    network = os.environ.get("YMER_TEST_IMAGE_NETWORK", "default")
+    host = DockerAppHost(build_network=network)
+    _use(app, host, factory_image_network=network)
+    _released(app, client, team, count=2)
+    try:
+        h = team.editor.headers
+        client.put(
+            f"{team.url}/deploy/target", json={"kind": "hosted", "name": "live-api"}, headers=h
+        )
+        client.post(f"{team.url}/releases/1/deploy", headers=h)
+        assert work_deploys_once(app) is True
+        state = client.get(f"{team.url}/deploy", headers=h).get_json()
+        assert state["live"] and state["live"]["status"] == "live", state["history"][0]
+        first = db_session.query(FactoryDeployment).filter_by(status="live").one()
+        base = "http://live-api.app.test"
+        docs = app.test_client().get("/docs", base_url=base)
+        assert docs.status_code == 200 and b"swagger" in docs.data.lower()
+
+        def inspect(name: str, fmt: str) -> str:
+            return subprocess.run(
+                ["docker", "inspect", "--format", fmt, name], capture_output=True, text=True
+            ).stdout.strip()
+
+        assert inspect(first.handle, "{{.HostConfig.RestartPolicy.Name}}") == "unless-stopped"
+        assert "/data" in inspect(first.handle, "{{range .Mounts}}{{.Destination}}{{end}}")
+
+        client.post(f"{team.url}/releases/2/deploy", headers=h)
+        assert work_deploys_once(app) is True
+        state = client.get(f"{team.url}/deploy", headers=h).get_json()
+        assert state["live"]["release_number"] == 2, state["history"][0]
+        assert inspect(first.handle, "{{.State.Running}}") == ""  # removed
+        assert app.test_client().get("/docs", base_url=base).status_code == 200
+
+        second = db_session.query(FactoryDeployment).filter_by(status="live").one()
+        client.delete(f"{team.url}/deploy", headers=h)
+        assert inspect(second.handle, "{{.State.Running}}") == ""
+        assert app.test_client().get("/docs", base_url=base).status_code == 404
+    finally:
+        # Also when an assertion failed: no restartable container or volume is left.
+        names_left = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", "name=ymer-deploy-live-api-"],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        if names_left:
+            subprocess.run(["docker", "rm", "-f", *names_left], capture_output=True)
+        factory_hex = uuid.UUID(team.factory["id"]).hex[:12]
+        subprocess.run(
+            ["docker", "volume", "rm", "-f", f"ymer-deploy-{factory_hex}-data"],
+            capture_output=True,
+        )
+
+
+@pytest.mark.live
+def test_live_deploy_to_a_server_over_ssh(app, client, team):
+    """YMER_TEST_SSH_DEPLOY=user@host:port and YMER_TEST_SSH_KEY_FILE: a server with Docker
+    that accepts that key. Deploys a static app twice (the second replaces the first),
+    checks it answers on the server, then takes it down."""
+    import os
+    import subprocess
+    import urllib.request
+
+    where = os.environ.get("YMER_TEST_SSH_DEPLOY")
+    key_file = os.environ.get("YMER_TEST_SSH_KEY_FILE")
+    if not where or not key_file:
+        pytest.skip("Set YMER_TEST_SSH_DEPLOY and YMER_TEST_SSH_KEY_FILE")
+    user, _, rest = where.partition("@")
+    host, _, port = rest.partition(":")
+    _use(app, factory_deploy_ssh_allow_private=True)
+    _released(app, client, team, stack="static-web", count=2)
+    h = team.editor.headers
+    public_port = int(os.environ.get("YMER_TEST_SSH_PUBLIC_PORT", "18080"))
+    body = {
+        "kind": "ssh",
+        "host": host,
+        "port": int(port or 22),
+        "user": user,
+        "public_port": public_port,
+        "private_key": Path(key_file).read_text(),
+    }
+    resp = client.put(f"{team.url}/deploy/target", json=body, headers=h)
+    assert resp.status_code == 200, resp.get_json()
+    check = client.post(f"{team.url}/deploy/check", headers=h).get_json()
+    assert check["ok"], check
+
+    target = db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+    container, _repo, volume = names(target)
+    try:
+        for number in (1, 2):
+            client.post(f"{team.url}/releases/{number}/deploy", headers=h)
+            assert work_deploys_once(app) is True
+            state = client.get(f"{team.url}/deploy", headers=h).get_json()
+            assert state["live"] and state["live"]["release_number"] == number, state["history"][0]
+        assert state["target"]["host_key"]  # pinned on the first deploy
+        assert "answered 200" in state["history"][0]["log"]
+        if host in ("127.0.0.1", "localhost"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{public_port}/") as page:
+                assert page.status == 200 and b"<" in page.read()
+        assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+        if host in ("127.0.0.1", "localhost"):
+            gone = subprocess.run(["docker", "inspect", container], capture_output=True)
+            assert gone.returncode != 0
+    finally:
+        if host in ("127.0.0.1", "localhost"):
+            # Also when an assertion failed: free the public port for the next run.
+            subprocess.run(
+                ["docker", "rm", "-f", container, f"{container}-previous"], capture_output=True
+            )
+            subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)
