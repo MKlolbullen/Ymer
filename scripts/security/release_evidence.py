@@ -19,7 +19,8 @@ ARCHES = ("amd64", "arm64")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SHA = re.compile(r"[0-9a-f]{40}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+ -]{0,254}")
-REQUIRED = {"dist-core", "dist-server", "dist-windows", "dist-android"}
+REQUIRED = {"dist-core", "dist-server", "dist-windows", "dist-android",
+            "dist-desktop-Windows", "dist-desktop-Linux"}
 RESERVED = {"SHA256SUMS", "release-manifest.json", "image-digests.json", "source.spdx.json"}
 
 
@@ -168,6 +169,26 @@ def checksum_lines(dist):
     return "".join(f"{sha256(p)}  {p.name}\n" for p in flat_files(dist) if p.name != "SHA256SUMS")
 
 
+def validate_desktop_evidence(dist, version):
+    """A green build must actually deliver each required Windows/Linux format."""
+    require(isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[0-9]+)?", version),
+            "invalid desktop release version")
+    version = re.escape(version)
+    patterns = {
+        "Windows server setup": rf"Ymer-Setup-{version}\.exe",
+        "Windows desktop setup": rf"Ymer-Desktop-{version}_x64-setup\.exe",
+        "Windows desktop MSI": rf"Ymer-Desktop-{version}_x64_[A-Za-z0-9-]+\.msi",
+        "Linux desktop DEB": rf"Ymer-Desktop-{version}_amd64\.deb",
+        "Linux desktop AppImage": rf"Ymer-Desktop-{version}_amd64\.AppImage",
+        "Linux desktop RPM": rf"Ymer-Desktop-{version}-[0-9]+\.x86_64\.rpm",
+    }
+    files = flat_files(dist)
+    for label, pattern in patterns.items():
+        matching = [path for path in files if re.fullmatch(pattern, path.name)]
+        require(len(matching) == 1 and matching[0].stat().st_size > 0,
+                f"missing, empty or ambiguous {label} release package")
+
+
 def validate_android_evidence(dist, version):
     """Bind the package verifier's public results to both actual release files."""
     report_path = dist / "android-verification.json"
@@ -220,6 +241,7 @@ def collect(args):
     dist.mkdir()
     groups = collect_files(args.input, dist)
     validate_android_evidence(dist, meta["version"])
+    validate_desktop_evidence(dist, meta["version"])
     source = dist / f"ymer-{meta['version']}-source.tar.gz"
     require(source.is_file(), "missing source archive")
     with tempfile.TemporaryDirectory() as temp:
@@ -278,6 +300,7 @@ def verify(output, expected=None, expected_tag=None, *, allow_earlier_attempt=Fa
         require(path.stat().st_size == record["size"] and sha256(path) == record["sha256"],
                 "asset integrity failure")
     validate_android_evidence(dist, manifest.get("version"))
+    validate_desktop_evidence(dist, manifest.get("version"))
     require((dist / "SHA256SUMS").read_text(encoding="utf-8") == checksum_lines(dist),
             "checksum inventory mismatch")
     validate_sbom(dist / "source.spdx.json")
