@@ -160,6 +160,8 @@ jobs:
           else
             echo 'build_here=false' >> "$GITHUB_OUTPUT"
           fi
+          # Markdown code spans are literal, not shell command substitutions.
+          # shellcheck disable=SC2016
           printf '## Draft release requested\n\nTag: `%s`\n\nSource: `%s`\n' "$tag" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Start the complete release on the exact prepared tag
         if: steps.prepare.outputs.build_here == 'false'
@@ -173,6 +175,7 @@ jobs:
           # workflow_dispatch does. Tag-scoped environments and provenance stay intact.
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREPARED_TAG" \
             -f mode=draft -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
+          # shellcheck disable=SC2016
           printf '\nThe full Windows, Linux and Android build runs in a separate workflow on `%s`. This launcher does not build installers. [Open Release runs](https://github.com/%s/actions/workflows/release.yml).\n' \
             "$PREPARED_TAG" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
 
@@ -262,13 +265,14 @@ jobs:
             printf 'source_sha=%s\n' "$source_sha"
           } >> "$GITHUB_OUTPUT"
           if [ -z "$RELEASE_TAG" ]; then
+            # shellcheck disable=SC2016
             printf '## Build-only rehearsal\n\nNo GitHub release will be created. Downloads are Actions artifacts. Use manual mode `draft` from the default branch for a complete Windows, Linux and Android release.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   supply-chain:
     name: Release supply-chain gate
     needs: version
-    if: needs.version.outputs.release_tag != ''
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.release_tag != '' }}
     uses: ./.github/workflows/supply-chain.yml
     with:
       source_sha: ${{ needs.version.outputs.source_sha }}
@@ -278,6 +282,9 @@ jobs:
   test:
     name: Lint and test
     needs: version
+    # Preparation is intentionally skipped on PR/tag/build routes. Override the
+    # transitive implicit success() check, but require every direct build input.
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-24.04
     env:
       YMER_REQUIRE_TEST_DB: '1'
@@ -330,6 +337,7 @@ jobs:
   build:
     name: Build source artifacts
     needs: version
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -386,6 +394,7 @@ jobs:
   server-packages:
     name: Server bundle and .deb
     needs: version
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -481,6 +490,7 @@ jobs:
   smoke:
     name: Smoke-test the bundle
     needs: [version, server-packages]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.server-packages.result == 'success' }}
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -559,6 +569,7 @@ jobs:
   windows-setup:
     name: Windows Setup.exe
     needs: [version, server-packages]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.server-packages.result == 'success' }}
     runs-on: windows-2022
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -611,6 +622,7 @@ jobs:
   desktop:
     name: Desktop client (${{ matrix.name }})
     needs: version
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -799,6 +811,7 @@ jobs:
   android:
     name: Android app
     needs: version
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-24.04
     outputs:
       signing: ${{ steps.key.outputs.signing }}
@@ -961,7 +974,9 @@ jobs:
     needs: [version, android]
     # Set the repository variable YMER_SKIP_ANDROID_EMULATOR to true if the hosted
     # runners cannot run an emulator; the release then goes ahead without this check.
-    if: vars.YMER_SKIP_ANDROID_EMULATOR != 'true'
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.android.result == 'success'
+      && vars.YMER_SKIP_ANDROID_EMULATOR != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -1002,7 +1017,9 @@ jobs:
   ios:
     name: iOS app
     needs: version
-    if: inputs.ios || vars.YMER_IOS_BUILD == 'true'
+    if: >-
+      !cancelled() && needs.version.result == 'success'
+      && (inputs.ios || vars.YMER_IOS_BUILD == 'true')
     runs-on: macos-15
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -1061,6 +1078,7 @@ jobs:
   evidence-contract:
     name: Release evidence contract
     needs: version
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1531,7 +1549,11 @@ jobs:
     name: Publish internal test build
     needs: [version, test, smoke, windows-setup, desktop, android, android-smoke]
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && inputs.internal
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.internal
+      && needs.version.result == 'success' && needs.test.result == 'success'
+      && needs.smoke.result == 'success' && needs.windows-setup.result == 'success'
+      && needs.desktop.result == 'success' && needs.android.result == 'success'
+      && (needs.android-smoke.result == 'success' || needs.android-smoke.result == 'skipped')
       && needs.version.outputs.release_tag == '' }}
     runs-on: ubuntu-24.04
     permissions:
