@@ -20,8 +20,9 @@
 #
 # Pull requests that touch packaging run every build (images are built but not
 # pushed) plus a smoke test and unsigned release evidence.
-# Signed manual releases must dispatch on the exact tagged commit; see the runbook.
-# Manual runs without a tag validate the selected commit without publishing.
+# Manual draft mode on the default branch creates/reuses v<VERSION> on the exact
+# event commit and dispatches this workflow on that tag. Signing stays on tag refs.
+# Manual build mode and PRs only produce Actions artifacts, never a release.
 # Tagged releases must pass the reusable supply-chain workflow before staging images.
 #
 # Every installer is installed and started before it is published: the server bundle
@@ -76,13 +77,21 @@ on:
       - "VERSION"
   workflow_dispatch:
     inputs:
+      mode:
+        description: Create a complete draft release, or only build Actions artifacts
+        required: true
+        default: draft
+        type: choice
+        options:
+          - draft
+          - build
       tag:
-        description: Existing version tag to build and draft; leave blank for a non-publishing candidate build
+        description: Draft mode only; blank creates/reuses v<VERSION> on the selected default-branch commit
         required: false
         default: ''
         type: string
       internal:
-        description: Internal test build from the default branch, no release tag (a draft only collaborators see while the repository is public)
+        description: Private-repository internal build instead of an official draft (requires internal signing secrets)
         required: false
         default: false
         type: boolean
@@ -96,18 +105,86 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || github.ref }}
+  # Serialize official drafts/tag releases, including auto-resolved manual tags.
+  # PRs, build-only rehearsals and private internal builds keep their own ref group.
+  group: release-${{ (github.event_name == 'pull_request' || inputs.mode == 'build' || inputs.internal) && github.ref || 'official' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
   RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
-  IS_RELEASE: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || inputs.tag != '' }}
+  IS_RELEASE: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.mode != 'build' && !inputs.internal) }}
 
 jobs:
+  prepare-release:
+    name: Prepare manual draft release
+    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'build' && !inputs.internal
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      release_tag: ${{ steps.prepare.outputs.release_tag }}
+      build_here: ${{ steps.prepare.outputs.build_here }}
+    steps:
+      - name: Require the default branch or an existing version-tag ref
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # This guard runs before any repository code sees a write token.
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::Create drafts from $DEFAULT_BRANCH (recommended) or the exact matching version tag. Use mode=build for a feature branch."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate version before creating any tag
+        run: python3 scripts/version.py check
+      - name: Resolve and prepare the immutable version tag
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          tag="$(python3 scripts/security/prepare_release.py \
+            --repo "$GITHUB_REPOSITORY" --version "$(python3 scripts/version.py)" \
+            --tag "$REQUESTED_TAG" --source-sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
+            --default-branch "$DEFAULT_BRANCH")"
+          printf 'release_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == "refs/tags/$tag" ]]; then
+            echo 'build_here=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build_here=false' >> "$GITHUB_OUTPUT"
+          fi
+          printf '## Draft release requested\n\nTag: `%s`\n\nSource: `%s`\n' "$tag" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Start the complete release on the exact prepared tag
+        if: steps.prepare.outputs.build_here == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARED_TAG: ${{ steps.prepare.outputs.release_tag }}
+          BUILD_IOS: ${{ inputs.ios }}
+        run: |
+          set -euo pipefail
+          # GITHUB_TOKEN-created tag pushes do not trigger another workflow, but
+          # workflow_dispatch does. Tag-scoped environments and provenance stay intact.
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREPARED_TAG" \
+            -f mode=draft -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
+          printf '\nThe full Windows, Linux and Android build runs in a separate workflow on `%s`. This launcher does not build installers. [Open Release runs](https://github.com/%s/actions/workflows/release.yml).\n' \
+            "$PREPARED_TAG" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+
   version:
     name: Check version
+    needs: prepare-release
+    if: >-
+      !cancelled() && (needs.prepare-release.result == 'skipped'
+      || (needs.prepare-release.result == 'success' && needs.prepare-release.outputs.build_here == 'true'))
     runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag || inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
     outputs:
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
@@ -115,6 +192,15 @@ jobs:
       release_tag: ${{ steps.v.outputs.release_tag }}
       source_sha: ${{ steps.v.outputs.source_sha }}
     steps:
+      - name: Validate build-only inputs
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build'
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            echo "::error::Build-only mode does not accept a release tag. Select draft mode to produce a GitHub release."
+            exit 1
+          fi
       - name: Validate internal mode
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
         env:
@@ -130,19 +216,9 @@ jobs:
           # Actions artifacts are visible to signed-in readers even if the release is a draft.
           [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
             { echo "::error::Internal builds require a private build repository; public draft releases do not make Actions artifacts private."; exit 1; }
-      - name: Manual run needs an existing tag
-        if: ${{ inputs.tag != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
-            echo "::error::Tag $TAG does not exist. Create and push it first: git tag $TAG && git push origin $TAG"
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -157,7 +233,7 @@ jobs:
               ok=false
             fi
             if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
-              echo "::error::Run this workflow from the tag itself: in 'Use workflow from' pick tag $RELEASE_TAG, not ${GITHUB_REF#refs/*/}. Pushing a v* tag also starts the release by itself."
+              echo "::error::A release build must use its exact version-tag ref. Use mode=draft from the default branch to prepare and dispatch it."
               ok=false
             fi
             "$ok"
@@ -173,7 +249,7 @@ jobs:
         run: |
           source_sha=$(git rev-parse HEAD)
           if [ "$source_sha" != "$GITHUB_SHA" ]; then
-            echo "::error::Release source must match the workflow event commit. Dispatch on the exact tagged revision."
+            echo "::error::Release source must match the workflow event commit."
             exit 1
           fi
           version=$(python scripts/version.py)
@@ -185,6 +261,9 @@ jobs:
             printf 'release_tag=%s\n' "$RELEASE_TAG"
             printf 'source_sha=%s\n' "$source_sha"
           } >> "$GITHUB_OUTPUT"
+          if [ -z "$RELEASE_TAG" ]; then
+            printf '## Build-only rehearsal\n\nNo GitHub release will be created. Downloads are Actions artifacts. Use manual mode `draft` from the default branch for a complete Windows, Linux and Android release.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   supply-chain:
     name: Release supply-chain gate
@@ -1386,7 +1465,7 @@ jobs:
               echo "- **Windows:** the installers are not code-signed. Windows SmartScreen warns on first launch: choose **More info**, then **Run anyway**."
             fi
             if [ "$ANDROID_SIGNING" != release ]; then
-              echo "- **Android:** the packages are signed with a one-off test key. They install on a phone, but a later version will not update them in place (uninstall first), and the \`.aab\` cannot go to Google Play."
+              echo "- **Android:** the packages use a one-off test key. They cannot update an installation signed by another key; back up or sync its data before replacing it. The \`.aab\` is not for Google Play."
             fi
             echo "- **macOS:** the desktop client is not notarized. Right-click the app and choose **Open** the first time."
             echo "- Check any download with \`sha256sum --check SHA256SUMS\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
@@ -1428,14 +1507,25 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
           fi
-          # Do not report success on a partial upload.
-          (cd evidence/dist && printf '%s\n' * | LC_ALL=C sort) > expected.txt
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.size > 0) | .name' | LC_ALL=C sort > uploaded.txt
-          if ! diff -u expected.txt uploaded.txt; then
-            echo "::error::The release does not hold every file; rerun this job."
-            exit 1
-          fi
-          echo "Release $RELEASE_TAG holds $(wc -l < uploaded.txt) files: $(gh release view "$RELEASE_TAG" --json url --jq .url)"
+          # Do not report success on a partial or wrong-sized upload. Evidence
+          # verification already requires every Windows, Linux and Android format.
+          gh release view "$RELEASE_TAG" --json assets,isDraft,url > uploaded.json
+          python3 - <<'PYASSETS'
+          import json, os
+          from pathlib import Path
+          release = json.loads(Path("uploaded.json").read_text())
+          assets = release["assets"]
+          expected = {p.name: p.stat().st_size for p in Path("evidence/dist").iterdir()}
+          actual = {a["name"]: a["size"] for a in assets}
+          assert release["isDraft"], "Release was published while assets were being uploaded"
+          assert len(assets) == len(actual) and actual == expected, "Incomplete or wrong-sized release upload"
+          assert all(size > 0 for size in actual.values()), "Empty release asset"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"## Complete draft release\n\n{release['url']}\n\n")
+              summary.write("Windows: setup EXE and MSI. Linux: DEB, RPM and AppImage. Android: APK and AAB.\n\n")
+              summary.write(f"All {len(actual)} asset names and sizes verified. Review the draft before publishing.\n")
+          print(f"Complete draft release: {release['url']} ({len(actual)} verified assets)")
+          PYASSETS
 
   publish-internal:
     name: Publish internal test build

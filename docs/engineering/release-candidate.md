@@ -116,13 +116,17 @@ The private triage command remains necessary; no exceptions are granted.
 
 Release workflow changes: a tagged run must audit its exact source commit
 before pushing even staging OCI images, assembling signed release evidence,
-or drafting a release. Untagged manual rehearsals may run from a selected
-branch with the tag field blank; no signing/promotion occurs. Frontend and
+or drafting a release. Manual rehearsals use `mode=build` from a selected
+branch with the tag field blank; no signing/promotion occurs. Manual `mode=draft`
+on the default branch prepares `v<VERSION>` at the exact event SHA and dispatches
+the complete tagged build. PRs remain build-only. Frontend and
 collab-only changes also trigger release rehearsals. Tagged Android builds
-require the stable keystore, alias and password; untagged builds use test
-keys. Both APK and AAB signatures must match the signing certificate used by
+use the stable keystore, alias and password when configured; otherwise they use
+test keys unless `YMER_REQUIRE_SIGNED_RELEASE=true` requires stable signing.
+Both APK and AAB signatures must match the signing certificate used by
 the build. Temporary signing material is removed. iOS remains opt-in.
-A manual dispatch with a blank tag never publishes, even when the selected
-workflow ref is a tag.
+A build-only dispatch never creates a GitHub release, even from a tag. Draft mode
+creates a complete draft, not an automatically published release. Its evidence
+must include Windows EXE/MSI, Linux DEB/RPM/AppImage and Android APK/AAB packages.
 Do not retag an existing published version. Prepare the next unused version
 with scripts/version.py, merge, audit, then create the matching tag.
