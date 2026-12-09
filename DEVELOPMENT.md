@@ -1119,11 +1119,12 @@ generates the release notes instead. Alpha, beta and rc versions are marked as p
 it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
 the release.
 
-**Tag from the command line, or from the Releases page.** `git tag` and `git push` as above start the workflow, and
-it creates the draft. Creating a release in the GitHub UI also creates the tag and starts the workflow; the
-workflow then adds the files to that release and leaves its text alone. Either way the tag must be `v` followed by
-exactly what `VERSION` holds on the tagged commit (`v1.0.0-rc.3` for `1.0.0-rc.3`), or the first job fails and
-nothing is built.
+**Push the matching tag, then review the draft.** `git tag` and `git push` as above start the workflow, which
+creates a draft. An existing draft may be retried; an already published release is refused before image
+promotion and again before asset upload. Do not publish an empty release in the GitHub UI to create its tag.
+The tag must be `v` followed by exactly what `VERSION` holds on the tagged commit
+(`v1.0.0-rc.3` for `1.0.0-rc.3`), or the first job fails and nothing is built. Never move an old tag to repair
+a version mismatch: prepare and validate a new version instead.
 
 **What a release needs.** Nothing beyond the repository itself:
 
@@ -1204,6 +1205,20 @@ How it fits together:
   `NSAllowsLocalNetworking`) and the local network prompt text.
 - Android's version code comes from `VERSION` (`python scripts/version.py android-code`, kept in
   `tauri.android.conf.json` by `version.py set`).
+
+Android collection runs `scripts/verify_android_packages.py` before uploading either package. It verifies APK
+and AAB certificates against the build's expected public certificate, application ID and both version fields,
+non-debuggable metadata, the `arm64-v8a`, `armeabi-v7a` and `x86_64` native libraries, and ELF load-segment
+alignment for the two 64-bit ABIs. SDK `zipalign` checks 16-KiB APK packaging; checksum-pinned bundletool checks
+the AAB manifest and 16-KiB bundle configuration. `android-verification.json` records package hashes, sizes,
+certificate and native checks, and is included in release evidence. These checks do not replace testing on
+a 16-KiB device.
+
+The emulator smoke test requires the rendered server-picker heading, server-address label and enabled Connect
+control. A running process with a blank WebView fails. Its screenshot and UI hierarchy are retained for
+diagnosis. Server changes keep the relay blocked when deletion of old offline data fails; update Android
+System WebView if database enumeration is unavailable, or close and reopen the app to release a blocked
+document before retrying cleanup.
 
 Try the bundled app in a desktop browser, with a Ymer server running (for example `npm run preview` in
 `frontend/`, which proxies to the dev API and collab service):

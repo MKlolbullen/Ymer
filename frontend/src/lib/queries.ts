@@ -1,4 +1,4 @@
-/** Server state (React Query). Keys start with the workspace id so a switch is clean. */
+/** Server state (React Query). The shared client is reset before the signed-in user changes. */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api, ApiError } from "./api";

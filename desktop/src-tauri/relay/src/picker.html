@@ -43,10 +43,14 @@
     const connect = document.getElementById("connect");
     const back = document.getElementById("back");
     let current = null;
+    let resetPending = false;
 
     fetch("/__ymer/server").then((r) => r.json()).then(async (info) => {
       // A change of server that the app closed in the middle of: finish it first.
-      if (info.reset_pending) return finishReset();
+      if (info.reset_pending) {
+        connect.textContent = "Retry cleanup";
+        return finishReset();
+      }
       current = info.server;
       document.getElementById("version").textContent = `Ymer app ${info.app_version}`;
       if (current) {
@@ -60,30 +64,46 @@
 
     // Offline copies, the remembered user and cached reads belong to the old server.
     async function forgetOldServer() {
-      try { localStorage.clear(); } catch { /* nothing stored */ }
-      try { sessionStorage.clear(); } catch { /* nothing stored */ }
-      try {
-        const dbs = indexedDB.databases ? await indexedDB.databases() : [];
-        await Promise.all(dbs.filter((d) => d.name && d.name.startsWith("ymer-")).map((d) => new Promise((done) => {
+      // Do not discard the inventory or acknowledge the reset if any deletion fails.
+      // The persisted relay reset flag blocks the new server until this succeeds.
+      if (typeof indexedDB.databases !== "function") {
+        throw new Error("Update Android System WebView, then retry changing the server.");
+      }
+      const dbs = await indexedDB.databases();
+      await Promise.all(dbs.filter((d) => d.name && d.name.startsWith("ymer-")).map((d) => new Promise((done, reject) => {
           const req = indexedDB.deleteDatabase(d.name);
-          req.onsuccess = req.onerror = req.onblocked = () => done();
-        })));
-      } catch { /* not supported */ }
-      try {
-        if (self.caches) await Promise.all((await caches.keys()).map((k) => caches.delete(k)));
-      } catch { /* not supported */ }
+          req.onsuccess = () => done();
+          req.onerror = () => reject(new Error("Couldn't remove offline documents. Close and reopen the app, then retry."));
+          req.onblocked = () => reject(new Error("An offline document is still open. Close and reopen the app, then retry."));
+      })));
+      if (self.caches) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((key) => caches.delete(key)));
+        if ((await caches.keys()).length) throw new Error("Couldn't remove cached data. Close and reopen the app, then retry.");
+      }
+      localStorage.clear();
+      sessionStorage.clear();
     }
 
     async function finishReset() {
-      await forgetOldServer();
-      const done = await fetch("/__ymer/reset-done", { method: "POST" }).catch(() => null);
-      if (done && done.ok) location.replace("/");
-      else error.textContent = "Couldn't finish changing the server. Close and reopen the app.";
+      resetPending = true;
+      connect.disabled = true;
+      try {
+        await forgetOldServer();
+        const done = await fetch("/__ymer/reset-done", { method: "POST" });
+        if (!done.ok) throw new Error("Couldn't finish changing the server. Close and reopen the app, then retry.");
+        location.replace("/");
+      } catch (e) {
+        error.textContent = e.message || "Couldn't remove the previous server's data. Close and reopen the app, then retry.";
+        connect.textContent = "Retry cleanup";
+        connect.disabled = false;
+      }
     }
 
     document.getElementById("form").addEventListener("submit", async (event) => {
       event.preventDefault();
       error.textContent = "";
+      if (resetPending) return finishReset();
       connect.disabled = true;
       connect.textContent = "Connecting…";
       try {
