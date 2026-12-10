@@ -24,7 +24,6 @@ def upgrade() -> None:
         postgresql_where=sa.text("status = 'merged'"),
     )
 
-
     # Tokens the review roles used on a check run (counted in the monthly budget).
     op.add_column(
         "factory_ci_runs",
