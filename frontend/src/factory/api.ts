@@ -79,7 +79,63 @@ export type FactoryPush = {
   error: string | null;
   pushed_by: Person | null;
   created_at: string;
+  /** How the push met the branch: the release it upgraded from and the human changes kept. */
+  upgrade?: { base_release: number | null; kept: string[]; resolved: Record<string, string> } | null;
 };
+
+/** One file changed on both sides, with each side's text to compare. */
+export type MergeConflict = {
+  path: string;
+  kind: "edited" | "deleted";
+  base: string | null;
+  /** Push: "repo" (the branch) and "ymer" (the release). Import: "factory" and "repo". */
+  [side: string]: string | null;
+};
+
+/** How a release would land on a branch (push), or a repository on the factory (import). */
+export type MergePlan = {
+  base_release: number | null;
+  head_sha: string | null;
+  kept: string[];
+  added: string[];
+  changed: string[];
+  removed: string[];
+  merged: string[];
+  conflicts: MergeConflict[];
+  resolved: Record<string, string>;
+  migrations: string[];
+  adapted_from: string | null;
+  blocked: boolean;
+  /** Import plans only. */
+  skipped?: string[];
+  commit_sha?: string;
+};
+
+export type HandoffItem = { key: string; label: string; ok: boolean; detail: string };
+
+export type Handoff = {
+  checklist: HandoffItem[];
+  ready: boolean;
+  manifest: Record<string, unknown> | null;
+  artifact: { stored: boolean; digest: string | null; size: number | null };
+};
+
+export type FactoryImport = {
+  id: string;
+  remote: string;
+  ref: string;
+  commit_sha: string | null;
+  tree_digest: string | null;
+  status: "imported" | "unchanged" | "failed";
+  base_release: number | null;
+  details: { kept?: string[]; added?: string[]; changed?: string[]; removed?: string[]; skipped?: string[] };
+  error: string | null;
+  imported_by: Person | null;
+  created_at: string;
+};
+
+export type GitTarget = { remote: string; branch: string; token: string; resolutions?: Record<string, string> };
+export type ImportTarget = { remote: string; ref: string; token: string; resolutions?: Record<string, string> };
 
 export type FactoryRelease = {
   id: string;
@@ -484,8 +540,15 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
         void qc.invalidateQueries({ queryKey: ["factory-releases", workspaceId, pageId] });
       },
     }),
+    pushPlan: useMutation({
+      mutationFn: ({ number, ...body }: GitTarget & { number: number }) =>
+        api<{ plan: MergePlan & { release: number } }>(`${url}/releases/${number}/push/plan`, {
+          method: "POST",
+          json: body,
+        }),
+    }),
     push: useMutation({
-      mutationFn: ({ number, ...body }: { number: number; remote: string; branch: string; token: string }) =>
+      mutationFn: ({ number, ...body }: GitTarget & { number: number; expected_head?: string | null }) =>
         api<{ push: FactoryPush; release: FactoryRelease }>(`${url}/releases/${number}/push`, {
           method: "POST",
           json: body,
@@ -898,6 +961,40 @@ export function useDeployActions(workspaceId: string, pageId: string) {
     takeDown: useMutation({
       mutationFn: (confirmReconcile?: boolean) => api<DeployState>(`${base(workspaceId, pageId)}/deploy${confirmReconcile ? "?confirm_reconcile=true" : ""}`, { method: "DELETE" }),
       onSuccess: set,
+    }),
+  };
+}
+
+// --- portability: handoff checklist and repository imports (roadmap YM-05) ---
+
+export function useHandoff(workspaceId: string, pageId: string, number: number) {
+  return useQuery({
+    queryKey: ["factory-handoff", workspaceId, pageId, number],
+    queryFn: () => api<Handoff>(`${base(workspaceId, pageId)}/releases/${number}/handoff`),
+  });
+}
+
+export function useImports(workspaceId: string, pageId: string) {
+  return useQuery({
+    queryKey: ["factory-imports", workspaceId, pageId],
+    queryFn: () => api<{ imports: FactoryImport[] }>(`${base(workspaceId, pageId)}/imports`).then((r) => r.imports),
+  });
+}
+
+export function useImportActions(workspaceId: string, pageId: string) {
+  const qc = useQueryClient();
+  const url = `${base(workspaceId, pageId)}/imports`;
+  return {
+    plan: useMutation({
+      mutationFn: (body: ImportTarget) => api<{ plan: MergePlan }>(`${url}/plan`, { method: "POST", json: body }),
+    }),
+    run: useMutation({
+      mutationFn: (body: ImportTarget & { expected_sha?: string | null }) =>
+        api<{ imported: FactoryImport; plan: MergePlan }>(url, { method: "POST", json: body }),
+      onSettled: () => {
+        void qc.invalidateQueries({ queryKey: ["factory-imports", workspaceId, pageId] });
+        void qc.invalidateQueries({ queryKey: factoryKey(workspaceId, pageId) });
+      },
     }),
   };
 }

@@ -24,6 +24,7 @@ from werkzeug.wrappers import Request, Response
 
 from ymer.api.live_preview import _forward, _page
 from ymer.db import db_session
+from ymer.factory.artifacts import release_files
 from ymer.models import DeployKind, DeployStatus, FactoryDeployment, FactoryRelease
 
 
@@ -45,7 +46,7 @@ def _static(req: Request, row: FactoryDeployment) -> Response:
     if req.method not in ("GET", "HEAD"):
         return _page(405, "Not allowed", "This app only serves pages.", indexable=True)
     release = db_session.get(FactoryRelease, row.release_id)
-    files = release.files if release else {}
+    files = release_files(release) if release else {}
     path = posixpath.normpath("/" + (req.path or "/").lstrip("/")).lstrip("/")
     if path in ("", "."):
         path = "index.html"

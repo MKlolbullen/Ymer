@@ -72,6 +72,8 @@ def app():
             # Builds never touch Docker in tests; tests run queued builds themselves.
             "factory_sandbox": "fake",
             "factory_run_inline": False,
+            # Releases stay in the database unless a test gives the app fake object storage.
+            "factory_release_store": "db",
         }
     )
     yield app

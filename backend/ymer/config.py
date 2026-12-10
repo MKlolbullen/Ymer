@@ -214,6 +214,10 @@ class Settings(BaseSettings):
     # CA bundle git should trust, for a self-hosted Git server with a private certificate.
     factory_git_ca_bundle: str | None = None
     factory_git_timeout: int = 120
+    # Where releases' files are kept (ymer.factory.artifacts): "db" (the database only),
+    # "dual" (also an immutable object in S3; reads use the database copy) or "object"
+    # (S3 only; the release is not created unless its upload is read back intact).
+    factory_release_store: Literal["db", "dual", "object"] = "dual"
     # How long a preview link works.
     factory_preview_minutes: int = 60
     # Built apps' own containers (ymer.factory.apps): the checks build the Dockerfile an

@@ -14,7 +14,7 @@ phase 07 (`ROADMAP/Ymer-Complete-Roadmap.zip`, `07-dag/`), how it works, and wha
 | YM-07-03 Scheduler | Done | `ymer/factory/scheduler.py` |
 | YM-07-04 Integration gate | Partly: per-merge conflict detection and re-testing; no separate approval step before files are saved | `ymer/factory/merge.py` |
 | YM-07-05 Review roles | Done: builder, test evaluator and independent reviewer with their own tools; no self-approval | `ymer/factory/review.py`, checks steps in `ymer/factory/ci.py` |
-| YM-07-06 Recovery and scaling | Done: crash/retry/cancel suite under concurrent workers, merge and release made at-most-once, `factory-bench` | `tests/test_factory_scaling.py`, `ymer/factory/bench.py`, migration 0033 |
+| YM-07-06 Recovery and scaling | Done: crash/retry/cancel suite under concurrent workers, merge and release made at-most-once, `factory-bench` | `tests/test_factory_scaling.py`, `ymer/factory/bench.py`, migration 0034 |
 
 ## How it works
 
@@ -129,7 +129,7 @@ The Checks panel shows each role's verdict, model and findings.
 
 **At most once.** Two workers that both believe they hold a build (a lost lease, a
 duplicate dispatch) cannot both merge a task: a partial unique index
-(`uq_factory_task_attempts_merged`, migration 0033) allows one merged attempt per task and
+(`uq_factory_task_attempts_merged`, migration 0034) allows one merged attempt per task and
 build, and the lease fence already stops the late worker's commits. A release takes a row
 lock on the factory first, so two editors pressing Release at once make one release (the
 second gets "Nothing changed since release N").
@@ -203,7 +203,7 @@ or any duplicated or orphaned work.
 ## Rollback
 
 Review roles: set `YMER_FACTORY_REVIEW=false`. The checks run as before and the gate is
-the plain checks again; recorded verdicts stay in the history. Migration 0033 can be
+the plain checks again; recorded verdicts stay in the history. Migration 0034 can be
 undone with `alembic downgrade 0032` (drops the merged-once index and
 `factory_ci_runs.tokens`); stop workers first.
 
