@@ -193,6 +193,9 @@ YMER_GRAFANA_PASSWORD=$(secret)
 # YMER_ALERT_SLACK_WEBHOOK=https://hooks.slack.com/services/...
 # YMER_ALERT_WEBHOOK_URL=https://ntfy.sh/your-topic
 # YMER_ALERT_EMAIL_TO=ops@example.com
+# Email server, for alert emails and the customer portal's emails (private links and
+# project updates to customers, customer activity to your team). Test it with:
+#   ymerctl compose exec api flask --app wsgi send-email --test you@example.com
 # YMER_SMTP_HOST=smtp.example.com:587
 # YMER_SMTP_FROM=ymer@example.com
 # YMER_SMTP_USER=

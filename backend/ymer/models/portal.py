@@ -58,6 +58,17 @@ class IntakePortal(TimestampMixin, Base):
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
+    # Email (when the server can send it, see ``ymer.mail``): customers hear about their
+    # project's steps, and the team hears when a customer does something.
+    email_customers: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    email_team: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    # Where the team's notices go (and customers' replies), e.g. a shared inbox. Empty:
+    # the workspace's owners.
+    team_email: Mapped[str | None] = mapped_column(String(320))
 
 
 class CustomerStatus(enum.StrEnum):

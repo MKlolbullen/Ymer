@@ -280,6 +280,31 @@ class Settings(BaseSettings):
     # Fix builds a factory with auto-fix on may start in a row before a person steps in.
     factory_ci_max_auto_fixes: int = 3
 
+    # Email (customer portal notices and private links). Ymer sends through any SMTP
+    # server; the same YMER_SMTP_* settings feed the bundle's alert emails.
+    #   auto  smtp when YMER_SMTP_HOST and YMER_SMTP_FROM are set, otherwise off
+    #   smtp  always SMTP (refuses to start sending without host and sender)
+    #   log   write each email to the log instead of sending it (development)
+    #   off   send nothing; the portal works as before, links are passed by hand
+    email_backend: Literal["auto", "smtp", "log", "off", "memory"] = "auto"
+    # host or host:port (587 when no port is given).
+    smtp_host: str | None = None
+    # The sender, e.g. "Ymer <ymer@example.com>" or ymer@example.com.
+    smtp_from: str | None = None
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    # auto: TLS from the start on port 465, otherwise STARTTLS (refused without it when a
+    # password is set). none sends in the clear: only for a relay on the same machine.
+    smtp_security: Literal["auto", "ssl", "starttls", "none"] = "auto"
+    smtp_timeout: int = Field(default=20, ge=1)
+    # Where people open Ymer; links in emails start with it. Falls back to the first
+    # CORS origin (the bundle sets both from the same value).
+    public_url: str | None = None
+    # Deliver queued email in the request that queued it, before answering (tests).
+    # Otherwise a short background thread sends it, and the factory worker retries.
+    email_send_inline: bool = False
+    email_max_attempts: int = Field(default=6, ge=1)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, value: object) -> object:

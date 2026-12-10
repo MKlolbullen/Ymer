@@ -27,3 +27,4 @@ dist/
 
 # Local installer lock
 .ymer-install.lock
+dump.rdb

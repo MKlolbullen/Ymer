@@ -46,6 +46,7 @@ from ymer.models.factory import (
 )
 from ymer.models.file import File
 from ymer.models.lineage import LineageEdge
+from ymer.models.mail import EmailMessage, EmailStatus
 from ymer.models.page import LIVE_PAGE_TYPES, Page, PageLink, PagePermission, PageType, PersonalPage
 from ymer.models.portal import (
     CustomerEvent,
@@ -82,6 +83,8 @@ __all__ = [
     "ChangeStatus",
     "CiStatus",
     "CiTrigger",
+    "EmailMessage",
+    "EmailStatus",
     "AttemptStatus",
     "FactoryChange",
     "FactoryCiRun",

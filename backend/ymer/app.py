@@ -71,6 +71,10 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
 
     app.register_blueprint(internal_bp)
 
+    from ymer.mail import init_mail
+
+    init_mail(app)
+
     from ymer.cli import register_cli
 
     register_cli(app)

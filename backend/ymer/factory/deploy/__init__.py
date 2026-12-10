@@ -865,6 +865,7 @@ def _execute_held(
             moment,
             "replaced" if old.kind == DeployKind.SSH.value else CLEANUP_PENDING,
         )
+    _tell_customer_live(session, row)
     session.commit()
     for old in previous:
         # The stopped SSH predecessor is retained until the next fenced
@@ -875,6 +876,17 @@ def _execute_held(
 
 
 CLEANUP_PENDING = "cleaning up"
+
+
+def _tell_customer_live(session: Session, row: FactoryDeployment) -> None:
+    """A customer who follows this factory (``ymer.portal``) hears where their app is
+    live. A demo deploy (nothing really runs) is not worth an email."""
+    if row.simulated or not row.url:
+        return
+    from ymer.portal import customer_of
+    from ymer.portal_mail import notify_customer_safely
+
+    notify_customer_safely(session, customer_of(session, row.factory_id), "live", url=row.url)
 
 
 def _retire(
