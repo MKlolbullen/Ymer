@@ -444,9 +444,10 @@ export function DeployPanel({
   const t = state.target;
   const live = state.live;
   const going = state.deploying;
+  const uncertain = state.reconciliation_required;
   // A release that cannot be deployed (a tool, a mobile app) still shows an app that is
   // live from an earlier release, with its take-down.
-  if (!release.deployable && !live && !going) return null;
+  if (!release.deployable && !live && !going && !uncertain) return null;
 
   return (
     <div className="mt-5">
@@ -458,7 +459,14 @@ export function DeployPanel({
         before it is started again.
       </p>
 
-      {live && (
+      {uncertain && (
+        <p role="alert" className="mb-2 rounded border border-amber-500 p-2 text-sm text-amber-700 dark:text-amber-300">
+          Remote deployment state is uncertain. Stop the old deployment worker and verify
+          no remote Docker command is still running before reconciling. The recorded live
+          release is not proof of what is running.
+        </p>
+      )}
+      {live && !uncertain && (
         <p className="mb-2 flex flex-wrap items-center gap-2 text-sm">
           <Icon icon={CircleCheck} className="text-emerald-600" />
           <span>
@@ -495,7 +503,7 @@ export function DeployPanel({
         </p>
       )}
 
-      {f.can_edit && (!t || editing) ? (
+      {f.can_edit && !uncertain && (!t || editing) ? (
         <TargetForm
           page={page}
           state={state}
@@ -518,7 +526,7 @@ export function DeployPanel({
             )}
             {t.auto_on_accept &&
               " Deploys by itself when the customer accepts a release."}
-            {f.can_edit && (
+            {f.can_edit && !uncertain && (
               <button
                 onClick={() => setEditing(true)}
                 className={`${quiet} ml-2`}
@@ -553,18 +561,19 @@ export function DeployPanel({
                       : `Deploy release ${release.number}`}
                 </button>
               )}
-              {(live || going) && (
+              {(live || going || uncertain) && (
                 <button
                   onClick={() => {
+                    if (uncertain && !window.confirm("Confirm that the old deployment worker and all its remote Docker commands have stopped. Remove the app containers, retain the data volume, and unblock deployment?")) return;
                     actions.deploy.reset();
-                    actions.takeDown.mutate();
+                    actions.takeDown.mutate(uncertain);
                   }}
                   disabled={actions.takeDown.isPending}
                   className={quiet}
                 >
                   {actions.takeDown.isPending
                     ? "Taking down…"
-                    : "Take the app down"}
+                    : uncertain ? "Reconcile and take down" : "Take the app down"}
                 </button>
               )}
             </div>

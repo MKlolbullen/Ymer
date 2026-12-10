@@ -4,6 +4,7 @@
 import io
 import tarfile
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -459,13 +460,12 @@ def test_deploying_to_a_server_over_ssh(app, client, team, monkeypatch):
     assert "--publish 8081:8000" in run and f"--volume {volume}:/data" in run
     assert server.asked[-1] == (8081, "/docs") and server.closed >= 2
 
-    # A second release keeps the first aside, and removes it once the new one answers.
+    # The stopped predecessor remains until the next fenced cutover or take-down.
     server.commands.clear()
     client.post(f"{team.url}/releases/2/deploy", headers=h)
     work_deploys_once(app)
     assert f"docker rename {container} {container}-previous" in server.commands
-    renamed = server.commands.index(f"docker rename {container} {container}-previous")
-    assert f"docker rm -f {container}-previous" in server.commands[renamed + 1 :]
+    assert server.containers == {container: True, f"{container}-previous": False}
     assert client.get(f"{team.url}/deploy", headers=h).get_json()["live"]["release_number"] == 2
 
     # One that does not answer is removed, and the one before it starts again.
@@ -482,7 +482,8 @@ def test_deploying_to_a_server_over_ssh(app, client, team, monkeypatch):
 
     # Taking it down removes the container on the server (its data volume stays).
     server.commands.clear()
-    client.delete(f"{team.url}/deploy", headers=h)
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 409
+    assert client.delete(f"{team.url}/deploy?confirm_reconcile=true", headers=h).status_code == 200
     assert server.commands == [f"docker rm -f {container}", f"docker rm -f {container}-previous"]
 
 
@@ -601,7 +602,7 @@ def test_ssh_puts_a_release_left_aside_back_before_the_next_deploy(app, client, 
     client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
     work_deploys_once(app)
     assert f"docker rename {container}-previous {container}" in server.commands
-    assert server.containers == {container: True}
+    assert server.containers == {container: True, f"{container}-previous": False}
 
 
 def test_ssh_without_tunnels_asks_with_curl_on_the_server(app, client, team, monkeypatch):
@@ -694,6 +695,9 @@ def test_a_deploy_given_up_on_does_not_go_live_later(app, client, team):
     deploy.execute(db_session, held, deploy_targets_for(app), app.extensions["ymer_settings"])
     row = db_session.get(FactoryDeployment, held.deployment_id)
     assert row.status == "failed" and "given up on" in row.log
+    assert not server.running
+    assert not any(c.startswith("docker run") for c in server.commands)
+    assert not any(c.startswith("docker stop") for c in server.commands)
 
 
 def test_a_factory_with_a_running_app_cannot_be_deleted(app, client, team):
@@ -915,3 +919,53 @@ def test_live_deploy_to_a_server_over_ssh(app, client, team):
                 ["docker", "rm", "-f", container, f"{container}-previous"], capture_output=True
             )
             subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)
+
+
+def test_uncertain_ssh_cutover_blocks_queue_and_deletion(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _, (_, failed) = _live_then_armed(app, client, team, server)
+    h = team.editor.headers
+    assert failed.stop_reason == deploy.RECONCILE_REQUIRED
+    state = client.get(f"{team.url}/deploy", headers=h).get_json()
+    assert state["reconciliation_required"]
+    assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 409
+    changed = client.put(
+        f"{team.url}/deploy/target",
+        headers=h,
+        json={"kind": "ssh", "host": "8.8.8.8", "user": "deploy"},
+    )
+    assert changed.status_code == 409
+    page_url = f"{team.base}/pages/{team.factory['id']}"
+    assert client.delete(page_url, headers=team.owner.headers).status_code == 409
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 409
+    server.armed = False
+    response = client.delete(f"{team.url}/deploy?confirm_reconcile=true", headers=h)
+    assert response.status_code == 200
+    assert not response.get_json()["reconciliation_required"]
+    assert not server.running
+    assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 202
+
+
+def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    held = deploy.claim_next(db_session)
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    row = db_session.get(FactoryDeployment, held.deployment_id)
+    row.stop_reason = deploy.CUTOVER_PENDING
+    settings = app.extensions["ymer_settings"]
+    timeout = max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 601
+    row.claimed_at = deploy.now() - timedelta(seconds=timeout)
+    db_session.commit()
+    assert deploy.fail_stale(db_session, settings) == [row]
+    assert row.stop_reason == deploy.RECONCILE_REQUIRED
+    assert deploy.claim_next(db_session) is None
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 409
+    response = client.delete(f"{team.url}/deploy?confirm_reconcile=true", headers=h)
+    assert response.status_code == 200
+    assert not response.get_json()["reconciliation_required"]
+    assert deploy.claim_next(db_session) is None

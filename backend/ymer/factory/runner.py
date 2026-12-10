@@ -334,7 +334,11 @@ def _deploy_one(app: Flask, held) -> uuid.UUID | None:
             if row is not None and row.status == DeployStatus.DEPLOYING.value:
                 row.error = "The deploy crashed. The server log has the details."
                 row.status, row.stopped_at = DeployStatus.FAILED.value, deploy.now()
-                row.stop_reason = "failed"
+                row.stop_reason = (
+                    deploy.RECONCILE_REQUIRED
+                    if row.kind == "ssh" and row.stop_reason == deploy.CUTOVER_PENDING
+                    else "failed"
+                )
                 db_session.commit()
         try:
             row = db_session.get(FactoryDeployment, deployment_id)

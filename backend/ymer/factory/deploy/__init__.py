@@ -59,6 +59,8 @@ from ymer.models import (
 log = logging.getLogger(__name__)
 
 LOG_LIMIT = 16_000
+CUTOVER_PENDING = "cutover pending"
+RECONCILE_REQUIRED = "reconcile required"
 IN_PROGRESS = (DeployStatus.QUEUED.value, DeployStatus.DEPLOYING.value)
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,40}[a-z0-9])$")
 # Names a hosted app may not take: they look like the server's own or mislead visitors.
@@ -283,6 +285,7 @@ class Job:
     # Called while deploying, as soon as each is known (see ``execute``).
     pin_host_key: Callable[[str], None] = lambda key: None
     started: Callable[[str], None] = lambda handle: None
+    begin_cutover: Callable[[], None] = lambda: None
 
 
 @dataclass
@@ -365,6 +368,20 @@ def in_progress(session: Session, factory_id: uuid.UUID) -> FactoryDeployment | 
     ).first()
 
 
+def reconciliation_required(session: Session, factory_id: uuid.UUID) -> bool:
+    return bool(
+        session.scalar(
+            select(FactoryDeployment.id)
+            .where(
+                FactoryDeployment.factory_id == factory_id,
+                FactoryDeployment.kind == DeployKind.SSH.value,
+                FactoryDeployment.stop_reason == RECONCILE_REQUIRED,
+            )
+            .limit(1)
+        )
+    )
+
+
 def blocking_delete(session: Session, *, page_ids=None, workspace_id=None) -> int:
     """How many apps of these factories (pages, or a whole workspace) run somewhere Ymer
     must stop them: live or deploying, with a container (here or on an SSH server).
@@ -373,7 +390,10 @@ def blocking_delete(session: Session, *, page_ids=None, workspace_id=None) -> in
         select(func.count())
         .select_from(FactoryDeployment)
         .where(
-            FactoryDeployment.status.in_((*IN_PROGRESS, DeployStatus.LIVE.value)),
+            or_(
+                FactoryDeployment.status.in_((*IN_PROGRESS, DeployStatus.LIVE.value)),
+                FactoryDeployment.stop_reason == RECONCILE_REQUIRED,
+            ),
             or_(
                 FactoryDeployment.kind == DeployKind.SSH.value,
                 FactoryDeployment.static.is_(False),
@@ -457,8 +477,15 @@ def request_deploy(
         .with_for_update()
         .execution_options(populate_existing=True)
     ).first()
-    if only_if_newer and (locked is None or not locked.auto_on_accept):
+    if locked is None:
+        raise DeployError("The deploy target no longer exists.")
+    if reconciliation_required(session, release.factory_id):
+        raise DeployError("Remote state is uncertain. Reconcile the SSH deployment first.")
+    if only_if_newer and not locked.auto_on_accept:
         return None, False  # the team turned automatic deploys off meanwhile
+    target = locked
+    if problem := target_problem(target, settings):
+        raise DeployError(problem)
     rows = session.scalars(
         select(FactoryDeployment)
         .where(
@@ -514,7 +541,10 @@ def _busy(factory_id) -> object:
         select(other.id)
         .where(
             other.factory_id == factory_id,
-            other.status == DeployStatus.DEPLOYING.value,
+            or_(
+                other.status == DeployStatus.DEPLOYING.value,
+                other.stop_reason == RECONCILE_REQUIRED,
+            ),
         )
         .exists()
     )
@@ -594,12 +624,22 @@ def execute(
     if row.claimed_at != held.claimed_at:
         return  # another worker's claim
 
+    cutover = False
+
     def fail(message: str) -> None:
+        if cutover:
+            session.flush()  # preserve buffered logs while the cutover lock is held
         if not _still_ours(session, row, held):
+            if row.claimed_at == held.claimed_at and row.status == DeployStatus.FAILED.value:
+                _append(row, "The worker was given up on; no further cutover is permitted.")
             session.commit()
             return
+        uncertain = row.kind == DeployKind.SSH.value and row.stop_reason == CUTOVER_PENDING
         row.error = message
-        row.status, row.stopped_at, row.stop_reason = DeployStatus.FAILED.value, now(), "failed"
+        row.status, row.stopped_at = DeployStatus.FAILED.value, now()
+        row.stop_reason = RECONCILE_REQUIRED if uncertain else "failed"
+        if uncertain:
+            _append(row, "Remote state requires explicit reconciliation before another deploy.")
         session.commit()
         if row.handle and row.kind == DeployKind.HOSTED.value:
             # The target removes what it started; if that failed, retry it from here
@@ -620,9 +660,30 @@ def execute(
     page = session.get(Page, row.factory_id)
     endpoint = (target.ssh_host, target.ssh_port)
 
+    def guard() -> None:
+        if not _still_ours(session, row, held):
+            raise DeployError("This worker was given up on; no further cutover is permitted.")
+
     def say(text: str) -> None:
+        # Keep the row lock from cutover through the final result transaction.
+        # Before cutover, check the claim before each progress commit.
+        if not cutover:
+            guard()
         _append(row, text)
+        if cutover:
+            session.flush()
+        else:
+            session.commit()
+
+    def begin_cutover() -> None:
+        nonlocal cutover
+        guard()
+        # Persist intent before remote mutations. If the process dies after this
+        # commit, recovery must not assume the previous container is still live.
+        row.stop_reason = CUTOVER_PENDING
         session.commit()
+        guard()
+        cutover = True
 
     def pin_host_key(key: str) -> None:
         # Kept as soon as the connection succeeds, whether or not the deploy does, but
@@ -642,6 +703,7 @@ def execute(
     def started(handle: str) -> None:
         # Kept before the container starts, so a deploy that dies later still knows
         # what to clean up (and the hosted capacity count sees it).
+        guard()
         row.handle = handle
         session.commit()
 
@@ -655,6 +717,7 @@ def execute(
         settings=settings,
         pin_host_key=pin_host_key,
         started=started,
+        begin_cutover=begin_cutover,
     )
     try:
         outcome = targets(row.kind).deploy(job, say)
@@ -664,6 +727,8 @@ def execute(
         log.exception("Factory deploy %s crashed", held.deployment_id)
         _append(row, f"{exc.__class__.__name__}: {clip(str(exc), 2000)}")
         return fail("The deploy crashed. Its log is below; the server log has the details.")
+    if cutover:
+        session.flush()
     if not _still_ours(session, row, held):
         _abandon(session, row, outcome, targets)
         return
@@ -672,6 +737,7 @@ def execute(
     row.app_port = outcome.app_port
     moment = now()
     row.status, row.live_at = DeployStatus.LIVE.value, moment
+    row.stop_reason = None
     previous = session.scalars(
         select(FactoryDeployment)
         .where(
@@ -685,11 +751,15 @@ def execute(
         old.status, old.stopped_at, old.stop_reason = (
             DeployStatus.REPLACED.value,
             moment,
-            CLEANUP_PENDING,
+            "replaced" if old.kind == DeployKind.SSH.value else CLEANUP_PENDING,
         )
     session.commit()
     for old in previous:
-        _retire(session, old, target, targets)
+        # The stopped SSH predecessor is retained until the next fenced
+        # cutover or explicit take-down. Deferred cleanup by a shared name
+        # could otherwise delete a newer worker's rollback container.
+        if old.kind != DeployKind.SSH.value:
+            _retire(session, old, target, targets)
 
 
 CLEANUP_PENDING = "cleaning up"
@@ -749,7 +819,13 @@ def retry_cleanups(session: Session, targets: TargetFactory) -> int:
     done = 0
     for old in rows:
         target = session.get(FactoryDeployTarget, old.factory_id)
-        if old.status == DeployStatus.REPLACED.value and target is not None:
+        if old.status == DeployStatus.REPLACED.value and old.kind == DeployKind.SSH.value:
+            # Older versions scheduled cleanup by a shared remote name.
+            # Leave that predecessor for the next fenced cutover instead.
+            old.stop_reason = "replaced"
+            session.commit()
+            done += 1
+        elif old.status == DeployStatus.REPLACED.value and target is not None:
             done += _retire(session, old, target, targets)
         elif target is None:
             old.stop_reason = "failed"
@@ -788,7 +864,12 @@ class DeployRunning(DeployError):
 
 
 def take_down(
-    session: Session, factory_id: uuid.UUID, targets: TargetFactory, reason: str = "stopped"
+    session: Session,
+    factory_id: uuid.UUID,
+    targets: TargetFactory,
+    reason: str = "stopped",
+    *,
+    confirm_reconcile: bool = False,
 ) -> list[FactoryDeployment]:
     """Stop the factory's live deployment and cancel a queued one. While a deploy is
     running it is refused (the deploy and the take-down would both act on the same
@@ -802,7 +883,10 @@ def take_down(
         select(FactoryDeployment)
         .where(
             FactoryDeployment.factory_id == factory_id,
-            FactoryDeployment.status.in_((*IN_PROGRESS, DeployStatus.LIVE.value)),
+            or_(
+                FactoryDeployment.status.in_((*IN_PROGRESS, DeployStatus.LIVE.value)),
+                FactoryDeployment.stop_reason == RECONCILE_REQUIRED,
+            ),
         )
         .with_for_update()
         .execution_options(populate_existing=True)
@@ -812,14 +896,30 @@ def take_down(
         raise DeployRunning(
             "A deploy is running. Take the app down once it has finished (the page shows when)."
         )
+    uncertain = next((r for r in rows if r.stop_reason == RECONCILE_REQUIRED), None)
+    if uncertain is not None:
+        if not confirm_reconcile:
+            raise DeployError(
+                "Remote state is uncertain. Confirm the old worker and remote commands "
+                "have stopped before reconciling."
+            )
+        if target is None or target.kind != DeployKind.SSH.value:
+            raise DeployError("The original SSH target is unavailable; reconcile it manually.")
+        # Explicit recovery removes both names, not the data volume. A failed
+        # remote cleanup leaves all records unchanged and still blocked.
+        targets(uncertain.kind).take_down(uncertain, target)
     moment = now()
     for row in rows:
-        if row.status == DeployStatus.LIVE.value and target is not None:
+        if uncertain is None and row.status == DeployStatus.LIVE.value and target is not None:
             try:
                 targets(row.kind).take_down(row, target)
             except DeployError as exc:
                 raise DeployError(f"Could not take the app down: {exc}") from exc
-        row.status, row.stopped_at, row.stop_reason = DeployStatus.STOPPED.value, moment, reason
+        if row.stop_reason == RECONCILE_REQUIRED:
+            row.stop_reason = "reconciled"
+            _append(row, "Operator reconciled the remote containers; data volume retained.")
+        else:
+            row.status, row.stopped_at, row.stop_reason = DeployStatus.STOPPED.value, moment, reason
     session.commit()
     return list(rows)
 
@@ -841,9 +941,14 @@ def fail_stale(session: Session, settings: Settings) -> list[FactoryDeployment]:
         .with_for_update(skip_locked=True)
     ).all()
     for row in rows:
-        row.error = "The worker deploying this stopped responding. Deploy again."
+        uncertain = row.kind == DeployKind.SSH.value and row.stop_reason == CUTOVER_PENDING
+        row.error = (
+            "The worker stopped during SSH cutover. Reconcile the remote state first."
+            if uncertain
+            else "The worker deploying this stopped responding. Deploy again."
+        )
         row.status, row.stopped_at = DeployStatus.FAILED.value, now()
-        row.stop_reason = "worker lost"
+        row.stop_reason = RECONCILE_REQUIRED if uncertain else "worker lost"
     if rows:
         session.commit()
     return list(rows)

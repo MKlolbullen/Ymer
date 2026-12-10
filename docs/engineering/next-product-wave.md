@@ -83,3 +83,6 @@ Migration 0027 records and backfills verified proposal, build and release
 relationships. The permission-filtered read-only lineage API and page/run
 panels expose the graph. No arbitrary edge creation is supported. Shared
 memory (SM-01) remains the next independent increment.
+
+
+The expanded reliability, intelligence, orchestration, blocks and production roadmap is tracked in [implementation-roadmap.md](implementation-roadmap.md). A-01 starts with fenced SSH cutover and explicit reconciliation; full leases, remote generation identities and data snapshots are follow-up work.

@@ -788,6 +788,7 @@ export type DeployTarget = {
 
 export type DeployState = {
   target: DeployTarget | null;
+  reconciliation_required: boolean;
   live: Deployment | null;
   deploying: Deployment | null;
   history: Deployment[];
@@ -840,7 +841,7 @@ export function useDeployActions(workspaceId: string, pageId: string) {
       onSuccess: set,
     }),
     takeDown: useMutation({
-      mutationFn: () => api<DeployState>(`${base(workspaceId, pageId)}/deploy`, { method: "DELETE" }),
+      mutationFn: (confirmReconcile?: boolean) => api<DeployState>(`${base(workspaceId, pageId)}/deploy${confirmReconcile ? "?confirm_reconcile=true" : ""}`, { method: "DELETE" }),
       onSuccess: set,
     }),
   };
