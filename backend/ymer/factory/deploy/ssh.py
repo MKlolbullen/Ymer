@@ -16,9 +16,9 @@ each deploy Ymer, over one SSH connection:
 5. once the new one answers and is recorded as live, retains the stopped predecessor
    until the next fenced cutover or take-down, and prunes old images. If the new one
    does not answer, or anything from the stop in step 3 on fails, it is removed and
-   the previous one is started again (over a new connection if the old one was lost). (Between steps 3 and 4
-   the app is down for as long as the new release takes to start, and requests may reach
-   the new release before it has been checked.)
+   the previous one is started again (over a new connection if the old one was lost).
+   Between steps 3 and 4 the app is down while the new release starts, and requests
+   may reach the new release before it has been checked.
 
 The server's host key is pinned on the first connection and checked on every one after.
 Commands are built only from values Ymer controls (names derived from the factory id,
