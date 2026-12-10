@@ -1,4 +1,4 @@
-# Ymer 1.0 release candidate acceptance (YM-05-09)
+# Ymer 1.0 release candidate acceptance (PP-09, product polish)
 
 Status: **verification in progress; not a release approval**. The repository version remains
 unchanged until all mandatory gates are satisfied. Do not tag or publish 1.0 based only
@@ -81,7 +81,7 @@ tagged-release process with approval. Final 1.0 requires the accepted RC and a
 documented rollback path.
 
 
-## Verified Phase 5 baseline (2026-12-05 UTC)
+## Verified product polish (PP) baseline (2026-12-05 UTC)
 
 PR #75 merged. Its final head `9f61e7fb16ea73e4efa7cd91047958044383bcde` passed
 [functional CI](https://github.com/MKlolbullen/Ymer/actions/runs/47566518099)

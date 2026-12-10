@@ -11,6 +11,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ymer.factory.artifacts import release_files, save_new_release
 from ymer.factory.package import changes_between
 from ymer.factory.packs import DEFAULT, PackError, pack_for
 from ymer.lineage import record_release
@@ -54,7 +55,7 @@ def recorded_pack(
 
 
 def can_preview(release: FactoryRelease) -> bool:
-    if "index.html" not in release.files:
+    if "index.html" not in release_files(release):
         return False
     try:
         return pack_for(release.stack_pack, release.stack).preview == "static"
@@ -88,24 +89,29 @@ def create_release(
     run_id: uuid.UUID | None,
     notes: str | None,
     user_id: uuid.UUID,
+    store: str = "db",
 ) -> FactoryRelease:
+    """Approve the working files as the next release. ``store`` is where its files go
+    (``ymer.factory.artifacts``): in ``object`` mode a failed upload raises ArtifactError
+    before the release exists."""
     files = current_files(session, project.page_id)
     previous = latest_release(session, project.page_id)
     number = (previous.number if previous else 0) + 1
     stack, pin = recorded_pack(session, project, run_id)
     release = FactoryRelease(
+        id=uuid.uuid4(),
         factory_id=project.page_id,
         number=number,
         run_id=run_id,
         stack=stack,
         stack_pack=pin,
         notes=(notes or "").strip() or None,
-        files=files,
         file_count=len(files),
         size=sum(len(c) for c in files.values()),
-        changes=changes_between(previous.files if previous else None, files),
+        changes=changes_between(release_files(previous) if previous else None, files),
         approved_by_id=user_id,
     )
+    save_new_release(session, release, files, store)
     session.add(release)
     session.flush()
     record_release(session, release)
@@ -163,6 +169,7 @@ def push_json(session: Session, push: FactoryPush) -> dict:
         "status": push.status,
         "commit_sha": push.commit_sha,
         "error": push.error,
+        "upgrade": push.upgrade,
         "pushed_by": _person(session, push.pushed_by_id),
         "created_at": _iso(push.created_at),
     }
@@ -199,7 +206,7 @@ def delivery_json(session: Session, project: FactoryProject, git_hosts: list[str
     latest = latest_release(session, project.page_id)
     count = session.scalar(select(func.count()).where(FactoryRelease.factory_id == project.page_id))
     files = current_files(session, project.page_id)
-    pending = changes_between(latest.files if latest else None, files) if files else None
+    pending = changes_between(release_files(latest) if latest else None, files) if files else None
     return {
         "latest_release": release_json(session, latest) if latest else None,
         "release_count": count,

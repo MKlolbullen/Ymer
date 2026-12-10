@@ -445,6 +445,12 @@ class FactoryRelease(Base):
     approved_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
+    # The files in object storage (ymer.factory.artifacts; None while only in ``files``):
+    # the object's key, "sha256:<hex>" of its bytes, its size, and {path: sha256} per file.
+    artifact_key: Mapped[str | None] = mapped_column(String(500))
+    artifact_digest: Mapped[str | None] = mapped_column(String(80))
+    artifact_size: Mapped[int | None] = mapped_column(Integer)
+    file_manifest: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -470,6 +476,46 @@ class FactoryPush(Base):
     commit_sha: Mapped[str | None] = mapped_column(String(64))
     error: Mapped[str | None] = mapped_column(Text)
     pushed_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    # How the push met the branch (ymer.factory.upgrade): the release it upgraded from,
+    # the branch head it was planned on, the human changes it kept and how conflicts
+    # were resolved. None for pushes before YM-05.
+    upgrade: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class FactoryImport(Base):
+    """A repository read into a factory's working files, pinned to one commit (YM-05-03).
+
+    Tokens are used once and never stored. ``status`` is imported, unchanged or failed."""
+
+    __tablename__ = "factory_imports"
+    __table_args__ = (Index("ix_factory_imports_factory_id", "factory_id"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    remote: Mapped[str] = mapped_column(String(500), nullable=False)
+    ref: Mapped[str] = mapped_column(String(200), nullable=False)  # as asked: branch or sha
+    commit_sha: Mapped[str | None] = mapped_column(String(64))  # what it resolved to
+    tree_digest: Mapped[str | None] = mapped_column(String(80))  # sha256 of the files read
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    # The release the repository said it came from (its product manifest), if any.
+    base_release: Mapped[int | None] = mapped_column(Integer)
+    # {applied: {added, changed, removed}, kept: [...], skipped: [...], conflicts: [...],
+    #  resolutions: {...}, adapted_from}
+    details: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    imported_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     created_at: Mapped[datetime] = mapped_column(

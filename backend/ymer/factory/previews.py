@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 
 from ymer.config import Settings
 from ymer.factory.apps import AppHost, AppHostError, limits_for, resolve_kind, wait_http
+from ymer.factory.artifacts import release_files
 from ymer.factory.container import ensure_image
 from ymer.factory.packs import Pack, PackError, pack_for
 from ymer.factory.sandbox import clip
@@ -129,7 +130,7 @@ def preview_kind(release: FactoryRelease, settings: Settings) -> str | None:
     except PackError:
         return None
     if pack.preview == "static":
-        return "static" if "index.html" in release.files else None
+        return "static" if "index.html" in release_files(release) else None
     if pack.preview == "container" and pack.container and live_enabled(settings):
         return "live"
     return None
@@ -299,7 +300,7 @@ def execute(session: Session, preview_id: uuid.UUID, host: AppHost | None, setti
     row.host = host.name
     session.commit()
     try:
-        built = ensure_image(host, row.factory_id, release.files, pack, settings)
+        built = ensure_image(host, row.factory_id, release_files(release), pack, settings)
         row.image = built.image
         row.simulated = built.simulated
         _append(row, built.output)

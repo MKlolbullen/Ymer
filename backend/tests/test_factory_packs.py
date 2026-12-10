@@ -14,6 +14,7 @@ import pytest
 from tests.test_factory import _approved_brief, team  # noqa: F401 (fixture)
 from ymer.db import db_session
 from ymer.factory import packs
+from ymer.factory.handoff import ReleaseInfo, handoff_files
 from ymer.factory.package import package_files
 from ymer.factory.packs import (
     BUILTIN,
@@ -77,8 +78,25 @@ def test_delivered_files_match_what_the_stacks_produced_before_packs(key):
     )
     # "<sha256 as a decimal number> <path>" per file: hex digests next to names such as
     # api-smoke.py look like API keys to the repository's secret scanner.
-    got = [f"{int(hashlib.sha256(c.encode()).hexdigest(), 16)} {p}" for p, c in sorted(out.items())]
+    # The handoff files (YM-05, ymer.factory.handoff) are new; everything else is as before.
+    handoff = set(handoff_files(_info(key)))
+    got = [
+        f"{int(hashlib.sha256(c.encode()).hexdigest(), 16)} {p}"
+        for p, c in sorted(out.items())
+        if p not in handoff
+    ]
     assert got == expected
+
+
+def _info(key: str) -> ReleaseInfo:
+    return ReleaseInfo(
+        factory_id="unknown",
+        app="Demo",
+        number=3,
+        when=datetime(2026, 1, 2),
+        pack=packs.get_pack(key),
+        files={"main.py": "x"},
+    )
 
 
 def test_the_built_in_catalog_keeps_the_stack_order_and_fields():

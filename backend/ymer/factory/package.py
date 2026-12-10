@@ -13,7 +13,12 @@ already wrote a file with that name:
   that runs them (GitHub Actions and/or GitLab CI, see ``ymer.factory.workflows``). The
   scripts always come from Ymer's templates, so the CI runs exactly what Ymer checked.
 
-These files come from the stack pack, not from the model.
+- the handoff files (``ymer.factory.handoff``): the product manifest
+  ``.ymer/product.yaml``, a dev container, README, AGENTS.md, architecture docs, an ADR,
+  a runbook, licence notices and an SBOM, so the customer can own and run the app
+  without Ymer.
+
+These files come from the stack pack and the release, not from the model.
 """
 
 import io
@@ -21,6 +26,8 @@ import zipfile
 from datetime import datetime
 
 from ymer.factory.ci_scripts import ci_files
+from ymer.factory.handoff import MANIFEST_PATH, ReleaseInfo, dump_manifest, handoff_files
+from ymer.factory.handoff import product_manifest as make_manifest
 from ymer.factory.packs import Pack, get_pack
 from ymer.factory.workflows import PROVIDERS, workflow_files
 
@@ -64,20 +71,40 @@ def package_files(
     when: datetime,
     requests: list[str] | None = None,
     ci: tuple[str, ...] = PROVIDERS,
+    factory_id: str | None = None,
+    architecture: str = "",
+    handoff: bool = True,
 ) -> dict[str, str]:
     """The release's files plus the standard ones it does not already have, and the check
-    scripts (always Ymer's own). ``ci`` names the CI systems to write a workflow for."""
+    scripts (always Ymer's own). ``ci`` names the CI systems to write a workflow for.
+    With ``factory_id`` the product manifest is written too (Ymer's own, like the checks).
+    ``handoff=False`` packages a release as Ymer delivered it before YM-05 (no handoff
+    files), which is what an upgrade of such a repository merges against."""
     pack = get_pack(stack)
+    info = ReleaseInfo(
+        factory_id=factory_id or "unknown",
+        app=app,
+        number=number,
+        when=when,
+        pack=pack,
+        files=dict(files),
+        architecture=architecture,
+    )
     extra = {
         "RELEASE.md": release_readme(app, number, pack, notes, when, requests),
         **pack.deliver_files(),
         **workflow_files(pack, ci),
+        **(handoff_files(info) if handoff else {}),
     }
     out = dict(files)
     for path, content in extra.items():
         if content and path not in out:
             out[path] = content
     out.update(ci_files(pack))
+    if factory_id:
+        out[MANIFEST_PATH] = dump_manifest(make_manifest(info))
+    else:
+        out.pop(MANIFEST_PATH, None)  # never deliver a manifest Ymer did not write
     return out
 
 
