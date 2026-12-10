@@ -562,9 +562,21 @@ def write_brief(workspace_id: uuid.UUID, page_id: uuid.UUID):
     project.brief_generated_at = datetime.now(UTC)
     project.stage = FactoryStage.BRIEF.value
     db_session.flush()
+    _tell_customer_brief(project)
     data = factory_json(scope, page, project)
     db_session.commit()
     return jsonify(factory=data, demo=ai.demo), 201
+
+
+def _tell_customer_brief(project: FactoryProject) -> None:
+    """A customer who follows this factory (``ymer.portal``) hears the brief is ready."""
+    from ymer.portal import customer_of, open_questions
+    from ymer.portal_mail import notify_customer_safely
+
+    customer = customer_of(db_session, project.page_id)
+    if customer is not None:
+        count = open_questions(db_session, project)
+        notify_customer_safely(db_session, customer, "brief", count=count)
 
 
 # --- questions ------------------------------------------------------------------------

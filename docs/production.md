@@ -96,6 +96,17 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   SSH instead (the Deploy section of the factory's Deliver step sets that up: Ymer makes
   a key and shows the line to add to `~/.ssh/authorized_keys`). If that server is a
   private address on Ymer's network, set `YMER_FACTORY_DEPLOY_SSH_ALLOW_PRIVATE=true`.
+- Email for the customer portal: `YMER_SMTP_HOST` (`host:port`, 587 when left out),
+  `YMER_SMTP_FROM`, and `YMER_SMTP_USER` / `YMER_SMTP_PASSWORD` when the server needs
+  them. These are the same settings the alert emails below use. With them set, customers
+  get their private link by email when they send a request, and hear when the team takes
+  it on, writes, has a brief to sign off, a release to try, or their app goes live; the
+  team hears whenever a customer does something. Ymer uses STARTTLS (or TLS from the
+  start on port 465) and never sends a password over a plain connection; for a relay on
+  the same machine without a password, set `YMER_SMTP_SECURITY=none`. Check it with
+  `ymerctl compose exec api flask --app wsgi send-email --test you@example.com`.
+  Without these settings email stays off and portal links are passed on by hand.
+  Links in emails start with `YMER_PUBLIC_URL`.
 - Alert receivers and backup settings, below.
 
 ### Secrets

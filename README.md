@@ -331,6 +331,7 @@ Workspace owners can publish a public intake form under **Customer portal** so e
 - **Sign off the brief:** Customers read the drafted brief, answer open questions and sign off that exact version before the team approves it.
 - **Review and accept releases:** Customers test live container previews, download releases, request changes (which feed straight into the factory's change list) or accept a release to trigger automatic deployment.
 - **Scoped conversation:** One project thread captures messages, answers and sign-offs while keeping workspace pages, architecture, logs and unreleased code private. The intake form includes bot traps and rate limits.
+- **Email at each step (optional):** With an SMTP server set (`YMER_SMTP_HOST`, `YMER_SMTP_FROM`), customers get their private link by email and hear when the request is taken on, the team writes, a brief is ready to sign off, a release is ready or the app is live. The team hears about every customer message, answer, sign-off, acceptance and change request. A customer who lost their link asks for a new one by email at `/portal`. Owners choose who gets what under **Customer portal**.
 
 <table>
   <tr>

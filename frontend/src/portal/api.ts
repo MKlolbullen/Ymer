@@ -89,7 +89,7 @@ export type PortalProject = {
   submitted_at: string;
 };
 
-export type IntakeForm = { title: string; intro: string; team: string; platforms: string[] };
+export type IntakeForm = { title: string; intro: string; team: string; platforms: string[]; emails?: boolean };
 
 export type IntakeAnswers = {
   name: string;
@@ -240,7 +240,7 @@ export function useCustomerActions(workspaceId: string, pageId: string) {
     void qc.invalidateQueries({ queryKey: factoryKey(workspaceId, pageId) });
     void qc.invalidateQueries({ queryKey: ["intake-portal", workspaceId] });
   };
-  type Answer = { customer: TeamCustomer; path?: string };
+  type Answer = { customer: TeamCustomer; path?: string; emailed?: boolean };
   const call = (path: string, method = "POST", json?: unknown) => api<Answer>(`${url}${path}`, { method, json });
   return {
     accept: useMutation({ mutationFn: () => call("/accept"), onSuccess }),
@@ -253,14 +253,28 @@ export function useCustomerActions(workspaceId: string, pageId: string) {
   };
 }
 
-export type IntakePortal = { enabled: boolean; title: string; intro: string; path: string; folder_page_id: string | null };
+export type IntakePortal = {
+  enabled: boolean;
+  title: string;
+  intro: string;
+  path: string;
+  folder_page_id: string | null;
+  /** Email customers about their project's steps (when the server sends email). */
+  email_customers: boolean;
+  /** Email the team when a customer does something. */
+  email_team: boolean;
+  /** Where the team's notices go; null: the workspace's owners. */
+  team_email: string | null;
+};
 export type CustomerListItem = Omit<TeamCustomer, "events"> & { page_id: string; title: string };
 
 export function useIntakePortal(workspaceId: string) {
   return useQuery({
     queryKey: ["intake-portal", workspaceId],
     queryFn: () =>
-      api<{ portal: IntakePortal | null; can_edit: boolean; projects: CustomerListItem[] }>(`/workspaces/${workspaceId}/intake-portal`),
+      api<{ portal: IntakePortal | null; can_edit: boolean; email: boolean; projects: CustomerListItem[] }>(
+        `/workspaces/${workspaceId}/intake-portal`,
+      ),
   });
 }
 
@@ -269,7 +283,9 @@ export function useIntakePortalActions(workspaceId: string) {
   const onSuccess = () => void qc.invalidateQueries({ queryKey: ["intake-portal", workspaceId] });
   return {
     save: useMutation({
-      mutationFn: (body: Partial<Pick<IntakePortal, "enabled" | "title" | "intro">>) =>
+      mutationFn: (
+        body: Partial<Pick<IntakePortal, "enabled" | "title" | "intro" | "email_customers" | "email_team">> & { team_email?: string },
+      ) =>
         api<{ portal: IntakePortal }>(`/workspaces/${workspaceId}/intake-portal`, { method: "PUT", json: body }),
       onSuccess,
     }),
@@ -279,6 +295,10 @@ export function useIntakePortalActions(workspaceId: string) {
     }),
   };
 }
+
+/** Ask for new private links by email, for the projects sent in from this address. */
+export const requestLostLink = (email: string) =>
+  publicApi<{ sent: boolean }>("/portal/lost-link", { method: "POST", json: { email } });
 
 /** A full link to share, from a path the API answered. */
 export const absolute = (path: string) => `${window.location.origin}${path}`;

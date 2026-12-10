@@ -118,7 +118,22 @@ def create_release(
     ):
         change.status, change.release_id = ChangeStatus.RELEASED.value, release.id
     session.flush()
+    _tell_customer(session, project, release)
     return release
+
+
+def _tell_customer(session: Session, project: FactoryProject, release: FactoryRelease) -> None:
+    """A customer who follows this factory (``ymer.portal``) hears a release is ready."""
+    from ymer.portal import customer_of
+    from ymer.portal_mail import notify_customer_safely
+
+    notify_customer_safely(
+        session,
+        customer_of(session, project.page_id),
+        "release",
+        number=release.number,
+        body=release.notes or "",
+    )
 
 
 def release_requests(session: Session, release: FactoryRelease) -> list[FactoryChange]:

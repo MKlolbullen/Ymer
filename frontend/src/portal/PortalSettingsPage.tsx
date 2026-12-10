@@ -61,6 +61,61 @@ function Settings({ portal }: { portal: IntakePortal | null }) {
   );
 }
 
+/** Who hears what by email. Shown once the portal exists; explains how to turn email on when
+ * the server cannot send it. */
+function EmailSettings({ portal, serverSends }: { portal: IntakePortal; serverSends: boolean }) {
+  const { workspace } = useWorkspaceLayout();
+  const { save } = useIntakePortalActions(workspace.id);
+  const [teamEmail, setTeamEmail] = useState(portal.team_email ?? "");
+  useEffect(() => setTeamEmail(portal.team_email ?? ""), [portal.team_email]);
+
+  return (
+    <section className="space-y-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800" aria-labelledby="portal-email">
+      <h2 id="portal-email" className="font-semibold">Email</h2>
+      {!serverSends && (
+        <p className="rounded-md bg-amber-50 p-3 text-sm text-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">
+          This server does not send email yet, so customers' links are shown on screen only and nobody is told about new activity. Your
+          administrator can turn it on by setting <code>YMER_SMTP_HOST</code> and <code>YMER_SMTP_FROM</code> in the server's settings.
+        </p>
+      )}
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-1" checked={portal.email_customers} disabled={save.isPending} onChange={(e) => save.mutate({ email_customers: e.target.checked })} />
+        <span>
+          Email customers about their project
+          <span className="block text-xs text-zinc-500">
+            Their private link when they send a request, and a note when you take it on or decline it, write to them, have a brief to sign
+            off, a release to try, or their app goes live.
+          </span>
+        </span>
+      </label>
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-1" checked={portal.email_team} disabled={save.isPending} onChange={(e) => save.mutate({ email_team: e.target.checked })} />
+        <span>
+          Email the team when a customer does something
+          <span className="block text-xs text-zinc-500">New requests, messages, answers, sign-offs, accepted releases and change requests.</span>
+        </span>
+      </label>
+      <form
+        className="flex flex-wrap items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate({ team_email: teamEmail.trim() });
+        }}
+      >
+        <label className="block min-w-64 flex-1 space-y-1">
+          <span className="text-sm font-medium">Team address (optional)</span>
+          <span className="block text-xs text-zinc-500">Team notices go here, and customers' replies to our emails. Empty: the workspace's owners.</span>
+          <input className={fieldClass} type="email" value={teamEmail} onChange={(e) => setTeamEmail(e.target.value)} maxLength={320} placeholder="projects@example.com" />
+        </label>
+        <button className={quiet} disabled={save.isPending || teamEmail.trim() === (portal.team_email ?? "")}>
+          Save address
+        </button>
+      </form>
+      {!!save.error && <p className="text-sm text-rose-600">{errorText(save.error, "Could not save.")}</p>}
+    </section>
+  );
+}
+
 /** The workspace's customer portal: the intake form (owners) and the requests that came in. */
 export function PortalSettingsPage() {
   const { workspace, setHeader } = useWorkspaceLayout();
@@ -77,6 +132,7 @@ export function PortalSettingsPage() {
         <p className="mt-1 text-sm text-zinc-500">Take ideas from customers who are not members of this workspace, and keep them in the loop while the Factory builds.</p>
       </div>
       {data.data?.can_edit && <Settings portal={data.data.portal} />}
+      {data.data?.can_edit && data.data.portal && <EmailSettings portal={data.data.portal} serverSends={data.data.email} />}
       <section aria-labelledby="portal-requests">
         <h2 id="portal-requests" className="mb-2 font-semibold">Requests</h2>
         {data.data && data.data.projects.length === 0 && <p className="text-sm text-zinc-500">No requests yet.</p>}

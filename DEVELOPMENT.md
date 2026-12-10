@@ -1169,6 +1169,36 @@ flask --app wsgi factory-skill-eval --model default   # do models load the right
 flask --app wsgi factory-eval --skills none --out /tmp/no-skills.json
 ```
 
+### Customer portal email
+
+Code: `ymer/mail/` (the outbox and SMTP), `ymer/portal_mail.py` (who hears what), hooks
+in `ymer/api/portal.py`, the brief (`ymer/api/factory.py`), releases
+(`ymer/factory/releases.py`) and deploys (`ymer/factory/deploy/`). Table `email_outbox`
+and the portal's `email_customers`, `email_team` and `team_email` (migration 0031).
+
+- **On or off**: `YMER_EMAIL_BACKEND=auto` (the default) sends over SMTP when
+  `YMER_SMTP_HOST` and `YMER_SMTP_FROM` are set, and is off otherwise. `log` writes each
+  email to the log instead, which is handy in development. With email off nothing is
+  queued and the portal works as before.
+- **Durable**: `mail.queue` adds a row in the caller's transaction, so a rolled-back
+  change sends nothing. After the request, a background thread sends what is due; the
+  factory worker sweeps the outbox every few seconds too (deploys queue mail there, and
+  failed sends are retried after 1, 4, 16 and 64 minutes, then every 4 hours, up to
+  `YMER_EMAIL_MAX_ATTEMPTS`). Rows are locked with `SKIP LOCKED`, so a message is never
+  sent twice. Sent and given-up messages keep no body (it can hold a private link).
+- **Private links**: only the first email and a link asked for again carry the link,
+  because it is never stored. Later emails point to `/portal`, where a customer enters
+  their email and gets new links for the projects sent in from it
+  (`POST /api/portal/lost-link`, always 202, rate limited per address and per email).
+  A link the team turned off is not brought back that way.
+- **Team notices** go to the portal's team address when set, otherwise to the
+  workspace's owners, with a link to the factory page.
+- **Checking SMTP**: `flask --app wsgi send-email --test you@example.com` sends one
+  message now and prints the server's error if it fails; `send-email` alone sends what is
+  due. STARTTLS is used when offered; without it, Ymer refuses to log in
+  (`YMER_SMTP_SECURITY=none` allows a plain relay; `ssl` or port 465 uses TLS from the
+  start).
+
 ## Releasing
 
 The version lives in `VERSION` as SemVer (`0.1.0-beta.1`). `scripts/version.py` copies it into

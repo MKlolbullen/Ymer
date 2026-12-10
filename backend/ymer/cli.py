@@ -118,11 +118,28 @@ def register_cli(app: Flask) -> None:
                 if not worked:
                     time.sleep(interval)
 
+        def mail_loop() -> None:
+            from ymer import mail
+            from ymer.db import db_session
+
+            settings = settings_for(flask_app)
+            while True:
+                with flask_app.app_context():
+                    try:
+                        mail.deliver_due(db_session, settings)
+                    except Exception:  # noqa: BLE001 - keep sweeping after any failure
+                        log.exception("Sending queued email failed; trying again")
+                    finally:
+                        db_session.remove()
+                time.sleep(max(interval, 5.0))
+
         if not once:
             # Live previews and deploys have threads of their own, so they never wait for
             # a build (or each other).
             threading.Thread(target=previews_loop, name="factory-previews", daemon=True).start()
             threading.Thread(target=deploys_loop, name="factory-deploys", daemon=True).start()
+            # The email outbox: mail queued outside a request (deploys) and retries.
+            threading.Thread(target=mail_loop, name="ymer-mail", daemon=True).start()
         while True:
             heartbeat("factory-worker")
             worked = work_once(flask_app)
@@ -134,6 +151,39 @@ def register_cli(app: Flask) -> None:
                 return
             if not worked:
                 time.sleep(interval)
+
+    @app.cli.command("send-email")
+    @click.option("--test", "test_to", metavar="ADDRESS", help="Send a test email here, now.")
+    def send_email(test_to: str | None) -> None:
+        """Send the queued email that is due (or, with --test, check the SMTP settings)."""
+        from ymer import mail
+        from ymer.db import db_session
+
+        settings = settings_for(current_app)
+        backend = mail.backend_of(settings)
+        if backend == "off":
+            raise click.ClickException(
+                "Email is off. Set YMER_SMTP_HOST and YMER_SMTP_FROM (and YMER_SMTP_USER and "
+                "YMER_SMTP_PASSWORD when the server needs them), then restart."
+            )
+        if test_to:
+            try:
+                mail.send(
+                    settings,
+                    mail.Outgoing(
+                        to=test_to,
+                        subject="Ymer test email",
+                        body="Ymer can send email. Customers and your team will now hear "
+                        "about customer portal projects.\n",
+                        reply_to=None,
+                        kind="test",
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - show the SMTP error as it is
+                raise click.ClickException(f"Sending failed: {exc}") from exc
+            click.echo(f"Sent a test email to {test_to} ({backend}).")
+            return
+        click.echo(f"Sent {mail.deliver_due(db_session, settings)} email(s).")
 
     @app.cli.command("ai-reindex")
     @click.option("--workspace", "workspace_id", default=None, help="Only this workspace id.")
