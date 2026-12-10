@@ -603,7 +603,10 @@ def _claim(session: Session, where, seconds: int) -> Claim | None:
 
 
 def claim_next(
-    session: Session, factory_id: uuid.UUID | None = None, *, seconds: int = lease.DEFAULT_LEASE_SECONDS
+    session: Session,
+    factory_id: uuid.UUID | None = None,
+    *,
+    seconds: int = lease.DEFAULT_LEASE_SECONDS,
 ) -> Claim | None:
     """Claim the oldest queued deployment (of one factory, if given) whose factory has
     no deploy running."""
@@ -680,6 +683,7 @@ def _execute_claim(
             held.token,
             settings.factory_lease_seconds,
             max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 600,
+            strict_expiry=True,
         )
     try:
         if beat is not None:
@@ -833,6 +837,11 @@ def _execute_held(
     if not _still_ours(session, row, held):
         _abandon(session, row, outcome, targets)
         return
+    if not cutover:
+        try:
+            guard()
+        except DeployError as exc:
+            return fail(str(exc))
     row.url, row.handle, row.upstream = outcome.url, outcome.handle, outcome.upstream
     row.image, row.static, row.simulated = outcome.image, outcome.static, outcome.simulated
     row.app_port = outcome.app_port

@@ -15,9 +15,7 @@ depends_on = None
 
 def upgrade() -> None:
     op.add_column("factory_deployments", sa.Column("lease_owner", sa.String(120)))
-    op.add_column(
-        "factory_deployments", sa.Column("lease_expires_at", sa.DateTime(timezone=True))
-    )
+    op.add_column("factory_deployments", sa.Column("lease_expires_at", sa.DateTime(timezone=True)))
     op.add_column(
         "factory_deployments",
         sa.Column("lease_token", sa.Integer(), nullable=False, server_default="0"),

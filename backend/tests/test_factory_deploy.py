@@ -1009,7 +1009,8 @@ def test_remote_generation_drift_blocks_cutover(app, client, team):
     work_deploys_once(app)
     assert deploy.reconciliation_required(db_session, target.factory_id)
     assert server.running
-    assert not any(c.startswith(("docker stop", "docker rename", "docker rm")) for c in server.commands)
+    mutations = ("docker stop", "docker rename", "docker rm")
+    assert not any(c.startswith(mutations) for c in server.commands)
 
 
 def test_lease_expiry_fences_worker_before_remote_changes(app, client, team):
@@ -1022,8 +1023,14 @@ def test_lease_expiry_fences_worker_before_remote_changes(app, client, team):
     held = deploy.claim_next(db_session)
     row = db_session.get(FactoryDeployment, held.deployment_id)
     assert row.lease_token == held.token
+    from ymer.factory.lease import _renew
+
+    table = FactoryDeployment.__table__
+    assert db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True)).rowcount == 1
     row.lease_expires_at = deploy.now() - timedelta(seconds=1)
     db_session.commit()
+    renewed = db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True))
+    assert renewed.rowcount == 0
     settings = app.extensions["ymer_settings"]
     assert deploy.fail_stale(db_session, settings) == [row]
     assert row.lease_token > held.token and row.lease_owner is None

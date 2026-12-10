@@ -140,7 +140,10 @@ def inspect_generation(remote: Remote, name: str) -> RemoteGeneration | None:
             return None
         raise DeployError("Could not verify the remote container identity.")
     try:
-        image, generation, running = json.loads(output)
+        identity = json.loads(output)
+        if not isinstance(identity, list) or len(identity) != 3:
+            raise ValueError("Invalid identity")
+        image, generation, running = identity
         if (
             not isinstance(image, str)
             or (generation is not None and not isinstance(generation, str))

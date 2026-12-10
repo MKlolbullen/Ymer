@@ -270,7 +270,8 @@ def check_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
         state = "unknown"
         if code == 0:
             try:
-                state = remote_state(remote, target, deploy.live_deployment(db_session, project.page_id))
+                live = deploy.live_deployment(db_session, project.page_id)
+                state = remote_state(remote, target, live)
             except deploy.DeployError:
                 state = "unknown"
     except deploy.DeployError as exc:
