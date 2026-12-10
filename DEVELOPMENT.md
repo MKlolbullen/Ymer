@@ -595,11 +595,30 @@ stage after a passing build is `built`.
   images (`infra/factory/`) carry each stack's test tools, because there is no network
   to install anything. `modal` does the same on Modal's hosted sandboxes (see below).
   `fake` runs nothing: it parses Python with `ast` and counts tests.
+- **Parallel builds** (`ymer/factory/plan.py`, `scheduler.py`, `merge.py`): a build runs
+  a frozen, numbered snapshot of the task plan (tasks and their "Depends on" edges, in
+  `factory_plans` / `factory_plan_tasks` / `factory_plan_edges`; the database refuses
+  updates to them). A dependency that names no task, an ambiguous name or a cycle is
+  refused when the build is queued (409, naming the tasks). Every task whose
+  dependencies are Done is ready, and up to `YMER_FACTORY_PARALLEL_TASKS` are built at
+  once, each in its own copy of the files (`factory_task_attempts`), across at most
+  `YMER_FACTORY_WORKSPACE_PARALLEL_TASKS` per workspace (each build may always run one).
+  Until the app has files of its own, one task runs at a time. A finished task's changes
+  are merged into the app's files with a three-way merge (`git merge-file` per file);
+  if other tasks changed the files meanwhile, the merged files are tested again before
+  they are saved. A clash, or failing tests after the merge, starts the task again on the
+  newer files (`YMER_FACTORY_MERGE_RETRIES` times), then stops it for a person with the
+  clashing paths on the attempt. `GET /runs/<id>` returns the plan with each task's level,
+  needs and status (done, building, blocked, conflict, waiting, stopped, to do), which
+  the Build section draws as columns. `YMER_FACTORY_PARALLEL_TASKS=1` builds one task at
+  a time, as before. See [Parallel builds](docs/engineering/parallel-builds.md).
 - **Stopping and budgets**: `POST /runs/<id>/stop` stops a queued run at once and a
-  running one after its current step. A run fails at the first blocked task, after
-  `YMER_FACTORY_TASK_STEPS` steps on one task, or when it reaches
-  `YMER_FACTORY_MAX_STEPS` or `YMER_FACTORY_MAX_TOKENS`. A task left In progress goes
-  back to To do. Files written so far are kept, so the next build continues.
+  running one after its current step. A blocked task (or one that used
+  `YMER_FACTORY_TASK_STEPS` steps, or a clash) stops only the tasks that need it; the
+  others carry on and the run fails at the end. Reaching `YMER_FACTORY_MAX_STEPS` or
+  `YMER_FACTORY_MAX_TOKENS`, or a stop, ends the whole run. Tasks left In progress go back
+  to To do. An unfinished task's files stay on its attempt, not in the app's files; the
+  next build of that task picks them up where the app's files have not moved on.
 - **Crash recovery (leases)**: a worker that claims a build or a check run takes a lease
   on it (`ymer/factory/lease.py`): its name, an expiry in database time, and a fencing
   token that goes up on every claim. A heartbeat thread renews the lease every third of
@@ -639,6 +658,9 @@ stage after a passing build is `built`.
   | `YMER_FACTORY_COMMAND_TIMEOUT` | `300` | Seconds per command |
   | `YMER_FACTORY_MAX_STEPS` | `300` | Model steps per build |
   | `YMER_FACTORY_TASK_STEPS` | `30` | Model steps per task |
+  | `YMER_FACTORY_PARALLEL_TASKS` | `3` | Independent tasks of one build built at the same time (1: one at a time) |
+  | `YMER_FACTORY_WORKSPACE_PARALLEL_TASKS` | `6` | Tasks building at once across a workspace's builds (each build may always run one) |
+  | `YMER_FACTORY_MERGE_RETRIES` | `1` | Times a task whose changes clash is started again on the newer files before it stops for a person |
   | `YMER_FACTORY_MAX_TOKENS` | `3000000` | Tokens per build (cache reads count a tenth) |
 
 Assumptions for F3, open to change:
