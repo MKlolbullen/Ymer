@@ -2,6 +2,7 @@
 """One-step deploy: targets, the deploy proxy, SSH deploys and deploying on acceptance."""
 
 import io
+import json
 import tarfile
 import uuid
 from datetime import timedelta
@@ -363,6 +364,7 @@ class FakeServer:
         self.closed = 0
         self.status: int | None = 200
         self.containers: dict[str, bool] = {}  # name -> running
+        self.identities: dict[str, tuple[str, str | None]] = {}
         self.build_fails = False
 
     @property
@@ -376,17 +378,29 @@ class FakeServer:
         if command.startswith("docker build"):
             return (1, "npm ERR!") if self.build_fails else (0, "Successfully built")
         if command.startswith("docker container inspect"):
-            return (0, "[]") if words[-1] in self.containers else (1, "No such container")
+            name = words[-1]
+            if name not in self.containers:
+                return 1, "No such container"
+            if "--format" in words:
+                image, generation = self.identities.get(name, ("unmanaged:latest", None))
+                return 0, json.dumps([image, generation, self.containers[name]])
+            return 0, "[]"
         if command.startswith("docker run"):
             name = words[words.index("--name") + 1]
             if name in self.containers:
                 return 125, "Conflict. The container name is already in use"
             self.containers[name] = True
+            generation = next(
+                (word.split("=", 1)[1] for word in words if word.startswith("ymer.generation=")),
+                None,
+            )
+            self.identities[name] = (words[-1], generation)
             return 0, "abc123"
         if command.startswith("docker inspect"):
             return 0, "true\n" if self.containers.get(words[-1]) else "false\n"
         if command.startswith("docker rm -f"):
             self.containers.pop(words[-1], None)
+            self.identities.pop(words[-1], None)
             return 0, ""
         if command.startswith("docker stop"):
             if words[-1] not in self.containers:
@@ -398,6 +412,8 @@ class FakeServer:
             if old not in self.containers or new in self.containers:
                 return 1, "Error response from daemon: rename failed"
             self.containers[new] = self.containers.pop(old)
+            if old in self.identities:
+                self.identities[new] = self.identities.pop(old)
             return 0, ""
         if command.startswith("docker start"):
             if words[-1] not in self.containers:
@@ -598,6 +614,7 @@ def test_ssh_puts_a_release_left_aside_back_before_the_next_deploy(app, client, 
     container, _rows = _live_then_armed(app, client, team, server)
     # As if a deploy died between setting the old release aside and starting the new.
     server.containers = {f"{container}-previous": False}
+    server.identities = {f"{container}-previous": server.identities[container]}
     server.commands.clear()
     client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
     work_deploys_once(app)
@@ -960,6 +977,7 @@ def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
     settings = app.extensions["ymer_settings"]
     timeout = max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 601
     row.claimed_at = deploy.now() - timedelta(seconds=timeout)
+    row.lease_expires_at = deploy.now() - timedelta(seconds=1)
     db_session.commit()
     assert deploy.fail_stale(db_session, settings) == [row]
     assert row.stop_reason == deploy.RECONCILE_REQUIRED
@@ -969,3 +987,56 @@ def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
     assert response.status_code == 200
     assert not response.get_json()["reconciliation_required"]
     assert deploy.claim_next(db_session) is None
+
+
+def test_remote_generation_drift_blocks_cutover(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    target = _ssh_target(client, team)
+    container, _, _ = names(target)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    live = deploy.live_deployment(db_session, target.factory_id)
+    assert live.remote_generation == str(live.id)
+    assert client.post(f"{team.url}/deploy/check", headers=h).json["remote_state"] == "matched"
+    image, _ = server.identities[container]
+    server.identities[container] = (image, str(uuid.uuid4()))
+    assert client.post(f"{team.url}/deploy/check", headers=h).json["remote_state"] == "drift"
+    server.commands.clear()
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    assert deploy.reconciliation_required(db_session, target.factory_id)
+    assert server.running
+    mutations = ("docker stop", "docker rename", "docker rm")
+    assert not any(c.startswith(mutations) for c in server.commands)
+
+
+def test_lease_expiry_fences_worker_before_remote_changes(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    target = _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    held = deploy.claim_next(db_session)
+    row = db_session.get(FactoryDeployment, held.deployment_id)
+    assert row.lease_token == held.token
+    from ymer.factory.lease import _renew
+
+    table = FactoryDeployment.__table__
+    renewed = db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True))
+    assert renewed.rowcount == 1
+    row.lease_expires_at = deploy.now() - timedelta(seconds=1)
+    db_session.commit()
+    renewed = db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True))
+    assert renewed.rowcount == 0
+    settings = app.extensions["ymer_settings"]
+    assert deploy.fail_stale(db_session, settings) == [row]
+    assert row.lease_token > held.token and row.lease_owner is None
+    from ymer.factory.runner import deploy_targets_for
+
+    deploy.execute(db_session, held, deploy_targets_for(app), settings)
+    assert not server.commands
+    assert not deploy.reconciliation_required(db_session, target.factory_id)

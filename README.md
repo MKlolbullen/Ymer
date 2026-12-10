@@ -529,3 +529,6 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 ### Next engineering milestones
 
 See the [sequenced implementation plan](docs/engineering/implementation-roadmap.md) for deployment reliability, shared intelligence, multi-agent execution, composable blocks and production maturity. Container rollback is not an application-data snapshot or database rollback.
+
+
+Deployment reliability includes renewable worker leases and SSH generation verification on the development branch; see [Factory documentation](docs/wiki/Factory.md). Remote drift is not automatically adopted and container rollback does not restore application data.

@@ -123,11 +123,14 @@ def expired(model: Any, seconds: int = DEFAULT_LEASE_SECONDS) -> Any:
     )
 
 
-def _renew(table: Table, row_id: uuid.UUID, token: int, seconds: int) -> Any:
-    return (
-        update(table)
-        .where(table.c.id == row_id, table.c.lease_token == token)
-        .values(lease_expires_at=lease_until(seconds), heartbeat_at=func.clock_timestamp())
+def _renew(
+    table: Table, row_id: uuid.UUID, token: int, seconds: int, *, strict_expiry: bool = False
+) -> Any:
+    statement = update(table).where(table.c.id == row_id, table.c.lease_token == token)
+    if strict_expiry:
+        statement = statement.where(table.c.lease_expires_at > func.clock_timestamp())
+    return statement.values(
+        lease_expires_at=lease_until(seconds), heartbeat_at=func.clock_timestamp()
     )
 
 
@@ -146,11 +149,14 @@ class Heartbeat(threading.Thread):
         token: int,
         seconds: int,
         stall_seconds: float | None = None,
+        *,
+        strict_expiry: bool = False,
     ):
         super().__init__(name=f"factory-heartbeat-{row_id}", daemon=True)
         self.engine, self.table, self.row_id = engine, table, row_id
         self.token, self.seconds = token, seconds
         self.stall_seconds = stall_seconds
+        self.strict_expiry = strict_expiry
         self.last_progress = time.monotonic()
         self.stopped = threading.Event()
         self.lost = threading.Event()
@@ -177,7 +183,13 @@ class Heartbeat(threading.Thread):
             try:
                 with self.engine.begin() as conn:
                     renewed = conn.execute(
-                        _renew(self.table, self.row_id, self.token, self.seconds)
+                        _renew(
+                            self.table,
+                            self.row_id,
+                            self.token,
+                            self.seconds,
+                            strict_expiry=self.strict_expiry,
+                        )
                     ).rowcount
             except Exception:  # noqa: BLE001 - a database hiccup; try again next beat
                 log.warning("Heartbeat for %s %s failed", self.table.name, self.row_id)

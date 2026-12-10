@@ -29,3 +29,8 @@ configuration. The Lineage panel on the Factory page and inspected build connect
 ## SSH deployment reconciliation
 
 A worker must persist cutover intent and hold its current deployment claim before changing the remote application. If a cutover fails or is abandoned, the remote state is uncertain: new deploys, target changes and factory deletion are blocked. A recorded live release may not match the remote container. Stop the original worker and verify all its remote Docker commands have finished before using **Reconcile and take down**. This explicitly removes the app's two container names and cancels queued deployments, retaining the data volume. Redeploy a reviewed release afterward. The stopped SSH predecessor is retained until the next fenced cutover or take-down, not removed by asynchronous cleanup. This does not restore application data. Stop old workers before upgrading the deployment runtime.
+
+
+### Deployment leases and generation checks
+
+New deployments use database-clock worker leases and monotonically fenced claim tokens. The heartbeat renews during long builds; SSH cutover retains the transaction lock instead. Every new SSH container has a full deployment UUID label, and the worker verifies its image, generation and running state before publishing. The connection check reports matched, stopped, missing, predecessor-only, absent, drift or unknown. A legacy unlabeled container is accepted only when its recorded image matches. A mismatch blocks deployment for explicit reconciliation; there is no automatic adoption or application-data restoration. Stop old workers before applying migration 0030.

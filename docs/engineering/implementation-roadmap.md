@@ -41,3 +41,8 @@ reconciliation; a remote process may outlive its SSH client. This is not a
 distributed lease protocol or a guarantee of remote exactly-once execution.
 Run only one deployment runtime version during upgrade. A-01b will add
 remote generation checks and renewable leases before automatic reconciliation.
+
+
+## A-01b implementation checkpoint
+
+Migration 0030 adds deployment lease owner, fencing token, expiry, heartbeat and remote generation. Claims serialize on the target row, long builds renew on a separate connection, and recovery invalidates expired tokens. SSH containers carry full generation labels and are inspected before and after cutover. Connection checks expose read-only observed state. Uncertain outcomes still require explicit reconciliation; automatic adoption and application-data snapshots are deferred. Verify real SSH and network-failure behavior before production use.
