@@ -20,7 +20,7 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, jsonify, request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -82,8 +82,13 @@ def _state(page, project: FactoryProject) -> dict:
     live = deploy.live_deployment(db_session, project.page_id)
     going = deploy.in_progress(db_session, project.page_id)
     pattern = deploy.hosted_pattern(settings)
+    uncertain = deploy.reconciliation_required(db_session, project.page_id)
+    target_info = deploy.target_json(target, settings)
+    if uncertain and target_info is not None:
+        target_info["problem"] = "Remote state is uncertain. Reconcile the SSH deployment first."
     return {
-        "target": deploy.target_json(target, settings),
+        "target": target_info,
+        "reconciliation_required": uncertain,
         "live": deploy.deployment_json(db_session, live, with_log=False) if live else None,
         "deploying": deploy.deployment_json(db_session, going) if going else None,
         "history": [
@@ -137,6 +142,8 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
         .where(FactoryDeployTarget.factory_id == project.page_id)
         .with_for_update()
     ).first()
+    if deploy.reconciliation_required(db_session, project.page_id):
+        raise Conflict("Reconcile the uncertain SSH deployment before changing its target.")
     busy = deploy.live_deployment(db_session, project.page_id) or deploy.in_progress(
         db_session, project.page_id
     )
@@ -321,7 +328,12 @@ def take_down(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
     try:
-        rows = deploy.take_down(db_session, project.page_id, _targets())
+        rows = deploy.take_down(
+            db_session,
+            project.page_id,
+            _targets(),
+            confirm_reconcile=request.args.get("confirm_reconcile") == "true",
+        )
     except deploy.DeployError as exc:
         db_session.rollback()
         raise Conflict(str(exc)) from exc

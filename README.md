@@ -507,7 +507,7 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 | **C & S. Checks and Modal** | Lint/build/test/container/design CI checks, auto-fix loops, Checks database and hosted Modal sandboxes | Done |
 | **H, T & M. Hardening, Templates, Offline** | `httpOnly` cookies, CSRF, rate limits, Activity log, starter sets, Notion/Markdown import and offline PWA sync | Done |
 | **R & N. Releases and Native Apps** | Unified versioning, GHCR images, server `.deb`/Windows/Compose bundles, Tauri desktop and native Android/iOS apps (`v1.0.0-rc.3`) | Done |
-| **Deploy & Design packs** | One-step hosted and SSH Docker deployment with rollback; design system tokens and Design CI check gate | Done |
+| **Deploy & Design packs** | One-step hosted and SSH Docker deployment with container rollback; design system tokens and Design CI check gate | Implemented; deployment reliability improvements in progress |
 | **A. Agent runtime, skills and MCP** | Unified build driver runtime, 6 versioned skills with trigger evals, admin-approved MCP connectors with audit and revocation | Done |
 | **LS-01 & LS-02. Living Specs & Lineage** | Human-reviewed document/database proposals, optional Factory proposal tool and server-derived spec-to-release provenance | Implemented |
 | **LA-01. Local AI** | Named Ollama/vLLM endpoints, account selection, capability probes and shared embeddings | Implemented |
@@ -524,3 +524,8 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 - **Humans approve each gate.** AI drafts; editors (and optionally customers) approve briefs, architecture plans, proposals and releases.
 - **Postgres first.** PostgreSQL with `pgvector`, `pg_trgm` and JSONB covers search, embeddings and structured data without extra datastores.
 - **Swappable AI and self-hostable stack.** Every AI provider can be swapped for another hosted or local server, and every dependency runs cleanly in open-source containers.
+
+
+### Next engineering milestones
+
+See the [sequenced implementation plan](docs/engineering/implementation-roadmap.md) for deployment reliability, shared intelligence, multi-agent execution, composable blocks and production maturity. Container rollback is not an application-data snapshot or database rollback.

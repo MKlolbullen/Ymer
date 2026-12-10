@@ -13,8 +13,8 @@ each deploy Ymer, over one SSH connection:
 4. asks the app for its health path through an SSH tunnel to that port on the server
    itself, so a firewall in front of the server does not matter (or with curl or wget on
    the server, when it allows no tunnels);
-5. once the new one answers and is recorded as live, removes the previous release
-   (``retire``), and older images but the last three. If the new one does not answer, or
+5. once the new one answers and is recorded as live, retains the stopped predecessor
+   until the next fenced cutover or take-down, and prunes old images. If the new one does not answer, or
    anything from the stop in step 3 on fails, it is removed and the previous one is
    started again (over a new connection if the old one was lost). (Between steps 3 and 4
    the app is down for as long as the new release takes to start, and requests may reach
@@ -152,6 +152,7 @@ class SshTarget:
             say(clip(out, 6000))
             if code != 0:
                 raise DeployError("The app's image did not build on the server. Its log is below.")
+            job.begin_cutover()
             previous = f"{container}-previous"
             self._recover(remote, container, previous, say)
             self._check(remote.run(f"docker rm -f {q(previous)}", timeout=60), "clear", previous)
@@ -177,8 +178,8 @@ class SshTarget:
                 if isinstance(exc, DeployError):
                     raise DeployError(f"{exc}\n{restored}") from exc
                 raise
-            # The release before stays on the server, stopped, as <name>-previous until
-            # this one is recorded as live (``retire`` removes it then).
+            # Retain the stopped predecessor until the next fenced cutover or
+            # explicit take-down; no asynchronous cleanup by the shared name.
             try:
                 self._prune(remote, repo, tag)
             except DeployError:

@@ -24,3 +24,8 @@ One-step hosted and SSH deployment are included in [v1.0.0-rc.3](https://github.
 
 See [development](../../DEVELOPMENT.md) for worker, sandbox, stack and deployment
 configuration. The Lineage panel on the Factory page and inspected build connects passed runs, approved releases and accepted agent documents. Shared memory and composable embeds remain roadmap work.
+
+
+## SSH deployment reconciliation
+
+A worker must persist cutover intent and hold its current deployment claim before changing the remote application. If a cutover fails or is abandoned, the remote state is uncertain: new deploys, target changes and factory deletion are blocked. A recorded live release may not match the remote container. Stop the original worker and verify all its remote Docker commands have finished before using **Reconcile and take down**. This explicitly removes the app's two container names and cancels queued deployments, retaining the data volume. Redeploy a reviewed release afterward. The stopped SSH predecessor is retained until the next fenced cutover or take-down, not removed by asynchronous cleanup. This does not restore application data. Stop old workers before upgrading the deployment runtime.
