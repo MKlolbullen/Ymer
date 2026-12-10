@@ -41,6 +41,7 @@ from typing import Protocol
 
 from ymer.config import Settings
 from ymer.factory.apps import DATA_DIR
+from ymer.factory.artifacts import release_files
 from ymer.factory.container import context_files
 from ymer.factory.deploy import DeployError, Job, Outcome, ssh_url
 from ymer.factory.deploy.hosted import app_env
@@ -84,7 +85,7 @@ def names(target: FactoryDeployTarget) -> tuple[str, str, str]:
 def build_context(job: Job) -> tuple[dict[str, str], str, int, str]:
     """(files, dockerfile, container port, health path) of the image to build."""
     if job.mode == "static":
-        files = dict(job.release.files)
+        files = dict(release_files(job.release))
         files[STATIC_DOCKERFILE] = (
             "# Written by Ymer: serves the static app with nginx.\n"
             f"FROM {STATIC_IMAGE}\n"
@@ -95,7 +96,7 @@ def build_context(job: Job) -> tuple[dict[str, str], str, int, str]:
         return files, STATIC_DOCKERFILE, 80, "/"
     spec = job.pack.container
     return (
-        context_files(job.release.files, job.pack),
+        context_files(release_files(job.release), job.pack),
         spec["dockerfile"],
         spec["port"],
         spec.get("path", "/"),

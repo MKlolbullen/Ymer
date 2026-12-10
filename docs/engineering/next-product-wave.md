@@ -2,7 +2,7 @@
 
 Sequence: LA-01 Local AI; LS-01 agent workspace proposals; LS-02 lineage and
 SM-01 page-scoped memory; CB-01 composable built-in blocks; CB-02 sandboxed
-release embeds. Phase 5 and 1.0 acceptance are separate gates; a feature PR is
+release embeds. Product polish (PP) and 1.0 acceptance are separate gates; a feature PR is
 not evidence of a released 1.0.
 
 ## LA-01 Local AI

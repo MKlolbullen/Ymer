@@ -741,9 +741,10 @@ the first release is `released`; building again stays possible.
   (editor). Only `https://` URLs on `YMER_FACTORY_GIT_HOSTS`, with no credentials in the
   URL; branch names are checked. The token reaches git through `GIT_ASKPASS` in a
   temporary home with system and global config, hooks and credential helpers off, and is
-  scrubbed from any error. Ymer fetches the branch (depth 1), replaces its files with the
-  release, commits as "Ymer Factory" and pushes without force; if the branch already has
-  this release the push is recorded as `unchanged`.
+  scrubbed from any error. Ymer fetches the branch (depth 1), merges the release into it
+  so changes people made there are kept (see "Portability" below), commits as "Ymer
+  Factory" and pushes without force; if the branch already has this release the push is
+  recorded as `unchanged`.
 - **Settings**: `YMER_FACTORY_GIT_HOSTS`, `YMER_FACTORY_GIT_ALLOW_LOCAL` (`file://`
   remotes, for tests only), `YMER_FACTORY_GIT_TIMEOUT` (120 s),
   `YMER_FACTORY_PREVIEW_MINUTES` (60).
@@ -755,8 +756,35 @@ Assumptions for F4, open to change:
   one-step deploy to come).
 - A push runs in the request (up to two minutes). Tokens are never stored, so each push
   asks for one; a stored deploy key per factory could come later.
-- Releases store a full copy of the files in Postgres (JSONB). That is fine for apps of a
-  few hundred files; large apps would move to object storage.
+- Releases store a full copy of the files in Postgres (JSONB) and, from migration 0033,
+  in object storage too (`YMER_FACTORY_RELEASE_STORE`, below).
+
+### Portability: handoff, imports and upgrades (roadmap YM-05)
+
+Code: `ymer/factory/handoff.py`, `upgrade.py`, `artifacts.py`, `git.py`;
+`ymer/api/factory_import.py` and the push routes in `factory_deliver.py`. Migration 0033
+adds `factory_imports`, `factory_pushes.upgrade` and the artifact columns of
+`factory_releases`. Design and evidence: [portability](docs/engineering/portability.md).
+
+- **Every delivery** adds the product manifest `.ymer/product.yaml` (always Ymer's own) and,
+  unless the app has them, a README, `.devcontainer/devcontainer.json`, `compose.yaml` for
+  server apps, `.env.example`, `AGENTS.md`, `docs/ARCHITECTURE.md`, an ADR, a runbook,
+  `THIRD_PARTY_NOTICES.md` and a CycloneDX SBOM. A release whose files look like they hold
+  a credential is not delivered (409). `GET /releases/<n>/handoff` is the checklist the
+  Deliver section shows.
+- **Pushing** is check first: `POST /releases/<n>/push/plan {remote, branch, token?}`
+  shows the three-way merge against what Ymer delivered to that branch last (kept human
+  changes, merges, migrations, conflicts). `POST /releases/<n>/push` takes the same plus
+  `resolutions {path: "repo"|"ymer"}` and `expected_head`; it answers 409 with the plan
+  while a conflict is unresolved or the branch moved.
+- **Importing**: `POST /imports/plan` and `POST /imports {remote, ref, token?,
+  resolutions?, expected_sha?}` (editor, no build running) read a branch or a pinned
+  commit into the working files, keeping unreleased Factory changes; `GET /imports` lists
+  them with their provenance. Text files only; binaries are listed as skipped.
+- **Release artifacts**: `YMER_FACTORY_RELEASE_STORE` is `db`, `dual` (default) or
+  `object`. Before switching to `object`, run `flask --app wsgi factory-artifacts
+  backfill`; `flask --app wsgi factory-artifacts sweep --hours 24` deletes objects no
+  release points at. Tests default to `db` and give the app a fake S3 where needed.
 
 ### Containers and live previews
 
@@ -1441,7 +1469,7 @@ unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual 
 `YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
 
 
-### Workspace dashboard (YM-05-07)
+### Workspace dashboard (PP-07)
 
 Migration 0019 adds `personal_pages` with a composite page/workspace FK and cascading
 user/page deletion. Favourites (up to 100) and the latest 50 opens are private to the
@@ -1455,7 +1483,7 @@ page metadata, saved CRDT state and existing database row timestamps, not all co
 schema edits or deletions. No telemetry or shared viewing history is introduced.
 
 
-### AI and Factory experience (YM-05-08)
+### AI and Factory experience (PP-08)
 
 Ask supports optional per-request saved provider/model overrides, and explicit context
 page IDs (up to 20). Context selection filters indexed retrieval and omits previous
@@ -1466,7 +1494,7 @@ renameable. Factory build history shows stored logs, not snapshots of old workin
 files; released ZIPs remain the immutable artifact. Live build recovery reuses the
 existing runner and does not change task, approval, budget or release policies.
 
-### Release acceptance (YM-05-09)
+### Release acceptance (PP-09)
 
 The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.
 

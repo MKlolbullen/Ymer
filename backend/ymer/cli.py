@@ -207,6 +207,31 @@ def register_cli(app: Flask) -> None:
         keep = days if days is not None else settings_for(current_app).audit_retention_days
         click.echo(f"Deleted {prune(keep)} audit event(s) older than {keep} days.")
 
+    @app.cli.command("factory-artifacts")
+    @click.argument("action", type=click.Choice(["backfill", "sweep"]))
+    @click.option("--hours", type=int, default=24, help="sweep: leave objects younger than this.")
+    def factory_artifacts(action: str, hours: int) -> None:
+        """Release artifacts in object storage (YMER_FACTORY_RELEASE_STORE): ``backfill``
+        uploads releases that have no artifact yet (run it before switching to ``object``);
+        ``sweep`` deletes objects no release points at any more."""
+        from datetime import timedelta
+
+        from ymer.db import db_session
+        from ymer.factory.artifacts import backfill, sweep
+
+        if action == "backfill":
+            total = failed = 0
+            while True:
+                stored, bad = backfill(db_session)
+                db_session.commit()
+                total, failed = total + stored, failed + bad
+                if stored == 0:
+                    break
+            click.echo(f"Stored {total} release(s); {failed} could not be uploaded.")
+        else:
+            gone = sweep(db_session, older_than=timedelta(hours=hours))
+            click.echo(f"Deleted {gone} release object(s) no release points at.")
+
     @app.cli.command("deploy-rekey")
     def deploy_rekey() -> None:
         """Save Factory deploy keys again with the current secret (after rotating it, with
