@@ -129,7 +129,9 @@ def _renew(
     statement = update(table).where(table.c.id == row_id, table.c.lease_token == token)
     if strict_expiry:
         statement = statement.where(table.c.lease_expires_at > func.clock_timestamp())
-    return statement.values(lease_expires_at=lease_until(seconds), heartbeat_at=func.clock_timestamp())
+    return statement.values(
+        lease_expires_at=lease_until(seconds), heartbeat_at=func.clock_timestamp()
+    )
 
 
 class Heartbeat(threading.Thread):

@@ -1026,7 +1026,8 @@ def test_lease_expiry_fences_worker_before_remote_changes(app, client, team):
     from ymer.factory.lease import _renew
 
     table = FactoryDeployment.__table__
-    assert db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True)).rowcount == 1
+    renewed = db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True))
+    assert renewed.rowcount == 1
     row.lease_expires_at = deploy.now() - timedelta(seconds=1)
     db_session.commit()
     renewed = db_session.execute(_renew(table, row.id, held.token, 90, strict_expiry=True))
