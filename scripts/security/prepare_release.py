@@ -38,7 +38,9 @@ def validate_inputs(repository, version, tag, source_sha, ref, default_branch):
             "version must be X.Y.Z or X.Y.Z-(alpha|beta|rc).N with strict SemVer numbers")
     require(isinstance(tag, str), "invalid release tag")
     expected_tag = f"v{version}"
-    require(not tag or tag == expected_tag, "release tag does not match version")
+    require(not tag or tag == expected_tag,
+            f"release tag {tag!r} does not match version: use {expected_tag!r} "
+            "or leave the tag blank")
     require(isinstance(source_sha, str) and SHA.fullmatch(source_sha), "invalid source SHA")
     require(source_sha == os.environ.get("GITHUB_SHA"), "source differs from workflow commit")
     require(valid_branch(default_branch), "invalid default branch")
