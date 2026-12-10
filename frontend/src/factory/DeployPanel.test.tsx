@@ -45,6 +45,7 @@ const deployment = (extra: Partial<Deployment>): Deployment => ({
 
 const state = (extra: Partial<DeployState>): DeployState => ({
   target: null,
+  reconciliation_required: false,
   live: null,
   deploying: null,
   history: [],
@@ -166,6 +167,40 @@ describe("deploy panel", () => {
     expect(
       screen.getByRole("button", { name: "Check the connection" }),
     ).toBeTruthy();
+  });
+
+  it("blocks deploy and requires explicit confirmation to reconcile SSH state", async () => {
+    const target = {
+      kind: "ssh" as const,
+      auto_on_accept: false,
+      problem: "Remote state is uncertain.",
+      host: "203.0.113.7",
+      user: "deploy",
+      port: 22,
+      public_port: 8080,
+      url: "http://203.0.113.7:8080",
+    };
+    api.mockResolvedValue(state({ target }));
+    show(state({
+      target,
+      reconciliation_required: true,
+      live: deployment({ kind: "ssh" }),
+    }));
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Deploy release 2 again/ }).disabled).toBe(true);
+    expect(screen.queryByText(/Release 2 is live/)).toBeNull();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile and take down" }));
+      expect(api).not.toHaveBeenCalled();
+      confirm.mockReturnValue(true);
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile and take down" }));
+      await waitFor(() => expect(api).toHaveBeenCalledWith(
+        "/workspaces/ws/factories/page/deploy?confirm_reconcile=true",
+        { method: "DELETE" },
+      ));
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   it("is not shown for apps that are not deployed", () => {

@@ -503,7 +503,7 @@ export function DeployPanel({
         </p>
       )}
 
-      {f.can_edit && (!t || editing) ? (
+      {f.can_edit && !uncertain && (!t || editing) ? (
         <TargetForm
           page={page}
           state={state}

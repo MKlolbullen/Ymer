@@ -4,6 +4,7 @@
 import io
 import tarfile
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -942,3 +943,28 @@ def test_uncertain_ssh_cutover_blocks_queue_and_deletion(app, client, team):
     assert not response.get_json()["reconciliation_required"]
     assert not server.running
     assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 202
+
+
+def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    held = deploy.claim_next(db_session)
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    row = db_session.get(FactoryDeployment, held.deployment_id)
+    row.stop_reason = deploy.CUTOVER_PENDING
+    settings = app.extensions["ymer_settings"]
+    timeout = max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 601
+    row.claimed_at = deploy.now() - timedelta(seconds=timeout)
+    db_session.commit()
+    assert deploy.fail_stale(db_session, settings) == [row]
+    assert row.stop_reason == deploy.RECONCILE_REQUIRED
+    assert deploy.claim_next(db_session) is None
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 409
+    response = client.delete(f"{team.url}/deploy?confirm_reconcile=true", headers=h)
+    assert response.status_code == 200
+    assert not response.get_json()["reconciliation_required"]
+    assert deploy.claim_next(db_session) is None

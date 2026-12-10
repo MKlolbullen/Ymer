@@ -483,6 +483,9 @@ def request_deploy(
         raise DeployError("Remote state is uncertain. Reconcile the SSH deployment first.")
     if only_if_newer and not locked.auto_on_accept:
         return None, False  # the team turned automatic deploys off meanwhile
+    target = locked
+    if problem := target_problem(target, settings):
+        raise DeployError(problem)
     rows = session.scalars(
         select(FactoryDeployment)
         .where(
@@ -621,7 +624,11 @@ def execute(
     if row.claimed_at != held.claimed_at:
         return  # another worker's claim
 
+    cutover = False
+
     def fail(message: str) -> None:
+        if cutover:
+            session.flush()  # preserve buffered logs while the cutover lock is held
         if not _still_ours(session, row, held):
             if row.claimed_at == held.claimed_at and row.status == DeployStatus.FAILED.value:
                 _append(row, "The worker was given up on; no further cutover is permitted.")
@@ -653,8 +660,6 @@ def execute(
     page = session.get(Page, row.factory_id)
     endpoint = (target.ssh_host, target.ssh_port)
 
-    cutover = False
-
     def guard() -> None:
         if not _still_ours(session, row, held):
             raise DeployError("This worker was given up on; no further cutover is permitted.")
@@ -665,7 +670,9 @@ def execute(
         if not cutover:
             guard()
         _append(row, text)
-        if not cutover:
+        if cutover:
+            session.flush()
+        else:
             session.commit()
 
     def begin_cutover() -> None:
@@ -720,6 +727,8 @@ def execute(
         log.exception("Factory deploy %s crashed", held.deployment_id)
         _append(row, f"{exc.__class__.__name__}: {clip(str(exc), 2000)}")
         return fail("The deploy crashed. Its log is below; the server log has the details.")
+    if cutover:
+        session.flush()
     if not _still_ours(session, row, held):
         _abandon(session, row, outcome, targets)
         return

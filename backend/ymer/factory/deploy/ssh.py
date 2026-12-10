@@ -131,11 +131,11 @@ class SshTarget:
         q = shlex.quote
         remote = self._open(target, say)
         pinned = None if target.ssh_host_key else remote.host_key
-        if pinned:
-            # Kept now, so a deploy that fails later still checks this key next time.
-            job.pin_host_key(pinned)
-            say(f"First connection: pinned the server's host key ({pinned.split()[0]}).")
         try:
+            if pinned:
+                # Kept now, so a deploy that fails later still checks this key next time.
+                job.pin_host_key(pinned)
+                say(f"First connection: pinned the server's host key ({pinned.split()[0]}).")
             code, out = remote.run("docker version --format '{{.Server.Version}}'", timeout=60)
             if code != 0:
                 raise DeployError(
