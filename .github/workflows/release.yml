@@ -86,7 +86,7 @@ on:
           - draft
           - build
       tag:
-        description: Draft mode only; blank creates/reuses v<VERSION> on the selected default-branch commit
+        description: Draft mode only. Leave blank (recommended) to use v<VERSION>; otherwise exactly v<VERSION>, e.g. v1.0.0-rc.4 (no dot after the v)
         required: false
         default: ''
         type: string
@@ -201,7 +201,7 @@ jobs:
           REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           if [[ -n "$REQUESTED_TAG" ]]; then
-            echo "::error::Build-only mode does not accept a release tag. Select draft mode to produce a GitHub release."
+            echo "::error::Build-only mode does not take a tag (got '$REQUESTED_TAG'). To make a GitHub release, run again with mode=draft from the default branch and leave the tag blank: it then uses v plus the VERSION file, so bump VERSION first if that release is already published."
             exit 1
           fi
       - name: Validate internal mode
