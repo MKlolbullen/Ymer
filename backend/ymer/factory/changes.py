@@ -119,7 +119,8 @@ them. Give every change request at least one task, and use as few tasks as the c
 allows (each finishable in under a day: S an hour or two, M half a day, L a day). Name
 the component a task belongs to, say in detail which behaviour, files and tests change,
 and set "change" to the number of the change request it serves. depends_on may name
-existing or new tasks by title. Do not plan work nobody asked for. Reply with JSON
+existing or new tasks by title; independent tasks are built at the same time, so list
+only the dependencies a task really has. Do not plan work nobody asked for. Reply with JSON
 matching the schema."""
 
 

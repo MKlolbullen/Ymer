@@ -39,6 +39,25 @@ export type RunAgent = {
   connector_calls: number;
 };
 
+/** Where one task of a build's frozen plan stands in that build. */
+export type PlanTaskStatus = "done" | "building" | "blocked" | "conflict" | "waiting" | "stopped" | "to do";
+
+export type PlanTask = {
+  key: number;
+  title: string;
+  component: string;
+  /** Depth in the plan: tasks of one level can be built side by side. */
+  level: number;
+  /** Keys of the tasks it needs first. */
+  needs: number[];
+  status: PlanTaskStatus;
+  reason: string | null;
+  attempts: number;
+  conflicts: string[];
+};
+
+export type RunPlan = { version: number; digest: string; tasks: PlanTask[] };
+
 export type RunEvent = {
   seq: number;
   kind: "start" | "task" | "note" | "file" | "tests" | "command" | "done" | "blocked" | "finish" | string;
@@ -550,6 +569,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
   const qc = useQueryClient();
   const [run, setRun] = useState<FactoryRun | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
+  const [plan, setPlan] = useState<RunPlan | null>(null);
   const lastSeq = useRef(0);
   const [disconnected, setDisconnected] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -557,6 +577,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
   useEffect(() => {
     setRun(null);
     setEvents([]);
+    setPlan(null);
     setDisconnected(false);
     lastSeq.current = 0;
     if (!runId) return;
@@ -564,12 +585,13 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const r = await api<{ run: FactoryRun; events: RunEvent[] }>(
+        const r = await api<{ run: FactoryRun; events: RunEvent[]; plan?: RunPlan | null }>(
           `${base(workspaceId, pageId)}/runs/${runId}?after=${lastSeq.current}`,
         );
         if (stopped) return;
         setDisconnected(false);
         setRun(r.run);
+        setPlan(r.plan ?? null);
         const latest = r.events.at(-1);
         if (latest) {
           lastSeq.current = latest.seq;
@@ -600,7 +622,14 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     };
   }, [workspaceId, pageId, runId, qc, attempt]);
 
-  return { run: run?.id === runId ? run : null, events: run?.id === runId ? events : [], disconnected, retry: () => setAttempt((n) => n + 1) };
+  const mine = run?.id === runId;
+  return {
+    run: mine ? run : null,
+    events: mine ? events : [],
+    plan: mine ? plan : null,
+    disconnected,
+    retry: () => setAttempt((n) => n + 1),
+  };
 }
 
 export function useFactoryFiles(workspaceId: string, pageId: string, enabled: boolean, version: string) {

@@ -11,6 +11,7 @@ import {
   FilePen,
   Flag,
   FlaskConical,
+  GitMerge,
   ListTodo,
   MessageSquare,
   OctagonX,
@@ -43,6 +44,7 @@ import {
   type FactoryRun,
   type RunEvent,
 } from "./api";
+import { PlanView } from "./PlanView";
 import { errorText, primary, secondary, Section } from "./ui";
 
 const STATUS: Record<FactoryRun["status"], { label: string; tone: string }> = {
@@ -82,6 +84,7 @@ const EVENT_ICON: Record<string, LucideIcon> = {
   checks: ShieldCheck,
   done: CircleCheck,
   blocked: OctagonX,
+  conflict: GitMerge,
   skill: BookOpen,
   connector: Plug,
   finish: Flag,
@@ -93,6 +96,7 @@ function eventTone(e: RunEvent) {
   if (e.kind === "tests")
     return e.title.includes("passed") ? "text-emerald-700 dark:text-emerald-400" : "text-rose-700 dark:text-rose-400";
   if (e.kind === "blocked") return "text-rose-700 dark:text-rose-400";
+  if (e.kind === "conflict") return "text-amber-700 dark:text-amber-300";
   if (e.kind === "task" || e.kind === "done") return "font-medium";
   if (e.kind === "note") return "text-zinc-500";
   return "";
@@ -250,7 +254,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
   const selectedRun = params.get("run");
   const setSelectedRun = (id: string | null) => setParams((old) => { const next = new URLSearchParams(old); if (id) next.set("run", id); else next.delete("run"); return next; }, { replace: true });
   const runId = selectedRun ?? latest?.id ?? null;
-  const { run: live, events, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
+  const { run: live, events, plan, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
   const run = latest?.id === live?.id ? live ?? latest : latest;
   const inspected = live ?? (runId === latest?.id ? latest : history.data?.find((item) => item.id === runId));
   const active = runActive(run);
@@ -265,7 +269,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
       title="Build"
       hint={
         open
-          ? "An AI agent works through the tasks in order. For each one it writes the code and its tests, runs the tests in an isolated sandbox, and marks the task Done when they pass."
+          ? "AI agents work through the tasks in the order their dependencies allow, building independent tasks side by side. For each one an agent writes the code and its tests in its own copy of the files, runs the tests in an isolated sandbox, and the task is marked Done once its changes are merged and the tests pass."
           : "Opens once the plan is approved."
       }
     >
@@ -353,6 +357,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
                 {history.isError && <button className="text-xs underline" onClick={() => void history.refetch()}>Retry history</button>}
               </div>
               {inspected && inspected.id !== latest?.id && <RunCard run={inspected} />}
+              {plan && plan.tasks.length > 0 && <PlanView plan={plan} />}
               {disconnected && <p role="status" className="mb-2 text-xs text-amber-700 dark:text-amber-300">Log connection interrupted. Retrying automatically. <button className="underline" onClick={retry}>Retry now</button></p>}
               <RunLog key={runId} events={events} active={runActive(inspected)} />
               {inspected && <LineagePanel key={inspected.id} workspaceId={page.workspace_id} kind="run" id={inspected.id} />}

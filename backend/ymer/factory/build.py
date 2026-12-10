@@ -1,40 +1,52 @@
-"""Build runs: the agent works through the Tasks database, one task at a time.
+"""Build runs: agents work through the Tasks database, several independent tasks at once.
 
 A run is queued by an editor (``queue_run``), which captures what the build works from
 with that editor's access: the stack, the approved brief and architecture text, and the
-tasks. A worker (``flask factory-worker``, or a thread with ``YMER_FACTORY_RUN_INLINE``)
-then executes it (``execute_run``):
+tasks, frozen as a numbered plan with their dependencies (``ymer.factory.plan``). A
+worker (``flask factory-worker``, or a thread with ``YMER_FACTORY_RUN_INLINE``) then
+executes it (``execute_run``), and ``ymer.factory.scheduler`` drives the tasks:
 
-1. pick the next task that is not Done and whose dependencies are Done,
-2. mark it In progress in the Tasks database and start a fresh agent conversation,
-3. run the agent's tool calls (files are saved as they are written; commands run in the
-   sandbox) until it calls ``finish_task``,
-4. mark the task Done and carry its summary into the next task's notes.
+1. every task that is not Done and whose dependencies are Done is ready; up to
+   ``YMER_FACTORY_PARALLEL_TASKS`` of them are built at the same time, each in its own
+   copy of the app's files;
+2. each gets a fresh agent conversation, which runs its tool calls (files are written to
+   the task's copy; commands run in the sandbox) until it calls ``finish_task``;
+3. a finished task's changes are merged into the app's files (``ymer.factory.merge``),
+   tested again if other tasks changed the files meanwhile, saved, and the task is marked
+   Done; its summary goes into later tasks' notes.
 
 Tasks already Done are skipped, so after change requests are planned (stage F5) a build
 works only on the new tasks, starting from the files the last build left.
 
-The run stops at the first task that is blocked or out of steps, when a budget runs out
-(its own, or what was left of the workspace's monthly budget when it started),
-or when someone presses Stop (checked between steps). Every step is committed and logged
-as a ``FactoryRunEvent``, so the page can follow along while the run works.
+A task that is blocked, out of steps or in conflict stops only the tasks that need it;
+the others carry on and the run fails at the end. A budget running out (its own, or what
+was left of the workspace's monthly budget when it started), or someone pressing Stop
+(checked between steps), ends the whole run. Every step is committed and logged as a
+``FactoryRunEvent``, so the page can follow along while the run works.
 """
 
 import logging
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, scoped_session
 from werkzeug.exceptions import HTTPException
 
 from ymer.ai.providers import AiError, ChatProvider
 from ymer.config import Settings
 from ymer.databases import properties_of
-from ymer.factory.agent import AgentSession, ToolCall, ToolResult, start_session
+from ymer.factory.agent import (  # noqa: F401 - start_session: the scheduler calls it here
+    AgentSession,
+    ToolCall,
+    ToolResult,
+    start_session,
+)
 from ymer.factory.lease import (
     DEFAULT_LEASE_SECONDS,
     LeaseLost,
@@ -44,6 +56,7 @@ from ymer.factory.lease import (
     take_lease,
 )
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
+from ymer.factory.plan import PlanError, freeze, freeze_run
 from ymer.factory.runtime.protocol import Outcome
 from ymer.factory.runtime.run_tools import RunTools
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
@@ -217,6 +230,8 @@ def queue_run(
         tasks_total=len(tasks),
         tasks_done=sum(t["status"] == DONE for t in tasks),
     )
+    # Refuses a plan with a missing dependency or a cycle (PlanError) before it queues.
+    run.plan_id = freeze(session, project.page_id, tasks, user_id).id
     session.add(run)
     session.flush()
     return run
@@ -256,6 +271,11 @@ class RunFailed(Exception):
         self.outcome = outcome
 
 
+class TaskCancelled(Exception):
+    """Another task of the run ended the run (a stop, a budget, a lost lease, a crash),
+    so this task stops at its next step."""
+
+
 @dataclass
 class TaskEnd:
     """How one task's conversation ended (when the run itself goes on to decide)."""
@@ -278,29 +298,68 @@ class Budgets:
     workspace_capped: bool = False
 
 
-class Workbench:
-    """The tools, bound to one run: files in the database, commands in the sandbox."""
+Guard = Callable[[], AbstractContextManager[Any]]
 
-    def __init__(self, session: Session, run: FactoryRun, sandbox: Sandbox, budgets: Budgets):
+
+class Workbench:
+    """The tools, bound to one run: files, and commands in the sandbox.
+
+    The run's own workbench holds the app's files as saved (``persist``: every write
+    goes to the database). A task attempt gets a workbench of its own over a copy of
+    those files (``files``, not persisted): its writes stay in that copy until the
+    scheduler merges them. ``guard`` serialises database work when several tasks run
+    at once (they share one session); ``label`` names the task in the run's log.
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        run: FactoryRun,
+        sandbox: Sandbox,
+        budgets: Budgets,
+        *,
+        files: dict[str, str] | None = None,
+        guard: Guard | None = None,
+        label: str | None = None,
+        stack: Pack | None = None,
+    ):
         self.session = session
         self.run = run
         self.sandbox = sandbox
         self.budgets = budgets
-        self.stack = catalog().resolve(run.context.get("stack_pack"), run.context.get("stack"))
-        self.files: dict[str, str] = {
-            f.path: f.content
-            for f in session.scalars(
-                select(FactoryFile).where(FactoryFile.factory_id == run.factory_id)
-            )
-        }
+        self.stack = stack or catalog().resolve(
+            run.context.get("stack_pack"), run.context.get("stack")
+        )
+        self.persist = files is None
+        self.files: dict[str, str] = (
+            dict(files)
+            if files is not None
+            else {
+                f.path: f.content
+                for f in session.scalars(
+                    select(FactoryFile).where(FactoryFile.factory_id == run.factory_id)
+                )
+            }
+        )
+        self.guard: Guard = guard or nullcontext
+        self.label = label
         self.tests_passed = False
         self.simulated = False
         self.workspace_tools = False
+        # What this workbench's agent used (one task attempt's share of the run's).
+        self.steps = 0
+        self.tokens = 0
 
     def _event(self, kind: str, title: str, detail: str | None = None) -> None:
-        log_event(self.session, self.run, kind, title, detail)
+        if self.label:
+            title = f"{self.label} · {title}"
+        with self.guard():
+            log_event(self.session, self.run, kind, title, detail)
 
     def _save(self, path: str, content: str) -> None:
+        self.files[path] = content
+        if not self.persist:
+            return
         row = self.session.get(FactoryFile, (self.run.factory_id, path))
         if row is None:
             self.session.add(
@@ -310,7 +369,14 @@ class Workbench:
             )
         else:
             row.content, row.run_id = content, self.run.id
-        self.files[path] = content
+
+    def _remove(self, path: str) -> None:
+        self.files.pop(path, None)
+        if not self.persist:
+            return
+        row = self.session.get(FactoryFile, (self.run.factory_id, path))
+        if row is not None:
+            self.session.delete(row)
 
     def add_design_system(self) -> list[str]:
         """Add the pack's starter design system to an app that does not have it yet (the
@@ -323,9 +389,9 @@ class Workbench:
                 added.append(path)
         return added
 
-    def _exec(self, command: str) -> tuple[bool, str]:
+    def _exec(self, command: str, files: dict[str, str] | None = None) -> tuple[bool, str]:
         result = self.sandbox.run(
-            dict(self.files),
+            dict(self.files if files is None else files),
             command,
             image=self.stack.image,
             timeout=self.budgets.command_timeout,
@@ -344,7 +410,7 @@ class Workbench:
                     if not self.workspace_tools:
                         return ToolResult(call.id, "Workspace proposals are disabled.", True)
                     try:
-                        with self.session.begin_nested():
+                        with self.guard(), self.session.begin_nested():
                             proposal = propose_factory_document(
                                 self.session, self.run, call.id, data
                             )
@@ -373,7 +439,8 @@ class Workbench:
                     if path not in self.files and len(self.files) >= MAX_FILES:
                         return ToolResult(call.id, f"The app can have {MAX_FILES} files.", True)
                     new = path not in self.files
-                    self._save(path, data["content"])
+                    with self.guard():
+                        self._save(path, data["content"])
                     self.tests_passed = False
                     self._event("file", f"{'Created' if new else 'Updated'} {path}")
                     return ToolResult(call.id, f"Saved {path}.")
@@ -381,10 +448,8 @@ class Workbench:
                     path = str(safe_path(data["path"]))
                     if path not in self.files:
                         return ToolResult(call.id, f"No file {path}.", is_error=True)
-                    row = self.session.get(FactoryFile, (self.run.factory_id, path))
-                    if row is not None:
-                        self.session.delete(row)
-                    del self.files[path]
+                    with self.guard():
+                        self._remove(path)
                     self.tests_passed = False
                     self._event("file", f"Deleted {path}")
                     return ToolResult(call.id, f"Deleted {path}.")
@@ -445,10 +510,19 @@ def run_context(ctx: dict, stack: Pack | None = None) -> str:
     )
 
 
-def task_message(tasks: list[dict], current: dict, notes: list[str], file_count: int) -> str:
+def task_message(
+    tasks: list[dict],
+    current: dict,
+    notes: list[str],
+    file_count: int,
+    alongside: list[str] | None = None,
+) -> str:
+    def is_current(t: dict) -> bool:
+        return t is current or (t.get("key") is not None and t.get("key") == current.get("key"))
+
     lines = []
     for t in tasks:
-        mark = "✓" if t["status"] == DONE else ("→" if t is current else " ")
+        mark = "✓" if t["status"] == DONE else ("→" if is_current(t) else " ")
         lines.append(f"{mark} {t['title']}")
     facts = [f"{k}: {current[k]}" for k in ("component", "priority", "size") if current.get(k)]
     parts = [
@@ -461,6 +535,13 @@ def task_message(tasks: list[dict], current: dict, notes: list[str], file_count:
         parts.append("Builds on: " + "; ".join(current["depends_on"]))
     if notes:
         parts.append("Notes from earlier tasks:\n" + "\n".join(f"- {n}" for n in notes[-20:]))
+    if alongside:
+        parts.append(
+            "Other tasks are being built at the same time, each in its own copy of the "
+            "files: " + "; ".join(alongside) + ". Keep to what your task needs: your "
+            "changes are merged with theirs when you finish, and changes to the same "
+            "lines of a file clash."
+        )
     parts.append(
         f"The app has {file_count} file(s) so far." if file_count else "There are no files yet."
     )
@@ -503,37 +584,53 @@ def work_on_task(
     task: dict,
     budgets: Budgets,
     toolbox: Any = None,
+    *,
+    guard: Guard | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    call_tool: Callable[[ToolCall], ToolResult] | None = None,
 ) -> TaskEnd:
     """Drive one conversation to a terminal state (:class:`Outcome`).
 
-    Tool calls go through ``toolbox`` (the run's tools and policy) when given, else
-    straight to the workbench (the built-in tools only). A stop, or a run budget running
-    out, ends the whole run: those raise :class:`RunStopped` / :class:`RunFailed`.
+    Tool calls go through ``call_tool`` or ``toolbox`` (the run's tools and policy) when
+    given, else straight to the workbench (the built-in tools only). A stop, or a run
+    budget running out, ends the whole run: those raise :class:`RunStopped` /
+    :class:`RunFailed`. When tasks run side by side, ``guard`` serialises the database
+    work (the agent's model calls and sandbox commands run outside it), and
+    ``cancelled`` tells this task another one ended the run (:class:`TaskCancelled`).
     """
-    run_tool = toolbox.call if toolbox is not None else bench.call
+    run_tool = call_tool or (toolbox.call if toolbox is not None else bench.call)
+    guard = guard or nullcontext
     nudged = False
     for _ in range(budgets.task_steps):
-        if _stop_requested(session, run):
-            raise RunStopped
-        if run.steps >= budgets.max_steps:
-            raise RunFailed(f"The build used its {budgets.max_steps} steps.", Outcome.OUT_OF_STEPS)
-        if run.tokens >= budgets.max_tokens:
-            if budgets.workspace_capped:
+        if cancelled is not None and cancelled():
+            raise TaskCancelled
+        with guard():
+            if _stop_requested(session, run):
+                raise RunStopped
+            if run.steps >= budgets.max_steps:
                 raise RunFailed(
-                    "The workspace's monthly Factory budget ran out "
-                    f"({budgets.max_tokens:,} tokens were left when this build started).",
+                    f"The build used its {budgets.max_steps} steps.", Outcome.OUT_OF_STEPS
+                )
+            if run.tokens >= budgets.max_tokens:
+                if budgets.workspace_capped:
+                    raise RunFailed(
+                        "The workspace's monthly Factory budget ran out "
+                        f"({budgets.max_tokens:,} tokens were left when this build started).",
+                        Outcome.OUT_OF_BUDGET,
+                    )
+                raise RunFailed(
+                    f"The build used its budget of {budgets.max_tokens:,} tokens.",
                     Outcome.OUT_OF_BUDGET,
                 )
-            raise RunFailed(
-                f"The build used its budget of {budgets.max_tokens:,} tokens.",
-                Outcome.OUT_OF_BUDGET,
-            )
         turn = agent.step()
-        run.steps += 1
-        run.tokens += turn.tokens
-        session.commit()
+        with guard():
+            run.steps += 1
+            run.tokens += turn.tokens
+            bench.steps += 1
+            bench.tokens += turn.tokens
+            session.commit()
         if turn.text.strip():
-            log_event(session, run, "note", clip(turn.text.strip(), 500))
+            bench._event("note", clip(turn.text.strip(), 500))
         if turn.stop_reason == "pause_turn":
             agent.add_results([])
             continue
@@ -560,7 +657,8 @@ def work_on_task(
                 results.append(ToolResult(call.id, "Noted."))
                 continue
             results.append(run_tool(call))
-        session.commit()
+        with guard():
+            session.commit()
         if finished:
             outcome = Outcome.DONE if finished["outcome"] == "done" else Outcome.BLOCKED
             return TaskEnd(outcome, finished["summary"].strip()[:1000])
@@ -678,6 +776,10 @@ def _execute_run(
     sandbox: Sandbox | None,
     settings: Settings,
 ) -> None:
+    if isinstance(session, scoped_session):
+        # The session itself, not the thread-local proxy: the scheduler's task threads
+        # share it (behind a lock), and with it the lease fence.
+        session = session()
     run_id = run.id
     cap = run.context.get("max_tokens")
     budgets = Budgets(
@@ -690,9 +792,7 @@ def _execute_run(
         workspace_capped=cap is not None and cap < settings.factory_max_tokens,
     )
     project = session.get(FactoryProject, run.factory_id)
-    tasks: list[dict] = [dict(t) for t in run.context.get("tasks", [])]
-    notes: list[str] = []
-    current: dict | None = None
+    scheduler = None
     run_tools: RunTools | None = None
     final, summary, error = RunStatus.FAILED, None, None
     try:
@@ -716,18 +816,26 @@ def _execute_run(
             chat = profile_chat(settings, profile, run.context["model"])
         if sandbox is None:
             raise RunFailed("Builds are turned off on this server (YMER_FACTORY_SANDBOX=off).")
-        if not tasks:
+        if not run.context.get("tasks"):
             raise RunFailed("There are no tasks to build. Design the architecture first.")
+        try:
+            # Runs queued by recovery or auto-fix freeze the tasks they captured here.
+            plan = freeze_run(session, run)
+        except PlanError as exc:
+            raise RunFailed(str(exc)) from exc
+        session.commit()
+        from ymer.factory.scheduler import Scheduler
+
         bench = Workbench(session, run, sandbox, budgets)
         bench.workspace_tools = settings.factory_workspace_proposals
+        scheduler = Scheduler(session, run, project, bench, plan.id, settings)
         run_tools = RunTools(
             session,
             run,
-            bench.call,
+            scheduler.dispatch,
             settings,
-            lambda kind, title, detail: log_event(session, run, kind, title, detail),
+            lambda kind, title, detail: scheduler.log(kind, title, detail),
         )
-        toolbox = run_tools.toolbox
         context = run_context(run.context, bench.stack)
         extra = run_tools.context_text()
         if extra:
@@ -740,58 +848,20 @@ def _execute_run(
                 "Added the design system",
                 "Starter design tokens and base styles: " + ", ".join(added),
             )
-        starter = set(bench.stack.design_files())
         log_event(
             session,
             run,
             "start",
             f"Building {run.tasks_total - run.tasks_done} task(s) with {bench.stack.name}",
-            f"Sandbox: {sandbox.name}. Model: {chat.model} ({chat.name}). " + run_tools.summary(),
+            f"Sandbox: {sandbox.name}. Model: {chat.model} ({chat.name}). "
+            + run_tools.summary()
+            + " "
+            + scheduler.describe(),
         )
-        while True:
-            task = _next_task(tasks)
-            if task is None:
-                if any(t["status"] != DONE for t in tasks):
-                    raise RunFailed("The remaining tasks depend on tasks that are not done.")
-                break
-            index, current = tasks.index(task), task
-            set_task_status(
-                session, project.tasks_page_id if project else None, task["row_id"], IN_PROGRESS
-            )
-            log_event(session, run, "task", task["title"], task.get("detail") or None)
-            agent = start_session(
-                chat,
-                context=context,
-                first=task_message(tasks, task, notes, len(bench.files)),
-                script={
-                    "task": task,
-                    "stack": bench.stack.key,
-                    "stack_pack": bench.stack.pin,
-                    "app": run.context.get("app"),
-                    "setup": _is_setup(task, index, len(set(bench.files) - starter)),
-                },
-                tools=toolbox.definitions(),
-                validate=toolbox.validate,
-            )
-            bench.tests_passed = False
-            end = work_on_task(session, run, bench, agent, task, budgets, toolbox)
-            task_summary = end.summary
-            if not end.done:
-                set_task_status(
-                    session, project.tasks_page_id if project else None, task["row_id"], TO_DO
-                )
-                log_event(session, run, "blocked", f"Blocked: {task['title']}", task_summary)
-                raise RunFailed(f"Stopped at “{task['title']}”: {task_summary}")
-            task["status"] = DONE
-            run.tasks_done += 1
-            set_task_status(
-                session, project.tasks_page_id if project else None, task["row_id"], DONE
-            )
-            notes.append(f"{task['title']}: {task_summary}")
-            log_event(session, run, "done", f"Done: {task['title']}", task_summary)
+        scheduler.execute(chat, run_tools.toolbox, context)
         final = RunStatus.PASSED
         summary = f"Built {run.tasks_done} task(s); the tests pass."
-        if bench.simulated:
+        if bench.simulated or scheduler.simulated:
             summary += " (Demo sandbox: the tests were checked, not run.)"
     except LeaseLost:
         if run_tools is not None:
@@ -813,9 +883,10 @@ def _execute_run(
         used = {"skills": run_tools.skills_used, "connector_calls": run_tools.connector_calls}
     session.rollback()
     run = session.get(FactoryRun, run_id)
-    if current is not None and current["status"] != DONE and project is not None:
-        # A task left In progress by a stop, crash or budget goes back to To do.
-        set_task_status(session, project.tasks_page_id, current["row_id"], TO_DO)
+    if scheduler is not None:
+        # Tasks left In progress by a stop, crash or budget go back to To do, and their
+        # attempts are marked stopped.
+        scheduler.settle()
     run.status = final.value
     run.summary, run.error = summary, error
     run.finished_at = now()
