@@ -37,14 +37,15 @@ import socket
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Engine, and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from ymer.config import Settings
+from ymer.factory import lease
 from ymer.factory.packs import Pack, PackError, pack_for
 from ymer.factory.sandbox import clip
 from ymer.models import (
@@ -286,6 +287,8 @@ class Job:
     pin_host_key: Callable[[str], None] = lambda key: None
     started: Callable[[str], None] = lambda handle: None
     begin_cutover: Callable[[], None] = lambda: None
+    expected_live: FactoryDeployment | None = None
+    expected_previous: FactoryDeployment | None = None
 
 
 @dataclass
@@ -300,6 +303,7 @@ class Outcome:
     pinned_host_key: str | None = None
     # The port the app listens on in its container (to find it again after a reboot).
     app_port: int | None = None
+    remote_generation: str | None = None
 
 
 class Target(Protocol):
@@ -557,38 +561,60 @@ class Claim:
 
     deployment_id: uuid.UUID
     claimed_at: datetime
+    token: int
 
 
-def _claim(session: Session, where) -> Claim | None:
-    row = session.scalars(
-        select(FactoryDeployment)
+def _claim(session: Session, where, seconds: int) -> Claim | None:
+    # The target is the per-factory mutex shared with request_deploy/take_down.
+    # Lock it before the deployment row, then recheck in a fresh statement.
+    row_id = session.scalar(
+        select(FactoryDeployment.id)
+        .join(FactoryDeployTarget, FactoryDeployTarget.factory_id == FactoryDeployment.factory_id)
         .where(
             FactoryDeployment.status == DeployStatus.QUEUED.value,
             ~_busy(FactoryDeployment.factory_id),
             *where,
         )
-        .order_by(FactoryDeployment.created_at)
+        .order_by(FactoryDeployment.created_at, FactoryDeployment.id)
         .limit(1)
-        .with_for_update(skip_locked=True)
-    ).first()
+        .with_for_update(of=FactoryDeployTarget, skip_locked=True)
+    )
+    if row_id is None:
+        session.rollback()
+        return None
+    row = session.scalar(
+        select(FactoryDeployment)
+        .where(
+            FactoryDeployment.id == row_id,
+            FactoryDeployment.status == DeployStatus.QUEUED.value,
+            ~_busy(FactoryDeployment.factory_id),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if row is None:
         session.rollback()
         return None
-    moment = now()
+    moment = session.scalar(select(func.clock_timestamp()))
     row.status, row.claimed_at = DeployStatus.DEPLOYING.value, moment
+    lease.take_lease(row, seconds)
     session.commit()
-    return Claim(row.id, moment)
+    return Claim(row.id, moment, row.lease_token)
 
 
-def claim_next(session: Session, factory_id: uuid.UUID | None = None) -> Claim | None:
+def claim_next(
+    session: Session, factory_id: uuid.UUID | None = None, *, seconds: int = lease.DEFAULT_LEASE_SECONDS
+) -> Claim | None:
     """Claim the oldest queued deployment (of one factory, if given) whose factory has
     no deploy running."""
     where = [FactoryDeployment.factory_id == factory_id] if factory_id else []
-    return _claim(session, where)
+    return _claim(session, where, seconds)
 
 
-def claim(session: Session, deployment_id: uuid.UUID) -> Claim | None:
-    return _claim(session, [FactoryDeployment.id == deployment_id])
+def claim(
+    session: Session, deployment_id: uuid.UUID, *, seconds: int = lease.DEFAULT_LEASE_SECONDS
+) -> Claim | None:
+    return _claim(session, [FactoryDeployment.id == deployment_id], seconds)
 
 
 def _append(row: FactoryDeployment, text: str) -> None:
@@ -601,7 +627,12 @@ def _still_ours(session: Session, row: FactoryDeployment, held: Claim) -> bool:
     """Lock the row again and check this worker still holds its claim (``fail_stale``
     may have given up on it)."""
     session.refresh(row, with_for_update=True)
-    return row.status == DeployStatus.DEPLOYING.value and row.claimed_at == held.claimed_at
+    return (
+        row.status == DeployStatus.DEPLOYING.value
+        and row.claimed_at == held.claimed_at
+        and row.lease_token == held.token
+        and row.lease_owner == lease.WORKER_ID
+    )
 
 
 def execute(
@@ -614,16 +645,59 @@ def execute(
     got from ``claim_next``/``claim``; given a bare id, ``execute`` claims it itself, and
     does nothing when it cannot (someone else holds it, or it is no longer queued)."""
     if not isinstance(held, Claim):
-        got = claim(session, held)
+        got = claim(session, held, seconds=settings.factory_lease_seconds)
         if got is None:
             return
         held = got
+    with lease.executing_here(FactoryDeployment, held.deployment_id) as mine:
+        if not mine:
+            return
+        _execute_claim(session, held, targets, settings)
+
+
+def _execute_claim(
+    session: Session, held: Claim, targets: TargetFactory, settings: Settings
+) -> None:
     row = session.get(FactoryDeployment, held.deployment_id, populate_existing=True)
     if row is None or row.status != DeployStatus.DEPLOYING.value:
         return
-    if row.claimed_at != held.claimed_at:
-        return  # another worker's claim
+    if (
+        row.claimed_at != held.claimed_at
+        or row.lease_token != held.token
+        or row.lease_owner != lease.WORKER_ID
+    ):
+        return
+    # In production the heartbeat has its own pooled connection. Transactional
+    # test fixtures bind a single connection, so their progress commits renew
+    # the lease instead (the heartbeat cannot see their uncommitted fixture).
+    bind = session.get_bind()
+    beat = None
+    if isinstance(bind, Engine):
+        beat = lease.Heartbeat(
+            bind,
+            FactoryDeployment.__table__,
+            row.id,
+            held.token,
+            settings.factory_lease_seconds,
+            max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 600,
+        )
+    try:
+        if beat is not None:
+            beat.start()
+        _execute_held(session, row, held, targets, settings, beat)
+    finally:
+        if beat is not None:
+            beat.stop()
 
+
+def _execute_held(
+    session: Session,
+    row: FactoryDeployment,
+    held: Claim,
+    targets: TargetFactory,
+    settings: Settings,
+    beat: lease.Heartbeat | None,
+) -> None:
     cutover = False
 
     def fail(message: str) -> None:
@@ -638,6 +712,7 @@ def execute(
         row.error = message
         row.status, row.stopped_at = DeployStatus.FAILED.value, now()
         row.stop_reason = RECONCILE_REQUIRED if uncertain else "failed"
+        lease.give_up_lease(row)
         if uncertain:
             _append(row, "Remote state requires explicit reconciliation before another deploy.")
         session.commit()
@@ -663,6 +738,13 @@ def execute(
     def guard() -> None:
         if not _still_ours(session, row, held):
             raise DeployError("This worker was given up on; no further cutover is permitted.")
+        clock = session.scalar(select(func.clock_timestamp()))
+        if row.lease_expires_at is None or row.lease_expires_at <= clock:
+            raise DeployError("The deployment lease expired; no further cutover is permitted.")
+        row.lease_expires_at = lease.lease_until(settings.factory_lease_seconds)
+        row.heartbeat_at = func.clock_timestamp()
+        if beat is not None:
+            beat.progress()
 
     def say(text: str) -> None:
         # Keep the row lock from cutover through the final result transaction.
@@ -677,6 +759,10 @@ def execute(
 
     def begin_cutover() -> None:
         nonlocal cutover
+        # The heartbeat would wait on the cutover row lock. Stop it before
+        # acquiring that lock; guarded progress now owns the critical section.
+        if beat is not None:
+            beat.stop()
         guard()
         # Persist intent before remote mutations. If the process dies after this
         # commit, recovery must not assume the previous container is still live.
@@ -707,6 +793,17 @@ def execute(
         row.handle = handle
         session.commit()
 
+    expected_live = live_deployment(session, row.factory_id)
+    expected_previous = session.scalar(
+        select(FactoryDeployment)
+        .where(
+            FactoryDeployment.factory_id == row.factory_id,
+            FactoryDeployment.kind == DeployKind.SSH.value,
+            FactoryDeployment.status == DeployStatus.REPLACED.value,
+        )
+        .order_by(FactoryDeployment.live_at.desc(), FactoryDeployment.id)
+        .limit(1)
+    )
     job = Job(
         deployment=row,
         target=target,
@@ -718,8 +815,12 @@ def execute(
         pin_host_key=pin_host_key,
         started=started,
         begin_cutover=begin_cutover,
+        expected_live=expected_live,
+        expected_previous=expected_previous,
     )
     try:
+        guard()
+        session.commit()
         outcome = targets(row.kind).deploy(job, say)
     except DeployError as exc:
         return fail(str(exc))
@@ -735,6 +836,8 @@ def execute(
     row.url, row.handle, row.upstream = outcome.url, outcome.handle, outcome.upstream
     row.image, row.static, row.simulated = outcome.image, outcome.static, outcome.simulated
     row.app_port = outcome.app_port
+    row.remote_generation = outcome.remote_generation
+    lease.give_up_lease(row)
     moment = now()
     row.status, row.live_at = DeployStatus.LIVE.value, moment
     row.stop_reason = None
@@ -928,15 +1031,19 @@ def fail_stale(session: Session, settings: Settings) -> list[FactoryDeployment]:
     """Deploys whose worker vanished (deploying far longer than any deploy may take).
     Returns them, so the caller can take down what they started. Such a deploy never
     goes live later (``execute`` checks its claim), so removing its container is safe."""
-    from datetime import timedelta
-
     limit = max(settings.factory_deploy_timeout, settings.factory_image_timeout) + 600
-    stale = now() - timedelta(seconds=limit)
+    stale = func.clock_timestamp() - timedelta(seconds=limit)
     rows = session.scalars(
         select(FactoryDeployment)
         .where(
             FactoryDeployment.status == DeployStatus.DEPLOYING.value,
-            FactoryDeployment.claimed_at < stale,
+            or_(
+                FactoryDeployment.lease_expires_at < func.clock_timestamp(),
+                and_(
+                    FactoryDeployment.lease_expires_at.is_(None),
+                    FactoryDeployment.claimed_at < stale,
+                ),
+            ),
         )
         .with_for_update(skip_locked=True)
     ).all()
@@ -949,6 +1056,7 @@ def fail_stale(session: Session, settings: Settings) -> list[FactoryDeployment]:
         )
         row.status, row.stopped_at = DeployStatus.FAILED.value, now()
         row.stop_reason = RECONCILE_REQUIRED if uncertain else "worker lost"
+        lease.give_up_lease(row)
     if rows:
         session.commit()
     return list(rows)
@@ -987,6 +1095,7 @@ def deployment_json(session: Session, row: FactoryDeployment, *, with_log: bool 
         "live_at": iso(row.live_at),
         "stopped_at": iso(row.stopped_at),
         "stop_reason": row.stop_reason,
+        "remote_generation": row.remote_generation,
     }
 
 

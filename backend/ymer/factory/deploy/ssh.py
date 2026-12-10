@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import shlex
 import socket
 import tarfile
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 from ymer.config import Settings
@@ -111,6 +113,60 @@ def tar_bytes(files: dict[str, str]) -> bytes:
     return out.getvalue()
 
 
+@dataclass(frozen=True)
+class RemoteGeneration:
+    image: str
+    generation: str | None
+    running: bool
+
+    def matches(self, row: FactoryDeployment | None) -> bool:
+        if row is None or self.image != row.image:
+            return False
+        return self.generation == row.remote_generation
+
+
+def inspect_generation(remote: Remote, name: str) -> RemoteGeneration | None:
+    # Request only identity fields, never container environment or mounts.
+    fmt = (
+        '[{{json .Config.Image}},{{json (index .Config.Labels "ymer.generation")}},'
+        '{{json .State.Running}}]'
+    )
+    code, output = remote.run(
+        f"docker container inspect --format {shlex.quote(fmt)} {shlex.quote(name)}",
+        timeout=30,
+    )
+    if code != 0:
+        if "No such container" in output or "No such object" in output:
+            return None
+        raise DeployError("Could not verify the remote container identity.")
+    try:
+        image, generation, running = json.loads(output)
+        if (
+            not isinstance(image, str)
+            or (generation is not None and not isinstance(generation, str))
+            or not isinstance(running, bool)
+        ):
+            raise ValueError("Invalid identity")
+    except (ValueError, TypeError) as exc:
+        raise DeployError("Could not decode the remote container identity.") from exc
+    return RemoteGeneration(image, generation or None, running)
+
+
+def remote_state(
+    remote: Remote, target: FactoryDeployTarget, live: FactoryDeployment | None
+) -> str:
+    container, _, _ = names(target)
+    current = inspect_generation(remote, container)
+    previous = inspect_generation(remote, f"{container}-previous")
+    if current is None:
+        if previous is not None:
+            return "predecessor-only"
+        return "absent" if live is None else "missing"
+    if not current.matches(live):
+        return "drift"
+    return "matched" if current.running else "stopped"
+
+
 class SshTarget:
     kind = DeployKind.SSH.value
 
@@ -154,6 +210,19 @@ class SshTarget:
                 raise DeployError("The app's image did not build on the server. Its log is below.")
             job.begin_cutover()
             previous = f"{container}-previous"
+            current = inspect_generation(remote, container)
+            aside = inspect_generation(remote, previous)
+            if current is not None:
+                if not current.matches(job.expected_live) or (
+                    aside is not None
+                    and (aside.running or not aside.matches(job.expected_previous))
+                ):
+                    raise DeployError("Remote generation differs from recorded deployment state.")
+            elif aside is not None:
+                if aside.running or not aside.matches(job.expected_live):
+                    raise DeployError("Remote predecessor differs from recorded deployment state.")
+            elif job.expected_live is not None:
+                raise DeployError("The recorded live deployment is missing on the SSH server.")
             self._recover(remote, container, previous, say)
             self._check(remote.run(f"docker rm -f {q(previous)}", timeout=60), "clear", previous)
             code, _ = remote.run(f"docker container inspect {q(container)}", timeout=30)
@@ -178,6 +247,14 @@ class SshTarget:
                 if isinstance(exc, DeployError):
                     raise DeployError(f"{exc}\n{restored}") from exc
                 raise
+            actual = inspect_generation(remote, container)
+            if (
+                actual is None
+                or actual.image != tag
+                or actual.generation != str(job.deployment.id)
+                or not actual.running
+            ):
+                raise DeployError("Candidate generation could not be verified after cutover.")
             # Retain the stopped predecessor until the next fenced cutover or
             # explicit take-down; no asynchronous cleanup by the shared name.
             try:
@@ -192,6 +269,7 @@ class SshTarget:
             image=tag,
             pinned_host_key=pinned,
             app_port=port,
+            remote_generation=str(job.deployment.id),
         )
 
     @staticmethod
@@ -217,7 +295,8 @@ class SshTarget:
         env = " ".join(f"--env {q(f'{k}={v}')}" for k, v in sorted(app_env(self.settings).items()))
         run = (
             f"docker run --detach --name {q(container)} --restart unless-stopped "
-            f"--label ymer.deploy=1 --publish {int(target.public_port)}:{int(port)} "
+            f"--label ymer.deploy=1 --label ymer.generation={job.deployment.id} "
+            f"--publish {int(target.public_port)}:{int(port)} "
             f"--volume {q(volume)}:{DATA_DIR} {env} {q(tag)}"
         )
         say(f"$ {run}")

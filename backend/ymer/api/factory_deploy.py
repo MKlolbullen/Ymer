@@ -255,7 +255,7 @@ def check_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
         3600,
         "Many checks in the last hour. Try again later.",
     )
-    from ymer.factory.deploy.ssh import SshTarget
+    from ymer.factory.deploy.ssh import SshTarget, remote_state
 
     ssh = _targets()(DeployKind.SSH.value)
     if not isinstance(ssh, SshTarget):  # pragma: no cover - only in odd test setups
@@ -267,6 +267,12 @@ def check_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
     try:
         code, out = remote.run("docker version --format '{{.Server.Version}}'", timeout=60)
         host_key = remote.host_key
+        state = "unknown"
+        if code == 0:
+            try:
+                state = remote_state(remote, target, deploy.live_deployment(db_session, project.page_id))
+            except deploy.DeployError:
+                state = "unknown"
     except deploy.DeployError as exc:
         return jsonify(ok=False, message=str(exc))
     finally:
@@ -281,7 +287,8 @@ def check_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
     pinned = target.ssh_host_key
     return jsonify(
         ok=True,
-        message=f"Connected. Docker {out.strip()} answers on the server.",
+        message=f"Connected. Docker {out.strip()} answers. Remote deployment: {state}.",
+        remote_state=state,
         host_key=host_key,
         host_key_matches=pinned is None or pinned.split()[:2] == host_key.split()[:2],
     )

@@ -309,7 +309,7 @@ def _claim_waiting(app: Flask, factory_id: uuid.UUID):
 
     with app.app_context():
         try:
-            return deploy.claim_next(db_session, factory_id)
+            return deploy.claim_next(db_session, factory_id, seconds=_lease(app))
         except Exception:  # noqa: BLE001
             log.exception("Claiming the next Factory deploy failed")
             return None
@@ -320,18 +320,28 @@ def _claim_waiting(app: Flask, factory_id: uuid.UUID):
 def _deploy_one(app: Flask, held) -> uuid.UUID | None:
     """Run one deploy; returns its factory's id."""
     from ymer.db import db_session
-    from ymer.factory import deploy
+    from ymer.factory import deploy, lease
     from ymer.models import DeployStatus, FactoryDeployment
 
-    deployment_id = held.deployment_id if isinstance(held, deploy.Claim) else held
     with app.app_context():
+        if not isinstance(held, deploy.Claim):
+            held = deploy.claim(db_session, held, seconds=_lease(app))
+            if held is None:
+                db_session.remove()
+                return None
+        deployment_id = held.deployment_id
         try:
             deploy.execute(db_session, held, deploy_targets_for(app), settings_for(app))
         except Exception:  # noqa: BLE001 - one broken deploy must not stop the worker
             log.exception("Factory deploy %s crashed", deployment_id)
             db_session.rollback()
-            row = db_session.get(FactoryDeployment, deployment_id)
-            if row is not None and row.status == DeployStatus.DEPLOYING.value:
+            row = db_session.get(FactoryDeployment, deployment_id, with_for_update=True)
+            if (
+                row is not None
+                and row.status == DeployStatus.DEPLOYING.value
+                and row.lease_token == held.token
+                and row.lease_owner == lease.WORKER_ID
+            ):
                 row.error = "The deploy crashed. The server log has the details."
                 row.status, row.stopped_at = DeployStatus.FAILED.value, deploy.now()
                 row.stop_reason = (
@@ -339,6 +349,7 @@ def _deploy_one(app: Flask, held) -> uuid.UUID | None:
                     if row.kind == "ssh" and row.stop_reason == deploy.CUTOVER_PENDING
                     else "failed"
                 )
+                lease.give_up_lease(row)
                 db_session.commit()
         try:
             row = db_session.get(FactoryDeployment, deployment_id)
@@ -398,7 +409,7 @@ def work_deploys_once(app: Flask, *, raise_errors: bool = False) -> bool:
     check_deploys(app)
     with app.app_context():
         try:
-            held = deploy.claim_next(db_session)
+            held = deploy.claim_next(db_session, seconds=_lease(app))
         except Exception:  # noqa: BLE001 - a database hiccup must not end the deploy thread
             if raise_errors:
                 raise
