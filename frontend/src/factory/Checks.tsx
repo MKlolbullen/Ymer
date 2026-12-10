@@ -10,7 +10,15 @@ import { Icon, type LucideIcon } from "@/components/icons";
 import { timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
-import { checksActive, runActive, useFactoryMutations, type CiRun, type CiStatus, type Factory } from "./api";
+import {
+  checksActive,
+  runActive,
+  useFactoryMutations,
+  type CiRun,
+  type CiStatus,
+  type CiStep,
+  type Factory,
+} from "./api";
 import { errorText, quiet } from "./ui";
 
 const RUN_STATUS: Record<CiStatus, { label: string; icon: LucideIcon; tone: string }> = {
@@ -24,22 +32,53 @@ const RUN_STATUS: Record<CiStatus, { label: string; icon: LucideIcon; tone: stri
 const STEP_KEYS = ["lint", "build", "test", "smoke"] as const;
 const STEP_NAMES: Record<string, string> = { lint: "Lint", build: "Build", test: "Tests", smoke: "Smoke run" };
 
-/** The steps to show: the ones that ran, then the ones still to come while it runs. */
+/** The steps to show: the sandbox steps (those still to come while it runs), then the
+ * ones that follow them (design, container, the review roles) as they run. */
 export function stepRows(run: CiRun) {
   const done = new Map(run.steps.map((s) => [s.key, s]));
   const active = run.status === "queued" || run.status === "running";
-  return STEP_KEYS.filter((k) => done.has(k) || active).map((key, i, keys) => {
+  const standard = STEP_KEYS.filter((k) => done.has(k) || active).map((key, i, keys) => {
     const step = done.get(key);
     const firstPending = keys.findIndex((k) => !done.has(k));
     return {
-      key,
-      name: step?.name ?? STEP_NAMES[key],
+      key: key as string,
+      name: step?.name ?? STEP_NAMES[key]!,
       state: step ? step.status : run.status === "running" && i === firstPending ? "running" : "waiting",
       seconds: step?.seconds ?? null,
       command: step?.command ?? `sh .ymer-ci/${key}.sh`,
       output: step?.output ?? null,
+      step: step ?? null,
     };
   });
+  const later = run.steps
+    .filter((s) => !(STEP_KEYS as readonly string[]).includes(s.key))
+    .map((s) => ({
+      key: s.key,
+      name: s.name,
+      state: s.status as string,
+      seconds: s.seconds ?? null,
+      command: s.command,
+      output: s.output ?? null,
+      step: s,
+    }));
+  return [...standard, ...later];
+}
+
+const SEVERITY_TONE: Record<string, string> = {
+  blocker: "text-rose-700 dark:text-rose-400",
+  major: "text-rose-700 dark:text-rose-400",
+  minor: "text-amber-700 dark:text-amber-300",
+  note: "text-zinc-500",
+};
+
+/** "Rejected by the reviewer (claude-opus-5-5)" for a review role's step. */
+export function verdictText(step: CiStep): string | null {
+  if (!step.role) return null;
+  const who = step.role.role === "evaluator" ? "test evaluator" : "reviewer";
+  const model = step.role.model ? ` (${step.role.model})` : "";
+  if (step.verdict === "approve") return `Approved by the ${who}${model}`;
+  if (step.verdict === "reject") return `Rejected by the ${who}${model}`;
+  return `No verdict from the ${who}${model}`;
 }
 
 /** "4 of 5 recent runs passed" style text for the pass rate. */
@@ -55,6 +94,8 @@ const STEP_ICON: Record<string, { icon: LucideIcon; tone: string }> = {
   failed: { icon: CircleX, tone: "text-rose-600 dark:text-rose-400" },
   running: { icon: LoaderCircle, tone: "animate-spin text-brand-600" },
   waiting: { icon: CircleDashed, tone: "text-zinc-400" },
+  skipped: { icon: CircleDashed, tone: "text-zinc-400" },
+  error: { icon: TriangleAlert, tone: "text-amber-600 dark:text-amber-300" },
 };
 
 export function Checks({ page, factory: f }: { page: Page; factory: Factory }) {
@@ -107,6 +148,29 @@ export function Checks({ page, factory: f }: { page: Page; factory: Factory }) {
                     <code className="truncate text-xs text-zinc-500">{s.command}</code>
                     {s.seconds !== null && <span className="ml-auto text-xs text-zinc-500">{s.seconds}s</span>}
                   </summary>
+                  {s.step?.role && (
+                    <div className="mt-1 text-xs">
+                      <p className="text-zinc-600 dark:text-zinc-300">
+                        {verdictText(s.step)} · its own conversation, read-only tools ({s.step.role.tools.join(", ")})
+                      </p>
+                      {!!s.step.findings?.length && (
+                        <ul className="mt-1 space-y-0.5" aria-label={`${s.name} findings`}>
+                          {s.step.findings.map((f, n) => (
+                            <li key={n}>
+                              <span className={`font-medium ${SEVERITY_TONE[f.severity] ?? ""}`}>{f.severity}</span>{" "}
+                              {f.path && (
+                                <code className="text-zinc-500">
+                                  {f.path}
+                                  {f.line ? `:${f.line}` : ""}
+                                </code>
+                              )}{" "}
+                              {f.message}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                   {s.output && (
                     <pre className="mt-1 max-h-56 overflow-auto rounded-md bg-zinc-50 p-2 font-mono text-xs whitespace-pre-wrap dark:bg-zinc-900">
                       {s.output}

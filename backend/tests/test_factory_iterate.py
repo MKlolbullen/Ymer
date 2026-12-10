@@ -19,7 +19,7 @@ from ymer.factory.fake_agent import task_files
 from ymer.factory.package import package_files
 from ymer.factory.runner import work_once
 from ymer.factory.stacks import STACKS
-from ymer.models import FactoryRun, Workspace
+from ymer.models import FactoryCiRun, FactoryRun, Workspace
 
 EDITED_SPEC = yjs_blocks(
     el("heading", "Expense tracker", level=1),
@@ -277,6 +277,8 @@ def test_runs_from_last_month_do_not_count(app, client, team):
     with app.app_context():
         for run in db_session.query(FactoryRun).all():
             run.created_at = datetime(2020, 1, 15, tzinfo=UTC)
+        for ci in db_session.query(FactoryCiRun).all():  # the review roles' tokens
+            ci.created_at = datetime(2020, 1, 15, tzinfo=UTC)
         db_session.commit()
     budget = client.get(f"{team.base}/factory-budget", headers=team.editor.headers).get_json()
     assert budget["budget"]["used"] == 0

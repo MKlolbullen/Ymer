@@ -768,6 +768,31 @@ def _same_model(run: FactoryRun, chat: ChatProvider) -> None:
         )
 
 
+def run_chat(
+    session: Session, run: FactoryRun, chat: ChatProvider | None, settings: Settings
+) -> ChatProvider:
+    """The model a build works with: the one its factory picked (a catalog model, or the
+    person's own key), else the server default ``chat`` this worker was given. The review
+    roles (``ymer.factory.review``) use it too, unless the server names a review model."""
+    if chat is None:
+        raise RunFailed("AI features are turned off on this server.")
+    choice = run.context.get("model_choice")
+    if choice and choice != "default":
+        chat = _catalog_chat(settings, choice)
+        _same_model(run, chat)
+    elif choice:
+        pass  # the server default, which this worker was given
+    elif provider := run.context.get("personal_provider"):
+        from ymer.ai.personal import profile_chat
+        from ymer.models.user import UserAiProfile
+
+        profile = (
+            session.get(UserAiProfile, (run.started_by_id, provider)) if run.started_by_id else None
+        )
+        chat = profile_chat(settings, profile, run.context["model"])
+    return chat
+
+
 def _execute_run(
     session: Session,
     run: FactoryRun,
@@ -796,24 +821,7 @@ def _execute_run(
     run_tools: RunTools | None = None
     final, summary, error = RunStatus.FAILED, None, None
     try:
-        if chat is None:
-            raise RunFailed("AI features are turned off on this server.")
-        choice = run.context.get("model_choice")
-        if choice and choice != "default":
-            chat = _catalog_chat(settings, choice)
-            _same_model(run, chat)
-        elif choice:
-            pass  # the server default, which this worker was given
-        elif provider := run.context.get("personal_provider"):
-            from ymer.ai.personal import profile_chat
-            from ymer.models.user import UserAiProfile
-
-            profile = (
-                session.get(UserAiProfile, (run.started_by_id, provider))
-                if run.started_by_id
-                else None
-            )
-            chat = profile_chat(settings, profile, run.context["model"])
+        chat = run_chat(session, run, chat, settings)
         if sandbox is None:
             raise RunFailed("Builds are turned off on this server (YMER_FACTORY_SANDBOX=off).")
         if not run.context.get("tasks"):

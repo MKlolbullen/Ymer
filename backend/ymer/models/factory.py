@@ -47,6 +47,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -346,6 +347,14 @@ class FactoryTaskAttempt(Base):
             name="fk_factory_task_attempts_plan_task",
         ),
         Index("ix_factory_task_attempts_status", "status"),
+        # A task is merged at most once per build, whichever worker gets there first.
+        Index(
+            "uq_factory_task_attempts_merged",
+            "run_id",
+            "task_key",
+            unique=True,
+            postgresql_where=text("status = 'merged'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -586,6 +595,8 @@ class FactoryCiRun(Base):
     simulated: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Tokens the review roles used (ymer/factory/review.py); counted in the monthly budget.
+    tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     summary: Mapped[str | None] = mapped_column(Text)
     # The fix request a failure opened (or updated).
     change_id: Mapped[uuid.UUID | None] = mapped_column(

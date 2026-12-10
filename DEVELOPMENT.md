@@ -611,7 +611,18 @@ stage after a passing build is `built`.
   clashing paths on the attempt. `GET /runs/<id>` returns the plan with each task's level,
   needs and status (done, building, blocked, conflict, waiting, stopped, to do), which
   the Build section draws as columns. `YMER_FACTORY_PARALLEL_TASKS=1` builds one task at
-  a time, as before. See [Parallel builds](docs/engineering/parallel-builds.md).
+  a time, as before. A task is merged at most once per build (a partial unique index),
+  and `flask --app wsgi factory-bench` measures queue latency, attempt sizes and failure
+  rates with concurrent workers. See [Parallel builds](docs/engineering/parallel-builds.md).
+- **Review roles** (`ymer/factory/review.py`): the build agent is the *builder*; after
+  the other checks pass, a *test evaluator* (read files, run tests and commands in a
+  throwaway sandbox) and an independent *reviewer* (read files) each judge the build in
+  a conversation of their own and submit a verdict with findings. Tools are enforced per
+  role where calls are made, and the builder's toolbox refuses `submit_review`. A
+  rejection fails the checks (so the release gate refuses the files) and the fix task
+  carries the findings. With `YMER_FACTORY_REVIEW` on, a release needs both roles to have
+  approved exactly its files. Details, settings and rollback:
+  [Parallel builds, review roles and scaling](docs/engineering/parallel-builds.md).
 - **Stopping and budgets**: `POST /runs/<id>/stop` stops a queued run at once and a
   running one after its current step. A blocked task (or one that used
   `YMER_FACTORY_TASK_STEPS` steps, or a clash) stops only the tasks that need it; the
@@ -987,7 +998,8 @@ means per stack) and `workflows.py` (the delivered CI files).
 
   Tests are the stack's `sandbox_test`. Stacks with a designed UI then get a **Design**
   check (see "Design quality of built apps" below), and stacks that ship a container the
-  container check. Lint selects errors only (syntax, undefined
+  container check. Last come the review roles, **Test evaluation** and **Review** (see
+  "Review roles" above), when everything before them passed. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
   built before that, lint falls back to compiling every file and says so. The demo
   sandbox recognises the scripts: lint, build and smoke pass when every Python file parses.
