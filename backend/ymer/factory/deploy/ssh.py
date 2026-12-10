@@ -129,7 +129,7 @@ def inspect_generation(remote: Remote, name: str) -> RemoteGeneration | None:
     # Request only identity fields, never container environment or mounts.
     fmt = (
         '[{{json .Config.Image}},{{json (index .Config.Labels "ymer.generation")}},'
-        '{{json .State.Running}}]'
+        "{{json .State.Running}}]"
     )
     code, output = remote.run(
         f"docker container inspect --format {shlex.quote(fmt)} {shlex.quote(name)}",
