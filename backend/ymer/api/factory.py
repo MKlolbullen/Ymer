@@ -85,6 +85,7 @@ from ymer.factory.ci import checks_json
 from ymer.factory.document import document_state
 from ymer.factory.lease import give_up_lease
 from ymer.factory.packs import PackError, get_pack
+from ymer.factory.plan import PlanError, run_view
 from ymer.factory.releases import delivery_json
 from ymer.factory.runner import recover, sandbox_for, start_inline
 from ymer.factory.stacks import STACKS, stacks_json
@@ -942,7 +943,7 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
             architecture_text=texts["architecture"],
             user_id=current_user().id,
         )
-    except PackError as exc:
+    except (PackError, PlanError) as exc:
         raise Conflict(str(exc)) from exc
     run.context = {
         **run.context,
@@ -1024,6 +1025,7 @@ def get_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
             for e in events
         ],
         stage=project.stage,
+        plan=run_view(db_session, run),
     )
 
 

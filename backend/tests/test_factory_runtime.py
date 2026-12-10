@@ -116,6 +116,7 @@ class Turns:
 class Bench:
     def __init__(self):
         self.tests_passed = False
+        self.steps = self.tokens = 0
 
     def call(self, call):
         if call.name == "run_tests":
@@ -740,7 +741,8 @@ def test_a_build_calls_approved_connector_tools_and_stops_when_revoked(
     assert [c["name"] for c in server.calls] == ["lookup", "inject"]
     data = _events(client, team, run["id"])
     logged = [e for e in data["events"] if e["kind"] == "connector"]
-    assert logged[0]["title"] == "Docs: lookup" and "Allowed by" in logged[0]["detail"]
+    # Labelled with the task when tasks run side by side.
+    assert logged[0]["title"].endswith("Docs: lookup") and "Allowed by" in logged[0]["detail"]
     assert any("denied" in (e["detail"] or "") for e in logged)
     assert data["run"]["agent"]["connector_calls"] == 2
 

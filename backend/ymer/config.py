@@ -191,6 +191,14 @@ class Settings(BaseSettings):
     # A worker that commits nothing for this long (a stuck thread in a live process)
     # stops renewing its lease. Keep it above the longest command plus a model call.
     factory_stall_seconds: int = Field(default=1200, ge=30)
+    # Parallel builds (ymer/factory/scheduler.py): how many independent tasks of one build
+    # run at the same time (1 builds one task at a time, as before), how many may run at
+    # once across a workspace's builds (each build may always run one), and how many times
+    # a task whose changes clash with other tasks' is started again on the newer files
+    # before it stops for a person.
+    factory_parallel_tasks: int = Field(default=3, ge=1, le=16)
+    factory_workspace_parallel_tasks: int = Field(default=6, ge=1)
+    factory_merge_retries: int = Field(default=1, ge=0, le=5)
     # Budgets per build run: model turns in total, turns per task, and tokens.
     factory_max_steps: int = 300
     factory_task_steps: int = 30
