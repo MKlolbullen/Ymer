@@ -80,7 +80,7 @@ on:
       mode:
         description: Create a complete draft release, or only build Actions artifacts
         required: true
-        default: draft
+        default: build
         type: choice
         options:
           - draft
@@ -102,7 +102,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write deployments: v.1.0.3^
 
 concurrency:
   # Serialize official drafts/tag releases, including auto-resolved manual tags.
@@ -116,7 +116,7 @@ env:
 
 jobs:
   prepare-release:
-    name: Prepare manual draft release
+    name: Prepare release
     if: github.event_name == 'workflow_dispatch' && inputs.mode != 'build' && !inputs.internal
     runs-on: ubuntu-24.04
     permissions:
@@ -174,7 +174,7 @@ jobs:
           # GITHUB_TOKEN-created tag pushes do not trigger another workflow, but
           # workflow_dispatch does. Tag-scoped environments and provenance stay intact.
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREPARED_TAG" \
-            -f mode=draft -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
+            -f mode=build -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
           # shellcheck disable=SC2016
           printf '\nThe full Windows, Linux and Android build runs in a separate workflow on `%s`. This launcher does not build installers. [Open Release runs](https://github.com/%s/actions/workflows/release.yml).\n' \
             "$PREPARED_TAG" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
@@ -1605,7 +1605,7 @@ jobs:
           [[ "$(LC_ALL=C sort uploaded.txt)" == "$expected" ]]
           is_private ||
             { echo "::error::Repository is no longer private; refusing to publish."; exit 1; }
-          gh release edit "$tag" --draft=false --prerelease --latest=false
+          gh release edit "$tag" --draft=false --prerelease --latest=true
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$SOURCE_SHA" ]]
           gh release view "$tag" --json isDraft,isPrerelease,url \
             --jq 'if (.isDraft | not) and .isPrerelease then .url else error("Expected a published prerelease") end'
