@@ -929,11 +929,12 @@ def test_uncertain_ssh_cutover_blocks_queue_and_deletion(app, client, team):
     state = client.get(f"{team.url}/deploy", headers=h).get_json()
     assert state["reconciliation_required"]
     assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 409
-    assert client.put(
+    changed = client.put(
         f"{team.url}/deploy/target",
         headers=h,
         json={"kind": "ssh", "host": "8.8.8.8", "user": "deploy"},
-    ).status_code == 409
+    )
+    assert changed.status_code == 409
     page_url = f"{team.base}/pages/{team.factory['id']}"
     assert client.delete(page_url, headers=team.owner.headers).status_code == 409
     assert client.delete(f"{team.url}/deploy", headers=h).status_code == 409
