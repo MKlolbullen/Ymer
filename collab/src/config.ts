@@ -24,6 +24,18 @@ export type Config = {
   version: string;
 };
 
+/**
+ * A wait in milliseconds. A typo such as "1m" must stop the start: as NaN it would make
+ * a timer fire every millisecond. Empty means the default (Compose passes unset as "").
+ */
+function milliseconds(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) throw new Error(`${name} must be a number of milliseconds, not "${raw}".`);
+  return value;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const production = env.YMER_ENV === "production";
   const collabSecret = env.YMER_COLLAB_SECRET ?? "change-me-collab";
@@ -36,12 +48,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     collabSecret,
     debounce: Number(env.YMER_COLLAB_DEBOUNCE_MS ?? 2000),
     maxDebounce: Number(env.YMER_COLLAB_MAX_DEBOUNCE_MS ?? 10000),
-    saveRetry: Number(env.YMER_COLLAB_SAVE_RETRY_MS ?? 1000),
-    saveRetryMax: Number(env.YMER_COLLAB_SAVE_RETRY_MAX_MS ?? 30000),
-    reauthInterval: Number(env.YMER_COLLAB_REAUTH_MS ?? 60000),
-    reauthTimeout: Number(env.YMER_COLLAB_REAUTH_TIMEOUT_MS ?? 20000),
+    saveRetry: milliseconds(env, "YMER_COLLAB_SAVE_RETRY_MS", 1000),
+    saveRetryMax: milliseconds(env, "YMER_COLLAB_SAVE_RETRY_MAX_MS", 30000),
+    reauthInterval: milliseconds(env, "YMER_COLLAB_REAUTH_MS", 60000),
+    reauthTimeout: milliseconds(env, "YMER_COLLAB_REAUTH_TIMEOUT_MS", 20000),
     // Docker stops a container 10 seconds after SIGTERM.
-    shutdownGrace: Number(env.YMER_COLLAB_SHUTDOWN_GRACE_MS ?? 8000),
+    shutdownGrace: milliseconds(env, "YMER_COLLAB_SHUTDOWN_GRACE_MS", 8000),
     quiet: env.YMER_ENV === "test",
     version: env.YMER_VERSION ?? "dev",
   };

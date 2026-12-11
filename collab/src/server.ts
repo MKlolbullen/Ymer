@@ -208,8 +208,12 @@ export function createServer(config: Config, backend = new Backend(config.backen
             await backend.storeDocument(documentName, state, lastContext?.user?.id);
           } catch (error) {
             counters.storeErrors += 1;
-            if (error instanceof DocumentGone) saveSettled(instance, documentName, false);
-            else {
+            if (error instanceof DocumentGone) {
+              saveSettled(instance, documentName, false);
+              // Hocuspocus keeps a document whose save failed. This one can never be
+              // saved, so let it go once this save has returned, if nobody has it open.
+              setTimeout(() => void instance.unloadDocument(document), 0);
+            } else {
               // The retry runs the whole store hook again, so it sends the document as it
               // is then, including edits made in the meantime.
               saveFailed(instance, documentName, () => {

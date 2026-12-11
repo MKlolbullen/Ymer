@@ -261,6 +261,19 @@ test("a page that Flask says is gone is dropped instead of being retried for eve
   assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
 });
 
+test("a page found to be gone only after its last editor left is unloaded too", async () => {
+  // The save runs when the last client leaves; nobody is left whose leaving would unload it.
+  const { server, ws } = await start({ debounce: 5000, maxDebounce: 10_000 });
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 404;
+  alice.doc.getText("t").insert(0, "the page was deleted meanwhile");
+  await until(() => !alice.provider.hasUnsyncedChanges, "the edit to reach the server");
+  assert.equal(flask.puts.length, 0);
+  alice.provider.destroy();
+  await until(() => flask.puts.length > 0, "the refused save");
+  await until(() => server.hocuspocus.getDocumentsCount() === 0, "the document to unload");
+});
+
 test("shutdown gives up after its grace period when a save keeps failing", async () => {
   const { server, ws } = await start({ shutdownGrace: 300 });
   const alice = await connect(ws, "alice-token");
