@@ -1377,8 +1377,9 @@ Every build job must succeed, the desktop builds on all three systems included. 
 Windows setup EXE and MSI, Linux DEB/RPM/AppImage, and Android APK/AAB files—not just successful job names.
 Last, the workflow creates a
 **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
-"Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
-generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. A draft you made
+"Installing" section that says how the installers are signed. Draft mode refuses a final version whose
+changelog section is missing or empty, before it creates the tag. For a pre-release, or a tag you pushed yourself,
+GitHub generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. A draft you made
 yourself on the Releases page is treated the same way: the workflow adds the files and the "Installing" section
 (the rest of your text stays) and sets the pre-release flag from the version. Publish the draft once it looks
 right. Pull requests that touch the backend, frontend, collab, desktop, packaging, `infra/factory/`, the version

@@ -533,6 +533,99 @@ class UploadedAssetsTests(unittest.TestCase):
                 self.assertIn('xattr -dr com.apple.quarantine "/Applications/Ymer Desktop.app"',
                               body)
 
+    def run_release_notes(self, root, existing=None, changelog_notes=""):
+        """Run the two notes steps against a stub gh; returns the gh calls."""
+        signing = step_script("Say how the installers are signed")
+        publish = step_script("Create the draft release, or add the files to an existing one")
+        gh = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            with open(os.environ["CAPTURE"], "a") as capture:
+                capture.write(json.dumps(args) + "\\n")
+            if args[:2] == ["release", "view"] and "--jq" in args:
+                sys.stdout.write(open("existing-body-fixture.md").read())
+            elif args[:2] == ["release", "view"]:
+                dist = "evidence/dist/"
+                assets = [{"name": n, "size": os.path.getsize(dist + n)}
+                          for n in sorted(os.listdir(dist))]
+                print(json.dumps({"isDraft": True, "url": "https://example.test/draft",
+                                  "isPrerelease": False, "assets": assets}))
+            """)
+        (root / "bin").mkdir()
+        (root / "bin" / "gh").write_text(gh)
+        (root / "bin" / "gh").chmod(0o755)
+        guard = root / "scripts" / "security" / "release_evidence.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text(f'print("{"missing" if existing is None else "draft"}")\n')
+        (root / "evidence" / "dist").mkdir(parents=True)
+        (root / "evidence" / "dist" / "SHA256SUMS").write_text("fixture\n")
+        (root / "notes.md").write_text(changelog_notes)
+        (root / "existing-body-fixture.md").write_text(existing or "")
+        (root / "argv").write_text("")
+        env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+               "CAPTURE": str(root / "argv"), "GITHUB_STEP_SUMMARY": str(root / "summary"),
+               "GITHUB_REPOSITORY": "owner/repo", "RELEASE_TAG": "v1.0.4", "VERSION": "1.0.4",
+               "PRERELEASE": "false", "WINDOWS_SIGNED": "true", "ANDROID_SIGNING": "release"}
+        for script in (signing, publish):
+            run = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        return [json.loads(line) for line in (root / "argv").read_text().splitlines()]
+
+    def test_new_draft_marks_its_installing_section_so_a_retry_can_replace_it(self):
+        start, end = "<!-- ymer-installing -->", "<!-- /ymer-installing -->"
+        for notes in ("### Fixed\n\n- A bug.\n", ""):
+            with self.subTest(notes=notes), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                calls = self.run_release_notes(root, changelog_notes=notes)
+                create = next(call for call in calls if call[:2] == ["release", "create"])
+                if notes:
+                    self.assertIn("--notes-file", create)
+                    body = (root / "body.md").read_text()
+                    self.assertTrue(body.startswith("### Fixed"))
+                else:
+                    self.assertIn("--generate-notes", create)
+                    body = create[create.index("--notes") + 1]
+                self.assertEqual((body.count(start), body.count(end)), (1, 1))
+                block = body.split(start, 1)[1].split(end, 1)[0]
+                self.assertTrue(block.startswith("\n## Installing\n"))
+                self.assertIn("sha256sum --check --ignore-missing SHA256SUMS", block)
+                self.assertEqual(body.count("## Installing"), 1)
+
+    def test_retry_replaces_the_installing_section_this_job_wrote(self):
+        # WINDOWS_SIGNED is true in these runs: the stale "not code-signed" line must go.
+        stale = ("## Installing\n\n- **Windows:** the installers are not code-signed.\n"
+                 "- Check any download with `sha256sum --check SHA256SUMS` and "
+                 "`gh attestation verify <file> --repo owner/repo`.\n")
+        marked = "<!-- ymer-installing -->\n" + stale + "<!-- /ymer-installing -->\n"
+        cases = {
+            # --generate-notes puts the block first; a CHANGELOG body has it last.
+            "unmarked first": stale + "\n## What's Changed\n* A change\n",
+            "unmarked last": "### Fixed\n\n- A bug.\n\n" + stale,
+            "marked": "### Fixed\n\n- A bug.\n\n" + marked,
+        }
+        for name, existing in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                calls = self.run_release_notes(root, existing=existing)
+                self.assertFalse(any(call[:2] == ["release", "create"] for call in calls))
+                body = (root / "body.md").read_text()
+                self.assertEqual(body.count("## Installing"), 1, body)
+                self.assertNotIn("not code-signed", body)
+                self.assertIn("--ignore-missing", body)
+                self.assertTrue("A change" in body or "A bug." in body)
+                self.assertEqual(body.count("<!-- ymer-installing -->"), 1)
+
+    def test_retry_keeps_an_installing_section_the_owner_wrote(self):
+        own = "## Installing\n\nRun the setup file.\n\n## Notes\n\nText.\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.run_release_notes(root, existing=own)
+            body = (root / "body.md").read_text()
+            self.assertTrue(body.startswith(own.rstrip()))
+            self.assertEqual(body.count("## Installing"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

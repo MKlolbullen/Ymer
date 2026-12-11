@@ -112,6 +112,45 @@ class PrepareReleaseTests(unittest.TestCase):
             release.prepare_release(*INPUTS)
         self.run.assert_not_called()
 
+    def test_existing_tag_mismatch_says_what_to_do(self):
+        self.api.return_value = (200, ref_record(OTHER))
+        with self.assertRaisesRegex(
+                ValueError, "v0.1.0 is already on 222222222222, not on 111111111111.*"
+                            r"version\.py set <next>.*CHANGELOG"):
+            release.prepare_release(*INPUTS)
+
+    def test_final_release_needs_changelog_notes_before_the_tag_is_created(self):
+        notes = "# Changelog\n\n## [Unreleased]\n\n- next\n\n## [0.1.0] - 2026-01-01\n\n- shipped\n"
+        missing = "# Changelog\n\n## [Unreleased]\n\n- next\n\n## [0.0.9]\n\n- old\n"
+        empty = "# Changelog\n\n## [0.1.0]\n\n## [0.0.9]\n\n- old\n"
+        for text in (missing, empty):
+            with self.subTest(text=text):
+                self.api.side_effect = None
+                self.api.return_value = MISSING
+                with self.assertRaisesRegex(ValueError, r"no '## \[0\.1\.0\]' section"):
+                    release.prepare_release(*INPUTS, changelog=text)
+        self.run.assert_not_called()
+        self.api.side_effect = [MISSING, (200, ref_record())]
+        self.assertEqual(release.prepare_release(*INPUTS, changelog=notes), TAG)
+        self.run.assert_called_once()
+
+    def test_prerelease_and_existing_tag_do_not_need_changelog_notes(self):
+        inputs = ("owner/repo", "0.1.0-rc.1", "", SOURCE, "refs/heads/main", "main")
+        self.api.side_effect = [MISSING, (200, ref_record(tag="v0.1.0-rc.1"))]
+        self.assertEqual(release.prepare_release(*inputs, changelog="# Changelog\n"), "v0.1.0-rc.1")
+        # A tag already on this commit is a retry: the draft keeps the notes it has.
+        self.api.side_effect = None
+        self.api.return_value = (200, ref_record())
+        self.assertEqual(release.prepare_release(*INPUTS, changelog="# Changelog\n"), TAG)
+
+    def test_changelog_file_is_read_by_the_command(self):
+        self.api.return_value = MISSING
+        stderr = io.StringIO()
+        with patch.object(sys, "stderr", stderr):
+            self.assertEqual(release.main([*cli_args(), "--changelog", "/nonexistent/CHANGELOG.md"]), 1)
+        self.assertIn("cannot read", stderr.getvalue())
+        self.run.assert_not_called()
+
     def test_malformed_or_ambiguous_existing_refs_never_mutate(self):
         records = [None, [], {}, ref_record(tag="v0.2.0"),
                    {"ref": f"refs/tags/{TAG}", "object": []},

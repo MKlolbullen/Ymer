@@ -158,7 +158,7 @@ jobs:
           tag="$(python3 scripts/security/prepare_release.py \
             --repo "$GITHUB_REPOSITORY" --version "$(python3 scripts/version.py)" \
             --tag "$REQUESTED_TAG" --source-sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
-            --default-branch "$DEFAULT_BRANCH")"
+            --default-branch "$DEFAULT_BRANCH" --changelog CHANGELOG.md)"
           printf 'release_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == "refs/tags/$tag" ]]; then
             echo 'build_here=true' >> "$GITHUB_OUTPUT"
@@ -1480,7 +1480,7 @@ jobs:
             /^## \[/ { if (on) exit; on = index($0, "[" v "]") > 0; next }
             on { print }
           ' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md || echo "CHANGELOG.md has no notes for $VERSION; GitHub will generate them."
+          grep -q '[^[:space:]]' notes.md || echo "::warning::CHANGELOG.md has no '## [$VERSION]' section with notes; GitHub will generate the release notes."
       - name: Say how the installers are signed
         run: |
           {
@@ -1492,7 +1492,8 @@ jobs:
             fi
             # macOS 15 dropped the right-click > Open override for apps that are not notarized.
             echo "- **macOS:** the desktop client is not notarized, so macOS will not open it at first. Open it once and choose **Done**, then go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway** (macOS 14 and earlier: right-click the app and choose **Open**). Or run \`xattr -dr com.apple.quarantine \"/Applications/Ymer Desktop.app\"\` in Terminal."
-            echo "- Check any download with \`sha256sum --check SHA256SUMS\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+            # --ignore-missing: most people download one installer, not all the files.
+            echo "- Check any download with \`sha256sum --check --ignore-missing SHA256SUMS\` (macOS: \`shasum -a 256 --check --ignore-missing SHA256SUMS\`) and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
           } > signing.md
           cat signing.md
       - name: Create the draft release, or add the files to an existing one
@@ -1512,6 +1513,18 @@ jobs:
           if start in body and end in body:
               before, rest = body.split(start, 1)
               body = before + rest.split(end, 1)[1]
+          else:
+              # Drafts made before the markers existed carry a bare "## Installing"
+              # block written by this job. Replace it too, or a retry leaves two
+              # sections that can disagree about signing. A block without this
+              # job's last line is the owner's own text and stays.
+              lines = body.splitlines(keepends=True)
+              first = next((i for i, line in enumerate(lines) if line.rstrip() == "## Installing"), None)
+              if first is not None:
+                  last = next((i for i in range(first + 1, len(lines)) if lines[i].startswith("## ")),
+                              len(lines))
+                  if any("gh attestation verify" in line for line in lines[first:last]):
+                      body = "".join(lines[:first] + lines[last:])
           signing = Path("signing.md").read_text()
           Path("body.md").write_text(body.rstrip() + "\n\n" + start + "\n## Installing\n\n" + signing + end + "\n")
           PYNOTES
@@ -1524,11 +1537,13 @@ jobs:
           else
             args=(--draft --verify-tag --title "Ymer $VERSION")
             if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+            # The markers let a later attempt replace this block: see the draft branch above.
+            { printf '<!-- ymer-installing -->\n## Installing\n\n'; cat signing.md; printf '<!-- /ymer-installing -->\n'; } > installing.md
             if grep -q '[^[:space:]]' notes.md; then
-              { cat notes.md; printf '\n## Installing\n\n'; cat signing.md; } > body.md
+              { cat notes.md; echo; cat installing.md; } > body.md
               args+=(--notes-file body.md)
             else
-              args+=(--generate-notes --notes "$(printf '## Installing\n\n'; cat signing.md)")
+              args+=(--generate-notes --notes "$(cat installing.md)")
             fi
             gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
           fi
