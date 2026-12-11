@@ -200,6 +200,18 @@ YMER_GRAFANA_PASSWORD=$(secret)
 # YMER_SMTP_FROM=ymer@example.com
 # YMER_SMTP_USER=
 # YMER_SMTP_PASSWORD=
+# Payments from customer portal customers: Stripe, Paddle or both (each needs every key
+# on its lines). Point the provider's webhook at https://YOUR-DOMAIN/api/billing/webhooks/
+# stripe or .../paddle. Test keys (sk_test_..., Paddle sandbox) take no real money.
+# Check with: ymerctl compose exec api flask --app wsgi billing-check
+# YMER_BILLING_PROVIDER=auto
+# YMER_BILLING_CURRENCY=usd
+# YMER_STRIPE_SECRET_KEY=
+# YMER_STRIPE_WEBHOOK_SECRET=
+# YMER_PADDLE_API_KEY=
+# YMER_PADDLE_WEBHOOK_SECRET=
+# YMER_PADDLE_CLIENT_TOKEN=
+# YMER_PADDLE_ENVIRONMENT=sandbox
 
 # Backups (ymerctl backup): where archives go, how many to keep there, and an optional
 # passphrase to encrypt them (keep a copy of it somewhere else, or they cannot be read).

@@ -185,6 +185,50 @@ def register_cli(app: Flask) -> None:
             return
         click.echo(f"Sent {mail.deliver_due(db_session, settings)} email(s).")
 
+    @app.cli.command("billing-check")
+    def billing_check() -> None:
+        """Show which payment providers this server takes payments through."""
+        from ymer import billing, mail
+
+        settings = settings_for(current_app)
+        problem = billing.problem(settings)
+        if problem:
+            raise click.ClickException(problem)
+        providers = billing.describe(settings)
+        if settings.billing_provider == "off":
+            click.echo(
+                "Payments are off (YMER_BILLING_PROVIDER=off): no new payment requests. "
+                "Set YMER_BILLING_PROVIDER=auto to turn them on."
+            )
+            for name in billing.available(settings):
+                if name in ("stripe", "paddle"):
+                    hook = mail.absolute(settings, f"/api/billing/webhooks/{name}")
+                    click.echo(
+                        f"{billing.LABELS[name]} keys stay set, so payments asked for "
+                        f"earlier still work. Webhook address: {hook}"
+                    )
+            return
+        if not providers:
+            click.echo(
+                "Payments are off: set Stripe (YMER_STRIPE_SECRET_KEY, "
+                "YMER_STRIPE_WEBHOOK_SECRET) or Paddle (YMER_PADDLE_API_KEY, "
+                "YMER_PADDLE_WEBHOOK_SECRET, YMER_PADDLE_CLIENT_TOKEN) keys."
+            )
+            return
+        default = billing.default_provider(settings)
+        for p in providers:
+            mode = "test mode" if p["test_mode"] else "LIVE"
+            mark = " (default)" if p["name"] == default else ""
+            click.echo(f"{p['label']}: {mode}{mark}")
+            if p["name"] in ("stripe", "paddle"):
+                hook = mail.absolute(settings, f"/api/billing/webhooks/{p['name']}")
+                click.echo(f"  webhook address: {hook}")
+        if not mail.public_url(settings).startswith("https://"):
+            click.echo(
+                "Warning: YMER_PUBLIC_URL is not an https address; providers need one to send "
+                "customers back and to deliver webhooks."
+            )
+
     @app.cli.command("ai-reindex")
     @click.option("--workspace", "workspace_id", default=None, help="Only this workspace id.")
     def ai_reindex(workspace_id: str | None) -> None:

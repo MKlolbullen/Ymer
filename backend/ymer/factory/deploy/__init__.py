@@ -445,6 +445,16 @@ def target_problem(target: FactoryDeployTarget | None, settings: Settings) -> st
     return None
 
 
+def _payment_problem(session: Session, release: FactoryRelease) -> str | None:
+    """A portal customer's app goes live only once the payments delivery waits for are
+    made (``ymer.billing``)."""
+    from ymer.billing.service import gate_problem
+    from ymer.portal import customer_of
+
+    customer = customer_of(session, release.factory_id)
+    return gate_problem(session, customer.id, "delivery") if customer else None
+
+
 def request_deploy(
     session: Session,
     release: FactoryRelease,
@@ -469,6 +479,9 @@ def request_deploy(
     The checks run with the factory's target row locked, so requests at the same moment
     see each other's rows."""
     problem = target_problem(target, settings)
+    if problem:
+        raise DeployError(problem)
+    problem = _payment_problem(session, release)
     if problem:
         raise DeployError(problem)
     if deploy_mode(release) is None:
@@ -737,6 +750,9 @@ def _execute_held(
     mode = mode_for(pack, release_files(release))
     if mode is None:
         return fail("This kind of app is not deployed to a server.")
+    # The customer's payment may have been refunded since this deploy was queued.
+    if problem := _payment_problem(session, release):
+        return fail(problem)
     page = session.get(Page, row.factory_id)
     endpoint = (target.ssh_host, target.ssh_port)
 
@@ -769,6 +785,8 @@ def _execute_held(
         if beat is not None:
             beat.stop()
         guard()
+        if problem := _payment_problem(session, release):
+            raise DeployError(problem)
         # Persist intent before remote mutations. If the process dies after this
         # commit, recovery must not assume the previous container is still live.
         row.stop_reason = CUTOVER_PENDING
@@ -843,6 +861,10 @@ def _execute_held(
             guard()
         except DeployError as exc:
             return fail(str(exc))
+        # Hosted deploys have no cutover step: check the payment once more before the
+        # new app goes live (fail removes what this deploy started).
+        if problem := _payment_problem(session, release):
+            return fail(problem)
     row.url, row.handle, row.upstream = outcome.url, outcome.handle, outcome.upstream
     row.image, row.static, row.simulated = outcome.image, outcome.static, outcome.simulated
     row.app_port = outcome.app_port

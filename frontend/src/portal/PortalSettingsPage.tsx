@@ -8,6 +8,7 @@ import { useWorkspaceLayout } from "@/pages/workspace";
 
 import { absolute, STAGE_LABEL, useIntakePortal, useIntakePortalActions, type IntakePortal } from "./api";
 import { CopyLink } from "./IntakePage";
+import { BillingSettings } from "./Payments";
 
 function Settings({ portal }: { portal: IntakePortal | null }) {
   const { workspace } = useWorkspaceLayout();
@@ -133,6 +134,7 @@ export function PortalSettingsPage() {
       </div>
       {data.data?.can_edit && <Settings portal={data.data.portal} />}
       {data.data?.can_edit && data.data.portal && <EmailSettings portal={data.data.portal} serverSends={data.data.email} />}
+      {data.data?.can_edit && <BillingSettings workspaceId={workspace.id} />}
       <section aria-labelledby="portal-requests">
         <h2 id="portal-requests" className="mb-2 font-semibold">Requests</h2>
         {data.data && data.data.projects.length === 0 && <p className="text-sm text-zinc-500">No requests yet.</p>}

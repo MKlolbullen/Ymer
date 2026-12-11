@@ -107,6 +107,13 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   `ymerctl compose exec api flask --app wsgi send-email --test you@example.com`.
   Without these settings email stays off and portal links are passed on by hand.
   Links in emails start with `YMER_PUBLIC_URL`.
+- Payments from portal customers (optional): Stripe (`YMER_STRIPE_SECRET_KEY`,
+  `YMER_STRIPE_WEBHOOK_SECRET`), Paddle (`YMER_PADDLE_API_KEY`,
+  `YMER_PADDLE_WEBHOOK_SECRET`, `YMER_PADDLE_CLIENT_TOKEN`, `YMER_PADDLE_ENVIRONMENT`), or
+  both. Point each provider's webhook at `https://<your domain>/api/billing/webhooks/stripe`
+  or `.../paddle`, and check with
+  `ymerctl compose exec api flask --app wsgi billing-check`. Test keys (`sk_test_...`, the
+  Paddle sandbox) move no real money. See [Billing](engineering/billing.md).
 - Alert receivers and backup settings, below.
 
 ### Secrets
@@ -114,7 +121,7 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
 Every secret lives in `ymer.env`, readable only by its owner (root for the package).
 `ymerctl init` generates the database, storage, session and collab secrets and the
 Grafana password; nothing secret is baked into the images or the compose file. API keys
-you add (Anthropic, Modal, SMTP, S3) go into the same file. Keep a copy of `ymer.env` in
+you add (Anthropic, Modal, SMTP, S3, Stripe, Paddle) go into the same file. Keep a copy of `ymer.env` in
 your password manager: the database and storage passwords in it are needed to open the
 volumes, and `YMER_BACKUP_PASSPHRASE` is needed to read encrypted backups.
 
