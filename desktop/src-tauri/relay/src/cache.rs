@@ -1,7 +1,8 @@
 //! The relay's copy of recent API reads, used when the server can't be reached.
 //!
 //! It mirrors the web app's service worker cache (frontend/vite.config.ts): GET
-//! requests under /api except sign-in, health, AI and downloads, network first. The
+//! requests under /api except sign-in, health, AI, customer portal links and
+//! downloads, network first. The
 //! phone apps need their own copy because iOS web views run no service worker for an
 //! address chosen at run time. Entries live in the app's private data folder and are
 //! dropped when someone signs in or out, or when the server changes.
@@ -19,7 +20,8 @@ use sha2::{Digest, Sha256};
 pub fn cacheable(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/") else { return false };
     let first = rest.split('/').next().unwrap_or("");
-    if matches!(first, "auth" | "health" | "ai" | "public") {
+    // Customer portal and intake links are credentials: never keep their answers.
+    if matches!(first, "auth" | "health" | "ai" | "public" | "portal" | "intake") {
         return false;
     }
     if first == "settings" && rest.split('/').nth(1) == Some("ai") {
@@ -165,6 +167,9 @@ mod tests {
         assert!(!cacheable("/api/health"));
         assert!(!cacheable("/api/ai/ask"));
         assert!(!cacheable("/api/public/token"));
+        assert!(!cacheable("/api/portal/secret-link-token"), "customer portal links are credentials");
+        assert!(!cacheable("/api/portal/secret-link-token/releases"));
+        assert!(!cacheable("/api/intake/secret-token"));
         assert!(!cacheable("/api/workspaces/1/pages/2/public-share"));
         assert!(!cacheable("/api/workspaces/1/dashboard"));
         assert!(!cacheable("/api/workspaces/1/proposals"));
