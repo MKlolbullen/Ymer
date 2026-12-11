@@ -207,7 +207,9 @@ def _ask(client, shop, **body):
         headers=shop.owner.headers,
     )
     assert resp.status_code == 201, resp.get_json()
-    return resp.get_json()["payments"][-1]
+    # Rows made in one test transaction share created_at, so find the new one by id.
+    answer = resp.get_json()
+    return next(p for p in answer["payments"] if p["id"] == answer["created"])
 
 
 def _stripe(client, kind, obj, event_id, *, secret=STRIPE_WHSEC, at=None):
@@ -890,6 +892,40 @@ def test_refunds_wait_for_their_payment_and_never_shrink(client, shop):
     db_session.expire_all()
     (payment,) = db_session.query(BillingPayment).all()
     assert payment.refunded_amount == 125000 and payment.status == "refunded"
+    assert db_session.get(PaymentRequest, made["id"]).status == "refunded"
+
+
+def test_an_early_paddle_refund_waits_for_its_transaction(client, shop):
+    made = _ask(client, shop, provider="paddle")
+    url = client.post(f"{shop.portal}/payments/{made['id']}/checkout").get_json()["url"]
+    txn_id = url.split("_ptxn=")[1]
+    adjustment = {
+        "action": "refund",
+        "status": "approved",
+        "transaction_id": txn_id,
+        "totals": {"total": "125000"},
+        "currency_code": "USD",
+    }
+    # The refund names only the transaction, which Ymer knows as the open checkout.
+    assert _paddle(client, "adjustment.created", adjustment, "evt_a1").status_code == 503
+    assert db_session.query(BillingEvent).count() == 0
+    # A refund for a transaction Ymer never opened is acknowledged and ignored.
+    other = {**adjustment, "transaction_id": "txn_elsewhere"}
+    assert _paddle(client, "adjustment.created", other, "evt_a2").status_code == 200
+    completed = {
+        "id": txn_id,
+        "status": "completed",
+        "customer_id": "ctm_1",
+        "currency_code": "USD",
+        "origin": "web",
+        "custom_data": {"payment_request_id": made["id"]},
+        "details": {"totals": {"grand_total": "125000"}},
+    }
+    assert _paddle(client, "transaction.completed", completed, "evt_a3").status_code == 200
+    assert _paddle(client, "adjustment.created", adjustment, "evt_a1").status_code == 200
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.status == "refunded"
     assert db_session.get(PaymentRequest, made["id"]).status == "refunded"
 
 

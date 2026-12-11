@@ -295,9 +295,18 @@ def find_request(session: Session, provider: str, event: ProviderEvent) -> Payme
     if row is not None:
         return session.get(PaymentRequest, row.request_id)
     if event.payment_id:
-        return session.scalar(
+        request = session.scalar(
             select(PaymentRequest).where(
                 PaymentRequest.provider == provider, PaymentRequest.payment_id == event.payment_id
+            )
+        )
+        if request is not None:
+            return request
+        # Paddle's checkout is a transaction: a refund that comes before its
+        # transaction.completed names the checkout Ymer opened.
+        return session.scalar(
+            select(PaymentRequest).where(
+                PaymentRequest.provider == provider, PaymentRequest.checkout_id == event.payment_id
             )
         )
     return None

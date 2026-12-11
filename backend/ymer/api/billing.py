@@ -250,7 +250,7 @@ def request_payment(workspace_id: uuid.UUID, page_id: uuid.UUID):
     )
     payments = _team_payments(customer)
     db_session.commit()
-    return _no_cache({"payments": payments}, 201)
+    return _no_cache({"payments": payments, "created": str(row.id)}, 201)
 
 
 def _team_request(customer, request_id: uuid.UUID) -> PaymentRequest:
