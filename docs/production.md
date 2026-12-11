@@ -154,7 +154,9 @@ encrypted), holding:
 The database is dumped first and the files copied after it, so every file the dump
 refers to is in the copy (a file deleted while the backup runs may be missing; one
 uploaded meanwhile may be extra). Redis holds only rate-limit counters and worker
-heartbeats and is not backed up. `ymerctl update` takes a backup before pulling new images.
+heartbeats and is not backed up. `ymerctl update` takes a backup before pulling new images,
+and so does upgrading the `.deb` package (see [Upgrades](#7-upgrades)). The Windows
+`ymerctl.ps1` has no backup command.
 
 Settings:
 
@@ -230,6 +232,10 @@ YMER_SMTP_FROM=ymer@example.com
 YMER_SMTP_USER=...
 YMER_SMTP_PASSWORD=...
 ```
+
+Alert emails need `YMER_SMTP_HOST` and `YMER_SMTP_FROM`: Alertmanager rejects an email
+receiver without them and would then send no alert at all, so `ymerctl` leaves the email
+out (with a warning) and `ymerctl check` fails until both are set.
 
 **What alerts.** The rules are in `monitoring/alerts.yml`:
 
@@ -308,5 +314,9 @@ Then:
 
 Download the new bundle or package. For the bundle, copy `ymer.env` into the new folder
 and run `ymerctl update` there; for the package, `sudo apt install ./ymer_<version>_all.deb`.
-`update` backs up first, pulls the new images, applies migrations and restarts. To go
-back, install the previous version and restore the backup taken before the update.
+`update` backs up first (also when the old bundle is stopped), pulls the new images,
+applies migrations and restarts; if the backup fails, it stops before changing anything.
+The package backs up to `/var/backups/ymer` before it restarts Ymer on the new version;
+if that backup fails it prints a warning and upgrades anyway. To go back, install the
+previous version and restore the backup taken before the update. On Windows,
+`ymerctl.ps1 update` takes no backup.
