@@ -27,24 +27,26 @@ New-Item -ItemType File -Path $NoInput | Out-Null
 
 if ($OnWindows) {
   # A .cmd file is a native command in both shells, so its stderr goes through the same
-  # path as docker.exe's.
+  # path as docker.exe's. It leaves with "exit", not "exit /b": the shell starts a cmd.exe
+  # for it, and "exit" makes that cmd.exe end with exactly this code, while cmd.exe does
+  # not always pass on what "exit /b" sets.
   $stub = @'
 @echo off
 >>"%DOCKER_STUB_LOG%" echo %*
-if "%1"=="info" goto info
-if "%1"=="compose" goto compose
-exit /b 0
+if "%~1"=="info" goto info
+if "%~1"=="compose" goto compose
+exit 0
 :info
-1>&2 echo WARNING: daemon is not using the default seccomp profile
-if not "%DOCKER_STUB_INFO_EXIT%"=="0" (
-  1>&2 echo Cannot connect to the Docker daemon. Is the docker daemon running?
-  exit /b %DOCKER_STUB_INFO_EXIT%
-)
+>&2 echo WARNING: daemon is not using the default seccomp profile
+if "%DOCKER_STUB_INFO_EXIT%"=="0" goto running
+>&2 echo Cannot connect to the Docker daemon. Is the docker daemon running?
+exit %DOCKER_STUB_INFO_EXIT%
+:running
 echo Server Version: stub
-exit /b 0
+exit 0
 :compose
-1>&2 echo  Container ymer-web-1  Started
-exit /b %DOCKER_STUB_COMPOSE_EXIT%
+>&2 echo  Container ymer-web-1  Started
+exit %DOCKER_STUB_COMPOSE_EXIT%
 '@
   $StubFile = Join-Path $StubDir "docker.cmd"
   [System.IO.File]::WriteAllText($StubFile, $stub.Replace("`r`n", "`n").Replace("`n", "`r`n"))
@@ -89,30 +91,54 @@ $Compose = "compose --project-directory $Bundle -f $(Join-Path $Bundle 'compose.
 $Failures = New-Object System.Collections.Generic.List[string]
 $Checked = 0
 
-function Invoke-Ymerctl([string[]] $Arguments, [int] $InfoExit = 0, [int] $ComposeExit = 0, [switch] $Captured) {
-  $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
-  $env:DOCKER_STUB_COMPOSE_EXIT = "$ComposeExit"
+# PowerShell 7 puts its own module folders first in PSModulePath and takes them out again
+# only when its call operator starts powershell.exe, not in Start-Process. With them
+# Windows PowerShell 5.1 would find PowerShell 7's copies of its built-in modules, which it
+# never does from a Start menu shortcut. Without the variable it works out its own value.
+$ClearModulePath = $OnWindows -and $PSVersionTable.PSEdition -eq "Core" -and
+  [System.IO.Path]::GetFileNameWithoutExtension($ShellPath) -eq "powershell"
+
+# Run the shell under test and wait for it. Redirected output and no console input, as in
+# CI: the case where Windows PowerShell turns native stderr into error records. Empty input
+# answers "Press Enter to close". Every run starts with an empty docker log.
+function Start-Shell([string[]] $ArgumentList) {
   if (Test-Path $Log) { Remove-Item $Log }
   $out = Join-Path $Work "out.txt"
   $err = Join-Path $Work "err.txt"
-  # Redirected output and no console input, as in CI: the case where Windows PowerShell
-  # turns native stderr into error records. Empty input answers "Press Enter to close".
-  $list = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$Script`"") + $Arguments
+  $modulePath = $env:PSModulePath
+  if ($ClearModulePath) { $env:PSModulePath = $null }
+  try {
+    $p = Start-Process -FilePath $ShellPath -ArgumentList $ArgumentList -NoNewWindow -PassThru `
+      -RedirectStandardInput $NoInput -RedirectStandardOutput $out -RedirectStandardError $err
+    $null = $p.Handle
+  } finally {
+    $env:PSModulePath = $modulePath
+  }
+  # Long enough for the first search for a command that is not there: Windows PowerShell
+  # then looks through every installed module.
+  if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "$ShellPath $ArgumentList did not finish in 5 minutes" }
+  $stdout = Get-Content $out -Raw
+  [pscustomobject]@{
+    Code = $p.ExitCode
+    Stdout = "$stdout".Trim()
+    Output = ($stdout + (Get-Content $err -Raw))
+  }
+}
+
+function Invoke-ShellCommand([string] $Command) {
+  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Command))
+  Start-Shell @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded)
+}
+
+function Invoke-Ymerctl([string[]] $Arguments, [int] $InfoExit = 0, [int] $ComposeExit = 0, [switch] $Captured) {
+  $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
+  $env:DOCKER_STUB_COMPOSE_EXIT = "$ComposeExit"
   if ($Captured) {
     # Someone keeping the output (2>&1, Tee-Object): then even Compose's own stderr comes
     # back as error records.
-    $command = "`$out = & '$Script' $Arguments 2>&1 | Out-String; `$out; exit `$LASTEXITCODE"
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
-    $list = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded)
+    return Invoke-ShellCommand "`$out = & '$Script' $Arguments 2>&1 | Out-String; `$out; exit `$LASTEXITCODE"
   }
-  $p = Start-Process -FilePath $ShellPath -ArgumentList $list -NoNewWindow -PassThru `
-    -RedirectStandardInput $NoInput -RedirectStandardOutput $out -RedirectStandardError $err
-  $null = $p.Handle
-  if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "ymerctl $Arguments did not finish in 2 minutes" }
-  [pscustomobject]@{
-    Code = $p.ExitCode
-    Output = ((Get-Content $out -Raw) + (Get-Content $err -Raw))
-  }
+  Start-Shell (@("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$Script`"") + $Arguments)
 }
 
 function Read-DockerLog {
@@ -148,8 +174,13 @@ function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
 }
 
 try {
-  $resolved = & $ShellPath -NoProfile -Command "(Get-Command docker).Source"
-  if ($resolved -ne $StubFile) { throw "docker resolves to '$resolved' in $ShellPath, not the stub $StubFile" }
+  # The cases are worth nothing unless "docker" is the stub in the shell under test,
+  # started the way the cases start it. Ask that shell to run it and look for the call in
+  # the log: comparing paths would trip over short names such as RUNNER~1 in TEMP.
+  $r = Invoke-ShellCommand '(Get-Command docker).Source; & docker stub-check; exit $LASTEXITCODE'
+  if ($r.Code -ne 0 -or ((Read-DockerLog) -join "`n") -ne "stub-check") {
+    throw "docker is not the stub $StubFile in $ShellPath; it resolves to '$($r.Stdout)'"
+  }
   $version = & $ShellPath -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
   Write-Host "Testing $Script with $ShellPath ($version)"
 
@@ -176,16 +207,21 @@ try {
     Test-Case "$command, Docker not running" @($command) 1 @("info") -InfoExit 1 `
       -Output "Docker Desktop is not running"
   }
+  # On Windows both shells write the Read-Host prompt to the console itself, never to
+  # redirected output, so the prompt can only be checked elsewhere.
+  $prompt = if ($OnWindows) { "" } else { "(.|\n)*Press Enter to close" }
   Test-Case "launch, Docker not running" @("launch") 1 @("info") -InfoExit 1 `
-    -Output "Docker Desktop is not running(.|\n)*Press Enter to close"
+    -Output "Docker Desktop is not running$prompt"
   foreach ($command in "backup", "restore", "check", "https") {
     Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
   }
   Test-Case "unknown command" @("frobnicate") 2 @() -Output "Unknown command(.|\n)*Usage"
 
-  # Without docker on PATH. Windows PowerShell needs System32 to start.
+  # Without docker on PATH. Nothing else stays on PATH either: GitHub's Windows runners
+  # have a docker.exe in System32, and both shells start by full path without it.
   $env:PATH = $EmptyDir
-  if ($OnWindows) { $env:PATH += ";$env:SystemRoot\System32" }
+  $r = Invoke-ShellCommand 'if (Get-Command docker -ErrorAction SilentlyContinue) { (Get-Command docker).Source; exit 1 }'
+  if ($r.Code -ne 0) { throw "docker is still found in $ShellPath with an empty PATH: '$($r.Stdout)'" }
   Test-Case "start, Docker not installed" @("start") 1 @() -Output "Docker Desktop is not installed"
 } finally {
   $env:PATH = $OriginalPath
