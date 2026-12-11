@@ -598,6 +598,16 @@ def blockers(session: Session, customer_id: uuid.UUID, step: str) -> list[Paymen
     return [r for r in requests_of(session, customer_id) if r.gate in gates and _blocks(r)]
 
 
+def delivery_hold(session: Session, customer_id: uuid.UUID) -> str | None:
+    """What the customer's download waits for: ``payment`` while a payment they can
+    still make holds delivery back, ``team`` when only payments they can no longer make
+    do (an owner lets those go), None when nothing does."""
+    waiting = blockers(session, customer_id, "delivery")
+    if not waiting:
+        return None
+    return "team" if all(_spent(r) for r in waiting) else "payment"
+
+
 def gate_problem(session: Session, customer_id: uuid.UUID, step: str) -> str | None:
     waiting = blockers(session, customer_id, step)
     if not waiting:

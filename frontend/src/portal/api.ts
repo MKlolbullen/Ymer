@@ -101,6 +101,8 @@ export type PortalProject = {
   payments: Payment[];
   /** The download and going live wait for a payment. */
   delivery_waits_for_payment: boolean;
+  /** They wait, but for nothing the customer can pay (a refunded or ended payment the team lets go). */
+  delivery_waits_for_team?: boolean;
   events: CustomerEvent[];
   submitted_at: string;
 };

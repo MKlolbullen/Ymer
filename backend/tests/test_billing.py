@@ -1354,6 +1354,47 @@ def test_letting_a_payment_go_deploys_a_release_stopped_by_the_payment_check(app
     assert sorted(d.status for d in db_session.query(FactoryDeployment)) == ["failed", "live"]
 
 
+def test_a_customer_is_not_told_to_pay_what_they_can_no_longer_pay(app, client, shop):
+    _built_to_deploy_on_acceptance(app, client, shop)
+    download = f"{shop.portal}/releases/1/download"
+
+    def told():
+        project = client.get(shop.portal).get_json()["project"]
+        held = client.get(download)
+        assert held.status_code == 409
+        return (
+            project["delivery_waits_for_payment"],
+            project["delivery_waits_for_team"],
+            held.get_json()["message"],
+        )
+
+    # Something to pay: the customer is told the payment opens the download.
+    made = _ask(client, shop, gate="delivery")
+    pay = "The download opens once the payment the team asked for is made."
+    assert told() == (True, False, pay)
+
+    # Paid and refunded: the download is still held, but no payment of theirs opens it.
+    _pay_the_stand_in(client, shop, made)
+    _refunded_in_full(made)
+    waits, for_team, message = told()
+    assert waits and for_team
+    assert "payment" not in message and "on hold" in message and "team" in message
+
+    # Next to one they can still pay, paying is what they are asked for; once that is
+    # paid, only the team is left to wait for.
+    final = _ask(client, shop, title="Final invoice", amount="3000", gate="delivery")
+    assert told() == (True, False, pay)
+    _pay_the_stand_in(client, shop, final)
+    assert told()[:2] == (True, True)
+
+    # An owner lets the refunded one go: nothing is held any more.
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200
+    project = client.get(shop.portal).get_json()["project"]
+    assert not project["delivery_waits_for_payment"] and not project["delivery_waits_for_team"]
+    assert client.get(download).status_code == 200
+
+
 def test_a_gate_names_what_the_customer_can_still_pay_and_what_they_cannot(client, shop):
     first = _ask(client, shop, title="Deposit", gate="delivery")
     _refund_once(client, first, 1, _pay_once(client, first, 1))

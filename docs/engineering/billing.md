@@ -75,7 +75,9 @@ nothing the customer does clears them, and a later payment with the same gate do
 either (it may be for another amount or purpose). The gate's message says so, and an
 owner lets the payment go with **Stop waiting for it** on the payment
 (`POST .../payments/<id>/waive`). The request keeps its status and its payments; it only
-stops holding its step back.
+stops holding its step back. Until then the customer's portal says the download is on
+hold and that the team can open it (`delivery_waits_for_team`), instead of asking for a
+payment they cannot make.
 
 A subscription counts as paid once its first payment arrives, not when the provider first
 reports it running. If the customer accepted a release while delivery waited, the payment
