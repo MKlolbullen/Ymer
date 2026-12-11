@@ -53,6 +53,18 @@ async fn upstream() -> (String, tokio::task::JoinHandle<()>) {
         )
         .route("/api/echo", post(|headers: HeaderMap, body: String| async move { Json(echo(&headers, body)) }))
         .route("/api/auth/login", post(|| async { StatusCode::OK }))
+        // Object storage behind the server's /ymer-files/ (nginx passes the Host on).
+        // A presigned URL's signature covers its exact path, query and Host.
+        .route(
+            "/ymer-files/{*rest}",
+            get(|uri: axum::http::Uri, headers: HeaderMap| async move {
+                let seen = serde_json::json!({
+                    "host": headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+                    "path_and_query": uri.path_and_query().map(|p| p.as_str()),
+                });
+                ([(header::CONTENT_DISPOSITION, "attachment; filename*=UTF-8''report.pdf")], Json(seen))
+            }),
+        )
         .route(
             "/collab",
             any(|ws: WebSocketUpgrade, headers: HeaderMap| async move {
@@ -243,6 +255,27 @@ async fn forwards_api_calls_as_if_from_the_server() {
     let redirect = app.get("/api/redirect-abs").send().await.unwrap();
     assert_eq!(redirect.status(), StatusCode::FOUND);
     assert_eq!(redirect.headers()[header::LOCATION], "/api/elsewhere");
+}
+
+#[tokio::test]
+async fn forwards_presigned_file_urls_unchanged() {
+    let (server, _task) = upstream().await;
+    let app = App::start().await;
+    app.choose(&server).await;
+    // The web app turns http://<server>/ymer-files/… into this relay path, so the
+    // relay must send exactly this path and query to the server, under the server's
+    // own Host, or the storage signature no longer matches.
+    let file = "/ymer-files/ws-1/page%202/a%2Bb%20%C3%A9.png?response-content-disposition=attachment%3B%20filename%2A%3DUTF-8%27%27a%2Bb.png&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261211%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-SignedHeaders=host&X-Amz-Signature=0123abcd";
+
+    let reply = app.get(file).send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()[header::CONTENT_DISPOSITION], "attachment; filename*=UTF-8''report.pdf");
+    let seen: serde_json::Value = reply.json().await.unwrap();
+    assert_eq!(seen["path_and_query"], file);
+    assert_eq!(seen["host"], server.trim_start_matches("http://"));
+
+    let without_cookie = app.client.get(app.url(file)).send().await.unwrap();
+    assert_eq!(without_cookie.status(), StatusCode::FORBIDDEN, "files are for the app's web view only");
 }
 
 #[tokio::test]
