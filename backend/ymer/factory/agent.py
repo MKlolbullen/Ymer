@@ -31,6 +31,7 @@ from ymer.ai.providers import (
     ChatProvider,
     OpenAICompatibleProvider,
     capped,
+    claude_error,
 )
 from ymer.factory.runtime import schema
 from ymer.factory.runtime.protocol import (
@@ -224,15 +225,10 @@ class AnthropicAgent:
         try:
             with p.client.beta.messages.stream(**kwargs) as stream:
                 message = stream.get_final_message()
-        except errors.AuthenticationError as exc:
-            raise AiError("The AI provider rejected the API key.") from exc
-        except errors.RateLimitError as exc:
-            raise AiError("The AI provider is rate limiting requests.") from exc
-        except errors.APIStatusError as exc:
-            log.warning("Claude build step failed: %s", exc.status_code)
-            raise AiError(f"The AI provider answered with an error ({exc.status_code}).") from exc
-        except errors.APIConnectionError as exc:
-            raise AiError("Could not reach the AI provider.") from exc
+        except (errors.APIStatusError, errors.APIConnectionError) as exc:
+            # A rate limit, an overload or a lost connection ends the step as AiTransient,
+            # so the build waits and is retried instead of failing for good.
+            raise claude_error(errors, exc) from exc
 
         if message.stop_reason == "refusal":
             raise AiRefused("The model declined to continue this build.")

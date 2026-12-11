@@ -210,6 +210,86 @@ def test_drivers_declare_capabilities_and_refuse_what_they_lack():
         start_session(Fakeish("openai-legacy"), context="c", first="f", script={})
 
 
+def _claude_stub(answers: list):
+    """A local stand-in for the Messages API: each request pops the next (status, body,
+    content type) off ``answers``."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            status, body, kind = answers.pop(0)
+            data = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+def _claude_error(kind: str) -> str:
+    return json.dumps({"type": "error", "error": {"type": kind, "message": "x"}})
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "retried"),
+    [
+        (429, "rate_limit_error", True),
+        (529, "overloaded_error", True),
+        (500, "api_error", True),
+        (None, "overloaded_error", True),  # sent mid-stream, on a 200 answer
+        (None, "connection", True),  # nothing listens there
+        (400, "invalid_request_error", False),
+        (401, "authentication_error", False),
+    ],
+)
+def test_claude_failures_worth_another_try_are_retried_by_builds(status, kind, retried):
+    import threading
+
+    from ymer.ai.providers import AiTransient, AnthropicProvider, ChatRequest
+    from ymer.factory.states import RetryClass
+
+    answers: list = []
+    server = _claude_stub(answers)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_port
+    if kind == "connection":
+        server.shutdown()
+        server.server_close()
+    provider = AnthropicProvider(
+        model="claude-opus-5-5",
+        effort=None,
+        api_key="k",
+        base_url=f"http://127.0.0.1:{port}",
+        timeout=5,
+        fallbacks=False,
+    )
+    provider.client = provider.client.with_options(max_retries=0)  # the SDK's own tries
+    agent = AnthropicAgent(provider, SessionSpec(system="s", context="c", first="f", tools=TOOLS))
+    request = ChatRequest(task="t", system="s", messages=[{"role": "user", "content": "x"}])
+    try:
+        for call in (agent.step, lambda: provider.complete(request)):
+            if status is None:
+                event = f"event: error\ndata: {_claude_error(kind)}\n\n"
+                answers.append((200, event, "text/event-stream"))
+            else:
+                answers.append((status, _claude_error(kind), "application/json"))
+            with pytest.raises(AiError) as failed:
+                call()
+            assert isinstance(failed.value, AiTransient) is retried
+            wanted = RetryClass.PROVIDER if retried else None
+            assert build_mod._classify(failed.value)[1] is wanted
+    finally:
+        if kind != "connection":
+            server.shutdown()
+            server.server_close()
+
+
 def test_chat_completions_uses_the_toolbox_tools_and_validator():
     tools = [*TOOLS, {"name": "extra", "description": "x", "input_schema": {"type": "object"}}]
     agent = ChatCompletionsAgent(
