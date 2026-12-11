@@ -35,7 +35,7 @@ from ymer.importing import markdown
 from ymer.importing.relational import humanize, link_tables
 from ymer.importing.tables import json_rows, read_rows, table_spec
 from ymer.models import PageType
-from ymer.text import NUL, without_nul
+from ymer.text import NUL, storable
 
 MAX_FILES = 3000
 MAX_PAGES = 1000
@@ -193,8 +193,9 @@ def _text(file: SourceFile) -> str:
 
 
 def _json(text: str):
-    """Parsed JSON; a NUL can also be written as an escape, which only shows here."""
-    return without_nul(json.loads(text))
+    """Parsed JSON. What PostgreSQL cannot store (see ymer.text) can also be written as
+    an escape, which only shows here."""
+    return storable(json.loads(text))
 
 
 def _strip_properties(text: str, names: set[str]) -> str:

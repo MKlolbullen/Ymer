@@ -1,25 +1,38 @@
 """Text as PostgreSQL can store it.
 
-PostgreSQL has no way to hold the NUL character (U+0000) in a text or JSON value: the
-driver refuses the statement. Nothing people write means to contain one (it comes along
-in a paste, or in a file from another program), so text is taken without it at the
-places it comes in: request bodies (:func:`ymer.api.validation.parse_body`), imported
-files (:mod:`ymer.importing.bundle`) and the text read out of a live page
-(:mod:`ymer.content`). Binary content, such as a page's Yjs state or an uploaded file,
-is never changed.
+PostgreSQL has no way to hold two kinds of character in a text or JSON value, and the
+driver refuses the statement:
+
+- NUL (U+0000). It comes along in a paste, or in a file from another program.
+- Half of a surrogate pair (U+D800 to U+DFFF), which JSON can spell (``"\\ud800"``) but
+  which is not a character and cannot be encoded.
+
+Nothing people write means to contain either, so text is taken without them at the places
+it comes in: request bodies (:func:`ymer.api.validation.parse_body`), imported files
+(:mod:`ymer.importing.bundle`) and the text read out of a live page (:mod:`ymer.content`).
+Binary content, such as a page's Yjs state or an uploaded file, is never changed.
 """
 
+import re
 from typing import Any
 
 NUL = "\x00"
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
 
-def without_nul(value: Any) -> Any:
-    """``value`` (anything JSON holds) with NUL removed from its text and its keys."""
+def storable_text(text: str) -> str:
+    """``text`` without the characters PostgreSQL cannot store."""
+    if text.isascii() and NUL not in text:
+        return text  # nearly always
+    return _UNSTORABLE.sub("", text)
+
+
+def storable(value: Any) -> Any:
+    """``value`` (anything JSON holds) with its text and its keys made storable."""
     if isinstance(value, str):
-        return value.replace(NUL, "") if NUL in value else value
+        return storable_text(value)
     if isinstance(value, list):
-        return [without_nul(item) for item in value]
+        return [storable(item) for item in value]
     if isinstance(value, dict):
-        return {without_nul(key): without_nul(item) for key, item in value.items()}
+        return {storable_text(key): storable(item) for key, item in value.items()}
     return value

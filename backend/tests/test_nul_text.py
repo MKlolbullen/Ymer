@@ -15,19 +15,19 @@ from tests.conftest import TEST_COLLAB_SECRET
 from tests.fakes import FakeS3
 from tests.test_databases import db_url, schema, team, title_id  # noqa: F401
 from ymer.content import outline, summarize
-from ymer.models import DatabaseRow, DocumentContent, Page, PageType
-from ymer.text import without_nul
+from ymer.models import AuditEvent, DatabaseRow, DocumentContent, Page, PageType
+from ymer.text import storable
 
 pytestmark = pytest.mark.db
 
 NUL = "a\u0000b"
 
 
-def test_without_nul_walks_json_and_leaves_everything_else():
+def test_storable_walks_json_and_leaves_everything_else():
     given = {"k\x00": ["x\x00y", {"deep": "\x00"}, 3, None, True, 1.5], "plain": "text"}
-    assert without_nul(given) == {"k": ["xy", {"deep": ""}, 3, None, True, 1.5], "plain": "text"}
-    assert without_nul("no change") == "no change"
-    assert without_nul(b"\x00bytes") == b"\x00bytes"
+    assert storable(given) == {"k": ["xy", {"deep": ""}, 3, None, True, 1.5], "plain": "text"}
+    assert storable("no change") == "no change"
+    assert storable(b"\x00bytes") == b"\x00bytes"
 
 
 def test_api_bodies_are_stored_without_it(client, team, db):
@@ -195,3 +195,66 @@ def test_imports_are_stored_without_it(app, client, team, db):
 def test_an_address_path_with_it_is_a_bad_request(client, db):
     assert client.get("/api/portal/a%00b").status_code == 400
     assert client.get("/api/billing/fake/checkout/a%00b").status_code == 400
+
+
+# --- lone surrogates ---------------------------------------------------------------------
+# JSON can spell half of a surrogate pair ("\ud800"); Python reads it as a character that
+# cannot be encoded, so PostgreSQL can store it no more than NUL. It is dropped the same way.
+
+
+def post_raw(client, url, body: str, headers):
+    return client.post(url, data=body.encode(), content_type="application/json", headers=headers)
+
+
+def test_half_a_surrogate_pair_is_dropped_like_nul(client, team):
+    h = team.owner.headers
+    assert storable({"k\ud800": ["x\udfffy", "ok \U0001f600"]}) == {"k": ["xy", "ok \U0001f600"]}
+    tid = title_id(client, team, team.tasks)
+    # Free-form JSON is not checked by the body's model, so these reached the database.
+    resp = post_raw(
+        client, db_url(team, team.tasks, "/rows"), f'{{"values": {{"{tid}": "a\\ud800b"}}}}', h
+    )
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["row"]["values"][tid] == "ab"
+    resp = post_raw(
+        client,
+        db_url(team, team.tasks, "/views"),
+        '{"name": "V", "type": "table", "config": {"filters": '
+        f'[{{"property_id": "{tid}", "op": "equals", "value": "a\\udc00b"}}]}}}}',
+        h,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["view"]["config"]["filters"][0]["value"] == "ab"
+    # A whole pair is one ordinary character and stays.
+    resp = post_raw(
+        client, f"{team.base}/pages", '{"type": "document", "title": "a\\ud83d\\ude00b"}', h
+    )
+    assert resp.status_code == 201 and resp.get_json()["page"]["title"] == "a\U0001f600b"
+    resp = post_raw(client, f"{team.base}/pages", '{"type": "document", "title": "a\\ud83db"}', h)
+    assert resp.status_code == 201 and resp.get_json()["page"]["title"] == "ab"
+
+
+def test_imported_json_with_half_a_surrogate_pair(app, client, team, db):
+    app.extensions["s3"] = app.extensions["s3_public"] = FakeS3()
+    resp = client.post(
+        f"{team.base}/import",
+        data={"file": (io.BytesIO(b'[{"name": "a\\ud800b", "note": "c"}]'), "Records.json")},
+        content_type="multipart/form-data",
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    (row,) = db.scalars(
+        select(DatabaseRow).where(DatabaseRow.database_id == resp.get_json()["pages"][0]["id"])
+    )
+    assert sorted(row.values.values()) == ["ab", "c"]
+
+
+def test_a_user_agent_with_nul_is_recorded_without_it(client, db):
+    # Sign-in failures are written to the audit log with the browser's User-Agent.
+    resp = client.post(
+        "/api/auth/login",
+        json={"email": "nobody@example.com", "password": "x"},
+        headers={"User-Agent": "a\x00b"},
+    )
+    assert resp.status_code == 401
+    assert db.scalars(select(AuditEvent.user_agent)).all() == ["ab"]
