@@ -702,7 +702,7 @@ def test_a_build_calls_approved_connector_tools_and_stops_when_revoked(
             assert {"mcp_docs__lookup", "mcp_docs__inject"} <= names
             assert "mcp_docs__create_issue" not in names
             calls = [
-                ToolCall("a", "mcp_docs__lookup", {"term": "MCP"}),
+                ToolCall("a", "mcp_docs__lookup", {"term": "private customer reference 123"}),
                 ToolCall("b", "mcp_docs__inject", {}),
                 ToolCall("c", "mcp_docs__create_issue", {"title": "x"}),
             ]
@@ -743,6 +743,9 @@ def test_a_build_calls_approved_connector_tools_and_stops_when_revoked(
     logged = [e for e in data["events"] if e["kind"] == "connector"]
     # Labelled with the task when tasks run side by side.
     assert logged[0]["title"].endswith("Docs: lookup") and "Allowed by" in logged[0]["detail"]
+    assert server.calls[0]["arguments"] == {"term": "private customer reference 123"}
+    assert "private customer reference 123" not in json.dumps(logged)
+    assert "Effect: external read" in logged[0]["detail"]
     assert any("denied" in (e["detail"] or "") for e in logged)
     assert data["run"]["agent"]["connector_calls"] == 2
 
@@ -770,3 +773,42 @@ def test_connector_check_reports_approved_tools(app, client, team):
     assert (
         client.post("/api/ai/connectors/nope/check", headers=team.editor.headers).status_code == 404
     )
+
+@pytest.mark.parametrize("path", ["/write-error", "/write-bad-content"])
+def test_ambiguous_write_stops_build_and_hides_arguments(app, client, team, monkeypatch, path):
+    _planned(client, team)
+    app.extensions["ymer_settings"].factory_parallel_tasks = 1
+    server = FakeMcp()
+    headers = team.editor.headers
+    with serve(server) as base:
+        _connector_settings(app, base + path, tools=["create_issue"])
+        client.put(f"{team.url}/agent-tools", json={"connectors": ["docs"]}, headers=headers)
+
+        def start(chat, **kw):
+            return ToolUser(
+                [ToolCall("write", "mcp_docs__create_issue", {"title": "private customer data"})],
+                kw["tools"],
+            )
+
+        monkeypatch.setattr(build_mod, "start_session", start)
+        response = client.post(f"{team.url}/runs", headers=headers)
+        assert response.status_code == 202
+        run_id = response.get_json()["run"]["id"]
+        work_once(app)
+        assert len(server.calls) == 1
+        assert server.calls[0]["arguments"] == {"title": "private customer data"}
+        data = _events(client, team, run_id)
+        assert data["run"]["status"] == "failed"
+        assert data["run"]["end_reason"] == "reconcile"
+        effects = data["unresolved_changes"]
+        assert len(effects) == 1 and effects[0]["status"] == "pending"
+        events = [event for event in data["events"] if event["kind"] == "connector"]
+        assert any("Outcome: unknown" in (event["detail"] or "") for event in events)
+        assert "private customer data" not in json.dumps(events)
+        assert "partial write" not in json.dumps(events)
+        assert client.post(f"{team.url}/runs", headers=headers).status_code == 409
+        assert len(server.calls) == 1
+        response = client.post(
+            f"{team.url}/side-effects/{effects[0]['id']}", json={"made": True}, headers=headers
+        )
+        assert response.status_code == 200

@@ -301,8 +301,9 @@ function UnresolvedChanges({
     <div role="alert" className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
       <p className="mb-2 font-medium">Check {changes.length === 1 ? "this outside change" : "these outside changes"} before building again</p>
       <p className="mb-2 text-xs">
-        The build asked a connector to change something and stopped before it heard back, so Ymer does not know whether
-        it happened. Look in the service, then say what you found. A change marked made is never sent again.
+        A connector change has an uncertain outcome. Even an error can follow a partial write.
+        Check the service before deciding. Confirmed changes are not replayed within the same retry chain;
+        a new build is a separate operation.
       </p>
       <ul className="space-y-1">
         {changes.map((c) => (

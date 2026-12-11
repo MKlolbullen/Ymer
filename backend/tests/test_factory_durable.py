@@ -334,7 +334,10 @@ def test_a_retry_never_repeats_an_outside_change(app, client, team):
         db_session.remove()
 
 
-def test_an_unanswered_change_stops_the_retry_until_a_person_checks(app, client, team):
+@pytest.mark.parametrize("legacy_failed", [False, True])
+def test_an_unanswered_change_stops_the_retry_until_a_person_checks(
+    app, client, team, legacy_failed
+):
     run_id = _effect_run(app, client, team)
     with app.app_context():
         run = db_session.get(FactoryRun, run_id)
@@ -342,6 +345,13 @@ def test_an_unanswered_change_stops_the_retry_until_a_person_checks(app, client,
             db_session, run, task_key=1, connector="gh", tool="merge_pr", arguments={"n": 3}
         )
         effect_id = prior.effect.id  # the worker died before the service answered
+        if legacy_failed:
+            prior.effect.status = "failed"
+            prior.effect.result = "An old ambiguous error"
+            db_session.commit()
+        else:
+            side_effects.finish(db_session, prior.effect, ok=False, result="Partial mutation")
+            assert prior.effect.status == "pending" and prior.effect.result is None
         with pytest.raises(side_effects.ReconcileRequired, match="does not know"):
             side_effects.begin(
                 db_session, run, task_key=1, connector="gh", tool="merge_pr", arguments={"n": 3}
@@ -352,6 +362,8 @@ def test_an_unanswered_change_stops_the_retry_until_a_person_checks(app, client,
     work_once(app)  # (the build itself, which made no outside call, passes)
     page = _get(client, team, run_id).get_json()
     assert [c["id"] for c in page["unresolved_changes"]] == [str(effect_id)]
+    assert page["unresolved_changes"][0]["status"] == "pending"
+    assert client.post(f"{team.url}/runs", headers=team.editor.headers).status_code == 409
     url = f"{team.url}/side-effects/{effect_id}"
     assert client.post(url, json={"made": True}, headers=team.viewer.headers).status_code == 403
     resp = client.post(url, json={"made": True}, headers=team.editor.headers)
@@ -362,7 +374,7 @@ def test_an_unanswered_change_stops_the_retry_until_a_person_checks(app, client,
         replay = side_effects.begin(
             db_session, run, task_key=1, connector="gh", tool="merge_pr", arguments={"n": 3}
         )
-        assert replay.replay  # confirmed made: answered from the ledger
+        assert replay.replay == "A person confirmed this change was made."
         db_session.rollback()
         db_session.remove()
     listed = client.get(f"{team.url}/side-effects", headers=team.viewer.headers).get_json()

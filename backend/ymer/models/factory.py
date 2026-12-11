@@ -451,7 +451,7 @@ class FactoryRunEvent(Base):
 class SideEffectStatus(enum.StrEnum):
     PENDING = "pending"  # about to be sent; if the run dies now, nobody knows
     DONE = "done"
-    FAILED = "failed"  # the call answered with an error: nothing happened
+    FAILED = "failed"  # legacy ambiguous error; reconcile like pending
     # A person checked a pending one by hand and said what happened.
     CONFIRMED = "confirmed"
     NOT_DONE = "not_done"

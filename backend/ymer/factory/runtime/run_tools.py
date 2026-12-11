@@ -6,13 +6,12 @@ chose, lists the tools the admin approved on each, and turns everything into one
 :class:`~ymer.factory.runtime.toolbox.Toolbox`. The build loop hands every tool call to
 it; nothing else runs a tool.
 
-Connector calls are logged on the run (``connector`` events) with their input, the rule
-that allowed them and their outcome, and the factory's choice is read again before each
-call, so turning a connector off stops it mid-build. What a connector sends back is
-wrapped as untrusted data before the model sees it.
+Connector call events contain only tool identity, effect, authorization and outcome.
+Arguments and response contents are not logged. The factory's choice is read before
+each call, so turning a connector off stops it mid-build. Connector output is wrapped
+as untrusted data before the model sees it.
 """
 
-import json
 import logging
 import re
 from collections.abc import Callable
@@ -52,7 +51,6 @@ BUILTIN_EFFECTS = {
     "propose_document": Effect.WRITE,
 }
 _UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
-MAX_LOGGED_INPUT = 1_000
 
 CONNECTOR_RULES = """<connectors>
 Connector tools (named mcp_<connector>__<tool>) reach services outside this build, which
@@ -241,9 +239,6 @@ class RunTools:
     ) -> Callable[[ToolCall], ToolResult]:
         def call(c: ToolCall) -> ToolResult:
             self.connector_calls += 1
-            shown = json.dumps(c.input, ensure_ascii=False)
-            if len(shown) > MAX_LOGGED_INPUT:
-                shown = shown[:MAX_LOGGED_INPUT] + "…"
             title = f"{connector.label}: {rt.name}"
             prior = None
             if writes:
@@ -259,7 +254,7 @@ class RunTools:
                     arguments=c.input,
                 )
                 if prior.replay is not None:
-                    self._record(title, shown, connector, "already made by an earlier attempt")
+                    self._record(title, connector, writes, "already made by an earlier attempt")
                     return ToolResult(c.id, wrap_output(connector, rt.name, prior.replay))
             # A worker whose lease was taken over must not reach outside services: this
             # raises LeaseLost (and holds the run row) before the request is sent.
@@ -268,25 +263,31 @@ class RunTools:
                 result = self.clients[connector.id].call_tool(rt.name, c.input)
                 text, is_error = result_text(result, connector.max_output_chars)
             except McpError as exc:
-                # The service may have acted before the error (a timeout, a dropped
-                # connection): the pending record stays for a person to check.
-                self._record(title, shown, connector, f"failed: {exc}")
+                # The service may have acted before the error. Stop a write
+                # immediately rather than letting the agent try a variant.
+                self._record(title, connector, writes, "unknown" if writes else "request error")
                 if prior is not None:
                     self.session.commit()
+                    raise side_effects.ReconcileRequired(prior.effect) from exc
                 failure = wrap_output(connector, rt.name, f"The connector failed: {exc}")
                 return ToolResult(c.id, failure, is_error=True)
             if prior is not None:
                 side_effects.finish(self.session, prior.effect, ok=not is_error, result=text)
-            self._record(title, shown, connector, "tool error" if is_error else "ok")
+                if is_error:
+                    self._record(title, connector, writes, "unknown")
+                    self.session.commit()
+                    raise side_effects.ReconcileRequired(prior.effect)
+            self._record(title, connector, writes, "tool error" if is_error else "ok")
             return ToolResult(c.id, wrap_output(connector, rt.name, text), is_error=is_error)
 
         return call
 
-    def _record(self, title: str, shown: str, connector: Connector, outcome: str) -> None:
+    def _record(self, title: str, connector: Connector, writes: bool, outcome: str) -> None:
+        effect = "external write" if writes else "external read"
         self.log(
             "connector",
             title,
-            f"Input: {shown}\nAllowed by: {connector.rule} (factory turned it on)\n"
+            f"Effect: {effect}\nAllowed by: {connector.rule} (factory turned it on)\n"
             f"Outcome: {outcome}",
         )
 
