@@ -83,7 +83,8 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
     def _no_nul_in_the_address() -> None:
         # Query values and path parts go into database queries, and PostgreSQL refuses
         # a NUL character in one (see ymer.text). No valid address holds one.
-        if b"%00" in request.query_string or "\x00" in request.path:
+        query = request.query_string
+        if b"%00" in query or b"\x00" in query or "\x00" in request.path:
             raise BadRequest("The address contains a NUL character.")
 
     @app.errorhandler(HTTPException)

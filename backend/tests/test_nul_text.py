@@ -86,6 +86,7 @@ def test_signing_in_and_up_with_it(client, db):
     "path",
     [
         "/search?q=a%00b",
+        "/search?q=a\x00b",  # as it is, which a server in front would not pass on
         "/ai/search?q=a%00b",
         "/databases/{tasks}/rows?q=a%00b",
         "/audit?action=a%00b",
