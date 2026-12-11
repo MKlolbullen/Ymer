@@ -40,6 +40,8 @@ from sqlalchemy.orm import Session
 log = logging.getLogger(__name__)
 
 DEFAULT_LEASE_SECONDS = 90
+# How often a heartbeat that watches for cancellation looks (see Heartbeat.watch).
+CANCEL_POLL_SECONDS = 5.0
 # Names this process in lease_owner, e.g. "worker-1:4242:5f2c9a1b".
 WORKER_ID = f"{socket.gethostname()[:80]}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
@@ -161,13 +163,50 @@ class Heartbeat(threading.Thread):
         self.stopped = threading.Event()
         self.lost = threading.Event()
         self.stalled = threading.Event()
+        # Cancellation (see watch): set when the row reaches one of these statuses or
+        # the deadline passes, with the reason ("stop" or "deadline").
+        self.cancel: threading.Event | None = None
+        self.stop_statuses: tuple[str, ...] = ()
+        self.deadline: float | None = None
+        self.cancel_reason: str | None = None
 
     def progress(self) -> None:
         self.last_progress = time.monotonic()
 
-    def run(self) -> None:
+    def watch(
+        self,
+        cancel: threading.Event,
+        *,
+        stop_statuses: tuple[str, ...] = (),
+        deadline: float | None = None,
+    ) -> None:
+        """Set ``cancel`` when the run's status becomes one of ``stop_statuses`` (someone
+        pressed Stop) or ``time.monotonic()`` passes ``deadline``, checked on every beat,
+        so a long sandbox command or model call learns of it without waiting for the
+        worker's next step."""
+        self.cancel, self.stop_statuses, self.deadline = cancel, stop_statuses, deadline
+
+    def _check_cancel(self, status: str | None) -> None:
+        if self.cancel is None or self.cancel.is_set():
+            return
+        if status is not None and status in self.stop_statuses:
+            self.cancel_reason = "stop"
+        elif self.deadline is not None and time.monotonic() >= self.deadline:
+            self.cancel_reason = "deadline"
+        else:
+            return
+        log.info("%s %s cancelled (%s)", self.table.name, self.row_id, self.cancel_reason)
+        self.cancel.set()
+
+    def _interval(self) -> float:
         interval = max(self.seconds / 3, 0.2)
-        while not self.stopped.wait(interval):
+        if self.cancel is not None:
+            # Look for a stop at least every few seconds, whatever the lease length.
+            interval = min(interval, CANCEL_POLL_SECONDS)
+        return interval
+
+    def run(self) -> None:
+        while not self.stopped.wait(self._interval()):
             if (
                 self.stall_seconds is not None
                 and time.monotonic() - self.last_progress > self.stall_seconds
@@ -180,20 +219,26 @@ class Heartbeat(threading.Thread):
                 )
                 self.stalled.set()
                 return
+            status = None
             try:
                 with self.engine.begin() as conn:
-                    renewed = conn.execute(
-                        _renew(
-                            self.table,
-                            self.row_id,
-                            self.token,
-                            self.seconds,
-                            strict_expiry=self.strict_expiry,
-                        )
-                    ).rowcount
+                    statement = _renew(
+                        self.table,
+                        self.row_id,
+                        self.token,
+                        self.seconds,
+                        strict_expiry=self.strict_expiry,
+                    )
+                    if "status" in self.table.c:
+                        row = conn.execute(statement.returning(self.table.c.status)).first()
+                        renewed, status = (0, None) if row is None else (1, row[0])
+                    else:
+                        renewed = conn.execute(statement).rowcount
             except Exception:  # noqa: BLE001 - a database hiccup; try again next beat
                 log.warning("Heartbeat for %s %s failed", self.table.name, self.row_id)
+                self._check_cancel(None)
                 continue
+            self._check_cancel(status)
             if renewed == 0:
                 log.warning("Lease on %s %s was taken away", self.table.name, self.row_id)
                 self.lost.set()

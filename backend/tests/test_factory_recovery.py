@@ -254,7 +254,8 @@ def test_a_stalled_worker_cannot_write_after_its_build_was_taken_away(app, clien
         late = select(FactoryFile).where(FactoryFile.path == "late.txt")
         assert db_session.scalar(late) is None
         retry = db_session.scalars(select(FactoryRun).where(FactoryRun.retry_of_id == run_id)).one()
-        assert retry.status == "queued"
+        # Waiting out its backoff (none in tests): the next worker poll claims it.
+        assert retry.status == "retry_wait" and retry.retry_class == "lost_worker"
         db_session.remove()
 
 

@@ -267,6 +267,9 @@ def test_a_running_build_stops_between_steps(app, client, team):
     run = client.post(f"{team.url}/runs", headers=team.editor.headers).get_json()["run"]
     with app.app_context():
         row = db_session.get(FactoryRun, uuid.UUID(run["id"]))
+        # Along the state contract: queued, then running, then asked to stop.
+        row.status = "running"
+        db_session.commit()
         row.status = "stopping"
         db_session.commit()
     run_now(app, uuid.UUID(run["id"]))

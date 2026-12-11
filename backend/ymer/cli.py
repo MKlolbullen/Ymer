@@ -152,6 +152,46 @@ def register_cli(app: Flask) -> None:
             if not worked:
                 time.sleep(interval)
 
+    @app.cli.command("factory-sandbox-check")
+    @click.option("--image", default=None, help="Image to probe with (default: python-cli's).")
+    def factory_sandbox_check(image: str | None) -> None:
+        """Prove the build sandbox's boundary: no network, no Docker socket, no other
+        builds' files, no root, clean-up afterwards, previews on their own origin."""
+        from ymer.factory.packs import get_pack
+        from ymer.factory.runner import sandbox_for
+        from ymer.factory.sandbox import SandboxError
+        from ymer.factory.sandbox.probe import run_probe
+
+        flask_app = current_app._get_current_object()
+        sandbox = sandbox_for(flask_app)
+        if sandbox is None:
+            raise click.ClickException("Builds are off (YMER_FACTORY_SANDBOX=off).")
+        where = getattr(sandbox, "docker_host", None) or "local daemon"
+        click.echo(f"Sandbox: {sandbox.name} ({where if sandbox.name == 'docker' else 'hosted'})")
+        try:
+            checks = run_probe(
+                sandbox, image or get_pack("python-cli").image, settings_for(flask_app)
+            )
+        except SandboxError as exc:
+            raise click.ClickException(f"The sandbox failed: {exc}") from exc
+        for check in checks:
+            click.echo(check.line())
+        if not all(c.ok for c in checks):
+            raise click.ClickException("The sandbox boundary check failed.")
+        click.echo("The sandbox boundary holds.")
+
+    @app.cli.command("factory-prune-events")
+    def factory_prune_events() -> None:
+        """Delete old finished builds' log details now (YMER_FACTORY_EVENT_RETENTION_DAYS)."""
+        from ymer.db import db_session
+        from ymer.factory.events import prune
+
+        days = settings_for(current_app).factory_event_retention_days
+        if days <= 0:
+            click.echo("Retention is off (YMER_FACTORY_EVENT_RETENTION_DAYS=0); nothing pruned.")
+            return
+        click.echo(f"Pruned {prune(db_session, days)} log line(s) older than {days} days.")
+
     @app.cli.command("send-email")
     @click.option("--test", "test_to", metavar="ADDRESS", help="Send a test email here, now.")
     def send_email(test_to: str | None) -> None:

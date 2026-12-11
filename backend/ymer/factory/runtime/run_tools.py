@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ymer.factory import side_effects
 from ymer.factory.agent import TOOLS, WORKSPACE_TOOL
 from ymer.factory.lease import check_lease
 from ymer.factory.mcp import Connector, ConnectorError, find_connector
@@ -96,11 +97,14 @@ class RunTools:
         workbench_call: Callable[[ToolCall], ToolResult],
         settings: Any,
         log_event: Log,
+        current_task: Callable[[], int | None] | None = None,
     ) -> None:
         self.session = session
         self.run = run
         self.settings = settings
         self.log = log_event
+        # The plan task the calling thread builds (keys the side-effect ledger).
+        self.current_task = current_task or (lambda: None)
         self.clients: dict[str, McpClient] = {}
         pinned = (run.context or {}).get("agent_tools") or {}
         # YMER_FACTORY_SKILLS=false is the rollback switch: it holds for runs queued
@@ -224,7 +228,7 @@ class RunTools:
                     input_schema=rt.input_schema,
                     source="connector",
                     effect=Effect.EXTERNAL_READ if rt.read_only else Effect.EXTERNAL_WRITE,
-                    handler=self._connector_handler(connector, rt),
+                    handler=self._connector_handler(connector, rt, writes=not rt.read_only),
                     connector=cid,
                 )
             )
@@ -233,7 +237,7 @@ class RunTools:
         return tools
 
     def _connector_handler(
-        self, connector: Connector, rt: RemoteTool
+        self, connector: Connector, rt: RemoteTool, *, writes: bool = False
     ) -> Callable[[ToolCall], ToolResult]:
         def call(c: ToolCall) -> ToolResult:
             self.connector_calls += 1
@@ -241,6 +245,22 @@ class RunTools:
             if len(shown) > MAX_LOGGED_INPUT:
                 shown = shown[:MAX_LOGGED_INPUT] + "…"
             title = f"{connector.label}: {rt.name}"
+            prior = None
+            if writes:
+                # A change outside Ymer: recorded before it is sent, and never sent twice
+                # by retries of this build (ymer.factory.side_effects). Raises
+                # ReconcileRequired when an earlier attempt's call was left unanswered.
+                prior = side_effects.begin(
+                    self.session,
+                    self.run,
+                    task_key=self.current_task(),
+                    connector=connector.id,
+                    tool=rt.name,
+                    arguments=c.input,
+                )
+                if prior.replay is not None:
+                    self._record(title, shown, connector, "already made by an earlier attempt")
+                    return ToolResult(c.id, wrap_output(connector, rt.name, prior.replay))
             # A worker whose lease was taken over must not reach outside services: this
             # raises LeaseLost (and holds the run row) before the request is sent.
             check_lease(self.session)
@@ -248,9 +268,15 @@ class RunTools:
                 result = self.clients[connector.id].call_tool(rt.name, c.input)
                 text, is_error = result_text(result, connector.max_output_chars)
             except McpError as exc:
+                # The service may have acted before the error (a timeout, a dropped
+                # connection): the pending record stays for a person to check.
                 self._record(title, shown, connector, f"failed: {exc}")
+                if prior is not None:
+                    self.session.commit()
                 failure = wrap_output(connector, rt.name, f"The connector failed: {exc}")
                 return ToolResult(c.id, failure, is_error=True)
+            if prior is not None:
+                side_effects.finish(self.session, prior.effect, ok=not is_error, result=text)
             self._record(title, shown, connector, "tool error" if is_error else "ok")
             return ToolResult(c.id, wrap_output(connector, rt.name, text), is_error=is_error)
 

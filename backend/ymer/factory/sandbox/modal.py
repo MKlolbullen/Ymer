@@ -21,11 +21,12 @@ settings. The ``modal`` package is optional: ``pip install -e '.[modal]'``.
 import contextlib
 import io
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from ymer.factory.sandbox import ExecResult, SandboxError, clip
+from ymer.factory.sandbox import CANCELLED, ExecResult, SandboxError, clip
 from ymer.factory.sandbox.docker import safe_path
 
 # Repository default: backend/ymer/factory/sandbox/modal.py -> <repo>/infra/factory
@@ -140,7 +141,17 @@ class ModalSandbox:
 
     # --- The Sandbox protocol --------------------------------------------------------
 
-    def run(self, files: dict[str, str], command: str, *, image: str, timeout: int) -> ExecResult:
+    def run(
+        self,
+        files: dict[str, str],
+        command: str,
+        *,
+        image: str,
+        timeout: int,
+        cancel: threading.Event | None = None,
+    ) -> ExecResult:
+        if cancel is not None and cancel.is_set():
+            return CANCELLED
         archive = pack(files)  # ValueError on an unsafe path, before anything is started
         modal = self._module()
         started = time.monotonic()
@@ -163,6 +174,20 @@ class ModalSandbox:
             sandbox = modal.Sandbox.create("sleep", str(timeout + GRACE_SECONDS), **kwargs)
         except Exception as exc:  # the Modal SDK raises many error types; all mean "not started"
             raise SandboxError(f"Could not start a Modal sandbox: {exc}") from exc
+        finished, killed = threading.Event(), threading.Event()
+
+        def watch() -> None:
+            # Terminates the sandbox the moment the run is cancelled.
+            while not finished.is_set():
+                if cancel is not None and cancel.wait(0.5):
+                    if not finished.is_set():
+                        killed.set()
+                        with contextlib.suppress(Exception):
+                            sandbox.terminate()
+                    return
+
+        if cancel is not None:
+            threading.Thread(target=watch, name="modal-sandbox-cancel", daemon=True).start()
         try:
             try:
                 sandbox.filesystem.write_bytes(archive, ARCHIVE)
@@ -180,14 +205,21 @@ class ModalSandbox:
                 code = process.wait()
                 output = process.stdout.read()
             except SandboxError:
+                if killed.is_set():
+                    return CANCELLED
                 raise
             except TimeoutError:
                 return ExecResult(124, f"Stopped after {timeout} seconds.", timed_out=True)
             except Exception as exc:
+                if killed.is_set():
+                    return CANCELLED
                 raise SandboxError(f"The Modal sandbox failed: {exc}") from exc
         finally:
+            finished.set()
             with contextlib.suppress(Exception):  # already gone: nothing left to clean up
                 sandbox.terminate()
+        if killed.is_set():
+            return CANCELLED
         # Modal reports a command that ran past its timeout as exit code -1.
         if code == -1 and time.monotonic() - started >= timeout - 1:
             return ExecResult(

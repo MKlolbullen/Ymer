@@ -17,6 +17,7 @@ import {
   OctagonX,
   Play,
   Plug,
+  RotateCcw,
   ShieldCheck,
   Terminal,
 } from "lucide-react";
@@ -32,7 +33,10 @@ import type { Page } from "@/lib/types";
 import { BudgetLine } from "./Changes";
 import {
   canBuild,
+  endReasonText,
+  heartbeatAge,
   plannedChanges,
+  retryText,
   runActive,
   runProgress,
   useFactoryRuns,
@@ -43,6 +47,7 @@ import {
   type Factory,
   type FactoryRun,
   type RunEvent,
+  type SideEffect,
 } from "./api";
 import { PlanView } from "./PlanView";
 import { errorText, primary, secondary, Section } from "./ui";
@@ -51,6 +56,10 @@ const STATUS: Record<FactoryRun["status"], { label: string; tone: string }> = {
   queued: {
     label: "Waiting to start",
     tone: "border-zinc-300 text-zinc-600 dark:border-zinc-700 dark:text-zinc-300",
+  },
+  retry_wait: {
+    label: "Waiting to try again",
+    tone: "border-amber-400 text-amber-700 dark:text-amber-300",
   },
   running: {
     label: "Building",
@@ -87,6 +96,7 @@ const EVENT_ICON: Record<string, LucideIcon> = {
   conflict: GitMerge,
   skill: BookOpen,
   connector: Plug,
+  retry: RotateCcw,
   finish: Flag,
 };
 
@@ -226,27 +236,94 @@ function Files({ page, version }: { page: Page; version: string }) {
   );
 }
 
+/** Re-render every few seconds, so ages and countdowns stay current. */
+function useNow(active: boolean, ms = 5000): Date {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(new Date()), ms);
+    return () => window.clearInterval(timer);
+  }, [active, ms]);
+  return now;
+}
+
 function RunCard({ run }: { run: FactoryRun }) {
-  const status = STATUS[run.status];
+  const status = STATUS[run.status] ?? STATUS.queued;
   const when = run.finished_at ?? run.started_at ?? run.created_at;
+  const now = useNow(runActive(run));
+  const beat = heartbeatAge(run, now);
+  const ended = run.status === "failed" ? endReasonText(run) : null;
+  const waiting = retryText(run, now);
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-      <span className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${status.tone}`}>{status.label}</span>
-      <span>
-        {run.tasks_done} of {run.tasks_total} tasks done
-      </span>
-      <span className="text-zinc-500">
-        {run.steps} steps · {run.tokens.toLocaleString()} tokens
-      </span>
-      <span className="text-zinc-500" title={formatDateTime(when)}>
-        {run.started_by?.display_name ?? "Someone"} · {timeAgo(when)}
-      </span>
+    <div className="mb-3">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+        <span className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${status.tone}`}>{status.label}</span>
+        <span>
+          {run.tasks_done} of {run.tasks_total} tasks done
+        </span>
+        <span className="text-zinc-500">
+          {run.steps} steps · {run.tokens.toLocaleString()} tokens
+          {run.limits && ` of ${run.limits.max_tokens.toLocaleString()}`}
+        </span>
+        {(run.attempt ?? 1) > 1 && <span className="text-zinc-500">Attempt {run.attempt}</span>}
+        <span className="text-zinc-500" title={formatDateTime(when)}>
+          {run.started_by?.display_name ?? "Someone"} · {timeAgo(when)}
+        </span>
+        {beat !== null && (
+          <span
+            className={beat > 120 ? "text-amber-700 dark:text-amber-300" : "text-zinc-500"}
+            title="When the worker running this build last reported in"
+          >
+            Worker seen {beat < 5 ? "just now" : `${beat} s ago`}
+          </span>
+        )}
+      </div>
+      {waiting && <p role="status" className="mt-1 text-xs text-amber-700 dark:text-amber-300">{waiting}</p>}
+      {ended && <p className="mt-1 text-xs text-zinc-500">Why it ended: {ended}</p>}
+    </div>
+  );
+}
+
+/** Outside changes an attempt sent without hearing back: a person checks, then the build can go on. */
+function UnresolvedChanges({
+  changes,
+  canEdit,
+  onResolve,
+  busy,
+}: {
+  changes: SideEffect[];
+  canEdit: boolean;
+  onResolve: (id: string, made: boolean) => void;
+  busy: boolean;
+}) {
+  if (!changes.length) return null;
+  return (
+    <div role="alert" className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+      <p className="mb-2 font-medium">Check {changes.length === 1 ? "this outside change" : "these outside changes"} before building again</p>
+      <p className="mb-2 text-xs">
+        The build asked a connector to change something and stopped before it heard back, so Ymer does not know whether
+        it happened. Look in the service, then say what you found. A change marked made is never sent again.
+      </p>
+      <ul className="space-y-1">
+        {changes.map((c) => (
+          <li key={c.id} className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs">{c.connector}: {c.tool}</span>
+            {canEdit && (
+              <>
+                <button type="button" className={secondary} disabled={busy} onClick={() => onResolve(c.id, true)}>It was made</button>
+                <button type="button" className={secondary} disabled={busy} onClick={() => onResolve(c.id, false)}>It was not made</button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
 
 export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
-  const { startRun, stopRun } = useFactoryMutations(page.workspace_id, page.id);
+  const { startRun, stopRun, resolveSideEffect } = useFactoryMutations(page.workspace_id, page.id);
+  const [confirmStop, setConfirmStop] = useState(false);
   const online = useOnline();
   const latest = f.build.latest_run;
   const history = useFactoryRuns(page.workspace_id, page.id);
@@ -254,7 +331,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
   const selectedRun = params.get("run");
   const setSelectedRun = (id: string | null) => setParams((old) => { const next = new URLSearchParams(old); if (id) next.set("run", id); else next.delete("run"); return next; }, { replace: true });
   const runId = selectedRun ?? latest?.id ?? null;
-  const { run: live, events, plan, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
+  const { run: live, events, plan, unresolved, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
   const run = latest?.id === live?.id ? live ?? latest : latest;
   const inspected = live ?? (runId === latest?.id ? latest : history.data?.find((item) => item.id === runId));
   const active = runActive(run);
@@ -285,9 +362,28 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
 
           {f.can_edit && sandbox && (
             <div className="mb-4 flex flex-wrap items-center gap-3">
-              {active ? (
+              {active && confirmStop ? (
+                <span role="group" aria-label="Confirm stopping the build" className="flex flex-wrap items-center gap-2 text-sm">
+                  <span>
+                    {run?.status === "stopping"
+                      ? "Force it to stop? Use this only if the build no longer answers."
+                      : run?.status === "running"
+                        ? "Stop the build? The running command is cancelled and unfinished tasks go back to To do."
+                        : "Stop the build before it starts?"}
+                  </span>
+                  <button
+                    type="button"
+                    className={primary}
+                    disabled={!online || stopRun.isPending}
+                    onClick={() => { if (run) stopRun.mutate(run.id); setConfirmStop(false); }}
+                  >
+                    Yes, stop it
+                  </button>
+                  <button type="button" className={secondary} onClick={() => setConfirmStop(false)}>Keep building</button>
+                </span>
+              ) : active ? (
                 <button
-                  onClick={() => run && stopRun.mutate(run.id)}
+                  onClick={() => setConfirmStop(true)}
                   disabled={!online || stopRun.isPending}
                   className={secondary}
                 >
@@ -340,6 +436,12 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
                   <Icon icon={CircleCheck} className="mr-1 inline-block align-[-3px]" />{run.summary} Review it below and approve it as a release.
                 </p>
               )}
+              <UnresolvedChanges
+                changes={unresolved}
+                canEdit={f.can_edit}
+                busy={resolveSideEffect.isPending}
+                onResolve={(id, made) => resolveSideEffect.mutate({ id, made })}
+              />
               {run.error && (
                 <p
                   role="alert"

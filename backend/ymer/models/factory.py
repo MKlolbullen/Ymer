@@ -187,6 +187,8 @@ class FactoryQuestion(Base):
 
 class RunStatus(enum.StrEnum):
     QUEUED = "queued"
+    # A retry waiting for its backoff to pass (retry_at); then it is queued.
+    RETRY_WAIT = "retry_wait"
     RUNNING = "running"
     STOPPING = "stopping"  # someone asked it to stop; it stops after the current step
     PASSED = "passed"  # every task done, tests pass
@@ -194,7 +196,14 @@ class RunStatus(enum.StrEnum):
     STOPPED = "stopped"
 
 
-ACTIVE_RUN_STATUSES = (RunStatus.QUEUED.value, RunStatus.RUNNING.value, RunStatus.STOPPING.value)
+# Not finished: one at a time per factory. The allowed moves between states are in
+# ymer/factory/states.py (and enforced by a trigger, migration 0035).
+ACTIVE_RUN_STATUSES = (
+    RunStatus.QUEUED.value,
+    RunStatus.RETRY_WAIT.value,
+    RunStatus.RUNNING.value,
+    RunStatus.STOPPING.value,
+)
 
 
 class FactoryRun(Base):
@@ -202,6 +211,11 @@ class FactoryRun(Base):
     __table_args__ = (
         Index("ix_factory_runs_factory_id", "factory_id"),
         Index("ix_factory_runs_status", "status"),
+        Index(
+            "ix_factory_runs_retry_at",
+            "retry_at",
+            postgresql_where=text("status = 'retry_wait'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -247,6 +261,19 @@ class FactoryRun(Base):
     plan_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("factory_plans.id", ondelete="SET NULL")
     )
+    # Durability (ymer/factory/states.py, migration 0035). Why the run ended
+    # (states.EndReason), and for a retry, why it was retried (states.RetryClass) and when
+    # it may start (database time; it waits in retry_wait until then).
+    end_reason: Mapped[str | None] = mapped_column(String(20))
+    retry_class: Mapped[str | None] = mapped_column(String(20))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # sha256 of what the run works from (its frozen context and plan), set when it starts.
+    input_digest: Mapped[str | None] = mapped_column(String(64))
+    # The last checkpoint: after each task is merged, {"tasks": [done plan keys],
+    # "files": digest of the app's files, "event_seq": last log line, "at": time}.
+    checkpoint: Mapped[dict | None] = mapped_column(JSONB)
+    # The last log line's number; log lines take the next one atomically.
+    event_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class FactoryPlan(Base):
@@ -390,20 +417,90 @@ class FactoryTaskAttempt(Base):
 
 class FactoryRunEvent(Base):
     __tablename__ = "factory_run_events"
-    __table_args__ = (UniqueConstraint("run_id", "seq", name="uq_factory_run_events_run_seq"),)
+    __table_args__ = (
+        UniqueConstraint("run_id", "seq", name="uq_factory_run_events_run_seq"),
+        Index("ix_factory_run_events_created_at", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     run_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="CASCADE"), nullable=False
     )
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
-    # task, tool, tests, note, error, done
+    # start, task, note, file, tests, command, done, blocked, conflict, skill, connector,
+    # checks, retry, reconcile, finish (ymer/factory/events.py)
     kind: Mapped[str] = mapped_column(String(20), nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
+    # Redacted before it is stored (ymer/factory/redact.py). Log lines are append-only:
+    # the database refuses updates; retention deletes old runs' details (migration 0035).
     detail: Mapped[str | None] = mapped_column(Text)
+    # Which task of the run's plan, and which attempt at it, the line is about.
+    task_key: Mapped[int | None] = mapped_column(Integer)
+    # CASCADE, not SET NULL: lines are append-only, and attempts go only with their run.
+    attempt_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_task_attempts.id", ondelete="CASCADE")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class SideEffectStatus(enum.StrEnum):
+    PENDING = "pending"  # about to be sent; if the run dies now, nobody knows
+    DONE = "done"
+    FAILED = "failed"  # the call answered with an error: nothing happened
+    # A person checked a pending one by hand and said what happened.
+    CONFIRMED = "confirmed"
+    NOT_DONE = "not_done"
+
+
+class FactorySideEffect(Base):
+    """A change a build asked an outside service to make (a connector tool that is not
+    read-only), recorded before it is sent and after it answers, so a retry of the same
+    build never makes it twice (ymer/factory/side_effects.py)."""
+
+    __tablename__ = "factory_side_effects"
+    __table_args__ = (
+        UniqueConstraint("root_run_id", "key", name="uq_factory_side_effects_root_key"),
+        CheckConstraint(
+            "status IN ('pending', 'done', 'failed', 'confirmed', 'not_done')",
+            name="ck_factory_side_effects_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # The first run of the chain of retries; retries share it, new builds do not.
+    root_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="SET NULL")
+    )
+    # sha256 of task, connector, tool and input: the same call in a retry has the same key.
+    key: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_key: Mapped[int | None] = mapped_column(Integer)
+    connector: Mapped[str] = mapped_column(String(40), nullable=False)
+    tool: Mapped[str] = mapped_column(String(200), nullable=False)
+    input_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(12), nullable=False)
+    # What the service answered (clipped, redacted), handed back to a retry.
+    result: Mapped[str | None] = mapped_column(Text)
+    resolved_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class FactoryFile(Base):
