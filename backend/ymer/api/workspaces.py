@@ -29,8 +29,10 @@ from ymer import audit
 from ymer.api.validation import parse_body
 from ymer.auth import current_user, login_required
 from ymer.db import db_session
+from ymer.files import delete_stored_objects
 from ymer.models import (
     AuditEvent,
+    File,
     Page,
     PagePermission,
     Role,
@@ -188,6 +190,10 @@ def delete_workspace(workspace_id: uuid.UUID):
             "its Deliver tab first, so it does not keep running where Ymer can no longer "
             "stop it."
         )
+    # The file rows go with the workspace (FK cascade); their stored objects do not.
+    keys = db_session.scalars(
+        select(File.storage_key).where(File.workspace_id == workspace_id)
+    ).all()
     audit.record(
         "workspace.delete",
         actor=current_user(),
@@ -196,6 +202,7 @@ def delete_workspace(workspace_id: uuid.UUID):
     )
     db_session.delete(scope.workspace)
     db_session.commit()
+    delete_stored_objects(keys)
     return "", 204
 
 

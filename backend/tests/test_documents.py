@@ -249,3 +249,25 @@ def test_delete_file_and_page_deletion_cleans_storage(client, team, s3, db):
     assert client.delete(url(team, team.doc), headers=team.editor.headers).status_code == 204
     assert s3.objects == {}
     assert db.query(File).count() == 0
+
+
+def test_deleting_a_workspace_removes_its_stored_files(app, client, team, s3, db):
+    upload(client, team, team.editor)
+    upload(client, team, team.editor, page=team.child)
+    # Another workspace's files stay.
+    other = make_workspace(team.owner)
+    kept = make_page(other, "kept")
+    resp = client.post(
+        f"/api/workspaces/{other.id}/pages/{kept.id}/files",
+        data={"file": (io.BytesIO(b"KEEP"), "keep.png", "image/png")},
+        headers=team.owner.headers,
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 201 and len(s3.objects) == 3
+    workspace = f"/api/workspaces/{team.ws.id}"
+    assert client.delete(workspace, headers=team.editor.headers).status_code == 403
+    assert len(s3.objects) == 3
+    assert client.delete(workspace, headers=team.owner.headers).status_code == 204
+    file_id = resp.get_json()["file"]["id"]
+    assert [key for _, key in s3.objects] == [f"workspaces/{other.id}/files/{file_id}"]
+    assert [str(f.id) for f in db.query(File)] == [file_id]
