@@ -55,7 +55,7 @@ sudo ymerctl url
 
 The package enables and starts `ymer.service`. **On first installation it binds to all interfaces** and prints a URL based on the host name and port 8080. Open the printed URL and create an account. For a workstation that should listen only on loopback from first launch, use the portable bundle below. To change an existing package installation, edit `/etc/ymer/ymer.env` with `sudoedit`, then run `sudo systemctl restart ymer`.
 
-Manage the service with `sudo systemctl stop ymer` and `sudo systemctl start ymer`. Use `sudo ymerctl logs api` for app logs or `sudo journalctl -u ymer -n 100 --no-pager` for startup failures.
+Manage the service with `sudo systemctl stop ymer` and `sudo systemctl start ymer`. Use `sudo ymerctl logs api` for app logs or `sudo journalctl -u ymer -n 100 --no-pager` for startup failures. If a start failed (`systemctl status ymer` shows `failed`), `systemctl stop ymer` does nothing, because systemd only stops what it counts as started; stop the containers with `sudo ymerctl stop`. When Ymer itself is up and only a side service is not (HTTPS, monitoring or a worker), the unit stays active and the journal and `sudo ymerctl check` name the service.
 
 ## Portable Docker bundle
 
@@ -90,7 +90,7 @@ From the bundle directory on Linux:
 | List containers, including the one-time setup job | `./ymerctl status` |
 | Follow API logs or inspect a failed migration | `./ymerctl logs api` or `./ymerctl compose logs setup` |
 | Stop while keeping settings and data | `./ymerctl stop` |
-| Start again or apply configuration changes | `./ymerctl start` or `./ymerctl restart` |
+| Start again or apply configuration changes | `./ymerctl start` or `./ymerctl restart` (exit code 3: Ymer is up, but a side service named in the output is not) |
 | Pass a command through to the bundle’s Docker Compose project | `./ymerctl compose ps --all` |
 
 On Windows, substitute `powershell -NoProfile -ExecutionPolicy Bypass -File .\ymerctl.ps1` for `./ymerctl`. On the Debian package, use `sudo ymerctl` for inspection and `systemctl` for the service lifecycle.
@@ -137,7 +137,8 @@ sudo bash install-ymer.sh --tailscale --no-signups
 - `--anthropic-key-file FILE` turns on Claude.
 - `--alert-webhook URL` or `--alert-email ADDRESS` sends monitoring alerts somewhere. Email needs your mail server too: `--set YMER_SMTP_HOST=smtp.example.com:587 --set YMER_SMTP_FROM=ymer@example.com` (plus `YMER_SMTP_USER` and `YMER_SMTP_PASSWORD` if it asks for a login).
 - `--set KEY=VALUE` sets any other setting, such as the `YMER_BACKUP_S3_*` settings for off-site backups.
-- `--build` builds Ymer from source when no published release has the production tools yet.
+- `--build` builds Ymer from source when no published release has what you need (releases up to 1.0.3 cannot serve HTTPS with `--domain`, and the installer says so before installing one). To update a source build, run the installer with `--build` again: `ymerctl update` refuses, because the images it would pull were never published.
+- `--version VERSION` installs that release. The default is the newest final release with a server package, or the newest release candidate while there is no final release.
 
 Run it again with other options to change settings or upgrade; data and secrets are kept. `bash install-ymer.sh --help` lists everything, and the [production guide](docs/production.md) explains what it set up.
 

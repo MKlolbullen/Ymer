@@ -39,9 +39,11 @@ Options:
   --no-monitoring      Skip Prometheus, Alertmanager and Grafana.
   --set KEY=VALUE      Any setting for /etc/ymer/ymer.env (repeatable), e.g.
                        --set YMER_BACKUP_S3_URL=https://s3.eu-central-1.amazonaws.com
-  --version VERSION    Install this release (default: the newest release with a server .deb).
+  --version VERSION    Install this release (default: the newest release with a server .deb;
+                       a release candidate or beta only while there is no final release).
   --build [REF]        Build Ymer from source at REF (default: main) instead of
                        downloading a release. Takes 10 to 20 minutes on a small VM.
+                       To update such an install, run this again with --build.
   --deb FILE           Install this ymer_<version>_all.deb instead of downloading one.
   --no-firewall        Leave the firewall (ufw) alone.
   --yes                Do not ask before starting.
@@ -56,17 +58,43 @@ fail() { printf '\033[31minstall-ymer: %s\033[0m\n' "$*" >&2; exit 1; }
 # The newest version of the server .deb attached to a published release, read from
 # GitHub's releases JSON on stdin. The API lists releases by creation date, which can put
 # an old beta ahead of a newer release, so compare versions (semver order: 1.0.0-rc.3
-# before 1.0.0 before 1.0.3).
+# before 1.0.0 before 1.0.3). A final release wins over any release candidate or beta,
+# going by the version itself: GitHub's "prerelease" mark is not set on the old betas.
 newest_deb_version() {
   jq -r '
     [.[]? | select(.draft | not) | .assets[]? | .name
       | capture("^ymer_(?<v>[0-9][^_]*)_all\\.deb$")? | .v]
     | unique
+    | (map(select(contains("-") | not)) | select(length > 0)) // .
     | sort_by(capture("^(?<core>[0-9.]+)(-(?<pre>.*))?") as $m
         | [($m.core | split(".") | map(tonumber? // 0)),
            ($m.pre == null),
            (($m.pre // "") | split(".") | map(tonumber? // .))])
     | last // empty'
+}
+
+# True when the unpacked package's Caddy can start. Releases up to 1.0.3 passed Caddy empty
+# values for the names its Caddyfile gives a default, which made a site address "*." and
+# Caddy stop at once, so no HTTPS install with them ever worked.
+package_serves_https() {
+  local pkg=$1 name
+  # shellcheck disable=SC2016
+  while read -r name; do
+    if grep -qF "$name: \${$name:-}" "$pkg/compose.yaml"; then return 1; fi
+  done < <(sed -nE 's/.*\{\$([A-Z_]+):[^}]+\}.*/\1/p' "$pkg/Caddyfile" 2>/dev/null | sort -u)
+  return 0
+}
+
+# True when the container of a compose service is up and stays up. Caddy has no health
+# check, and one that cannot start is restarted in a loop, "running" for a moment each time.
+service_stays_up() {
+  local id before after
+  id=$(ymerctl compose ps -a -q "$1" 2>/dev/null | head -n 1)
+  [ -n "$id" ] || return 1
+  before=$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$id" 2>/dev/null) || return 1
+  sleep 5
+  after=$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$id" 2>/dev/null) || return 1
+  [ "$before" = "$after" ] && [[ $after == "running "* ]]
 }
 
 mode="" domain="" email="" ts_key="" signups=true monitoring=true firewall=true yes=false
@@ -237,7 +265,7 @@ fi
 # --- Ymer -----------------------------------------------------------------------------
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-deb=""
+deb="" src_tag=""
 if [ -n "$local_deb" ]; then
   [ -f "$local_deb" ] || fail "No such file: $local_deb"
   deb=$local_deb
@@ -280,6 +308,9 @@ dpkg-deb -x "$deb" "$work/pkg" 2>/dev/null && [ -f "$work/pkg/opt/ymer/ymerctl" 
 version=$(cat "$work/pkg/opt/ymer/VERSION" 2>/dev/null || echo "${version:-unknown}")
 grep -q '^  https' <<<"$(sh "$work/pkg/opt/ymer/ymerctl" help)" \
   || fail "Ymer $version predates the production tools (HTTPS, backups, monitoring). Use --build, or a newer release."
+if [ "$mode" = domain ] && ! package_serves_https "$work/pkg/opt/ymer"; then
+  fail "Ymer $version cannot serve HTTPS: its Caddy stops as soon as it starts (fixed in later releases). Use a newer release, or --build to build from source."
+fi
 
 # Settings that must be in place before the package's first start.
 first_install=false
@@ -332,7 +363,8 @@ case $mode in
     set_setting YMER_DOMAIN ""
     ;;
   http)
-    host=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -f)
+    # hostname -f fails when the VM's own name does not resolve; the short name always works.
+    host=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -f 2>/dev/null || hostname)
     set_setting YMER_PUBLIC_URL "http://$host:8080"
     set_setting YMER_HTTP_BIND 0.0.0.0
     set_setting YMER_COOKIE_SECURE false
@@ -361,12 +393,25 @@ say "Installing the Ymer server package"
 apt-get install -y -qq "$deb" >/dev/null
 command -v ymerctl >/dev/null || fail "The package did not install ymerctl."
 
+if [ -n "$src_tag" ]; then
+  # Tells `ymerctl update` that these images are in no registry (the package's postinst
+  # removes the note, so it never outlives this package).
+  echo "$build_ref $src_tag" >/opt/ymer/SOURCE_BUILD
+fi
+
 say "Starting Ymer (the first start downloads about 1.5 GB of images)"
 if $has_systemd; then
   systemctl restart ymer || fail "Ymer did not start. See: sudo journalctl -u ymer -e; sudo ymerctl status"
   systemctl enable --now ymer-backup.timer >/dev/null 2>&1 || true
 else
-  ymerctl restart || fail "Ymer did not start. See: sudo ymerctl status; sudo ymerctl logs"
+  # 3: Ymer is up but a side service is not; the readiness check below says which.
+  rc=0
+  ymerctl restart || rc=$?
+  [ "$rc" = 0 ] || [ "$rc" = 3 ] || fail "Ymer did not start. See: sudo ymerctl status; sudo ymerctl logs"
+fi
+if [ "$mode" = domain ] && ! service_stays_up caddy; then
+  ymerctl compose logs --no-color --tail 20 caddy >&2 || true
+  fail "Caddy, which serves https://$domain, does not stay up (its log is above), so Ymer cannot be reached. Fix what the log names, then run this again. More: sudo ymerctl logs caddy"
 fi
 
 if [ "$mode" = domain ]; then
@@ -396,6 +441,9 @@ cat <<DONE
     Status:    sudo ymerctl status      Logs: sudo ymerctl logs api
     Backups:   sudo ymerctl backups     Restore: sudo ymerctl restore <file>
 DONE
+if [ -n "$src_tag" ]; then
+  note "Built from source ($build_ref): to update, run this installer with --build again (ymerctl update has no images to pull)."
+fi
 if $monitoring; then
   cat <<DONE
     Grafana:   ssh -L 3000:127.0.0.1:3000 ${SUDO_USER:-root}@<this VM>, then http://localhost:3000
