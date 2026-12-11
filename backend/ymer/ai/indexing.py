@@ -17,7 +17,7 @@ import hashlib
 import logging
 import re
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 from flask import current_app, has_app_context
@@ -181,21 +181,26 @@ def _write_chunks(
     from ``vectors``. Returns how many rows were added, and whether the page is now up
     to date: it is not when a chunk has no vector, which happens when the page changed
     after the vectors were made. Such a chunk is left out until it is embedded."""
-    existing = {
-        c.content_hash: c
-        for c in session.scalars(
-            select(AiChunk).where(AiChunk.page_id == page.id, AiChunk.model == model)
-        )
-    }
+    # A page can hold the same chunk more than once (two database rows that read the
+    # same), so the rows it has are counted per text, as ``_to_embed`` counts them.
+    # Last first, so that ``pop`` hands them out in the order they had.
+    existing: defaultdict[str, list[AiChunk]] = defaultdict(list)
+    for chunk in session.scalars(
+        select(AiChunk)
+        .where(AiChunk.page_id == page.id, AiChunk.model == model)
+        .order_by(AiChunk.position.desc())
+    ):
+        existing[chunk.content_hash].append(chunk)
     keep: set[uuid.UUID] = set()
     new: list[tuple[int, uuid.UUID | None, str, str]] = []
     complete = True
     for position, (row_id, text) in enumerate(page_chunks(session, page)):
         digest = _hash(model, text)
-        chunk = existing.get(digest)
-        if chunk is not None and chunk.id not in keep:
+        if existing[digest]:
+            chunk = existing[digest].pop()
             keep.add(chunk.id)
             chunk.position = position
+            chunk.row_id = row_id  # the same text may now belong to another row
         elif digest in vectors:
             new.append((position, row_id, text, digest))
         else:
