@@ -2,6 +2,7 @@
 
 - ``GET    /api/workspaces/<ws>/pages[?parent_id=<id>|?roots=1]``  pages I can see
 - ``POST   /api/workspaces/<ws>/pages``           editor on the workspace (root) or on parent
+  ({type, title?, parent_id?, position?}; without ``position`` it goes after its siblings)
 - ``GET    /api/workspaces/<ws>/pages/<id>``      viewer
 - ``PATCH  /api/workspaces/<ws>/pages/<id>``      editor (moving also needs editor on target);
   ``is_template`` saves the page (and its sub-pages) as a template for the workspace
@@ -43,6 +44,7 @@ from ymer.models import (
     Role,
     User,
 )
+from ymer.pages import next_position
 from ymer.permissions import WorkspaceScope
 
 pages_bp = Blueprint("pages", __name__, url_prefix="/workspaces/<uuid:workspace_id>/pages")
@@ -52,7 +54,7 @@ class CreatePageBody(BaseModel):
     type: PageType
     title: str = Field(default="", max_length=500)
     parent_id: uuid.UUID | None = None
-    position: int = 0
+    position: int | None = None  # left out: after the pages already there
 
 
 class UpdatePageBody(BaseModel):
@@ -129,7 +131,9 @@ def create_page(workspace_id: uuid.UUID):
         parent_id=body.parent_id,
         type=body.type,
         title=body.title,
-        position=body.position,
+        position=body.position
+        if body.position is not None
+        else next_position(db_session, workspace_id, body.parent_id),
         created_by_id=current_user().id,
     )
     db_session.add(page)

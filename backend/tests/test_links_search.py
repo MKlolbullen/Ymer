@@ -203,6 +203,35 @@ def test_move_reorders_and_reparents(client, team, db):
     assert resp.status_code == 403
 
 
+def test_a_new_page_goes_last_also_after_a_reorder(client, team, db):
+    def create(title, **more):
+        resp = client.post(
+            f"{team.base}/pages",
+            json={"type": "document", "title": title, **more},
+            headers=team.editor.headers,
+        )
+        assert resp.status_code == 201, resp.get_json()
+        return resp.get_json()["page"]
+
+    a, b, c = (create(t) for t in "abc")
+    assert _children(client, team) == ["a", "b", "c"]
+    # Moving renumbers the siblings 0..n. A new page used to be given 0 whatever was
+    # there, which after this put it second (level with the first, but newer).
+    url = f"{team.base}/pages/{c['id']}/move"
+    resp = client.post(url, json={"before_id": a["id"]}, headers=team.editor.headers)
+    assert resp.status_code == 200
+    assert _children(client, team) == ["c", "a", "b"]
+    create("d")
+    create("e")
+    assert _children(client, team) == ["c", "a", "b", "d", "e"]
+    # The same one level down, and an empty parent starts a list of its own.
+    inner = [create(t, parent_id=a["id"])["title"] for t in ("x", "y")]
+    assert _children(client, team, type("P", (), {"id": a["id"]})) == inner
+    # A position that is sent is still taken as it is.
+    assert create("first", position=-1)["position"] == -1
+    assert _children(client, team) == ["first", "c", "a", "b", "d", "e"]
+
+
 # --- sharing by email -----------------------------------------------------------------
 
 

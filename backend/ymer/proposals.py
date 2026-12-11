@@ -22,6 +22,7 @@ from ymer.documents import save_state
 from ymer.importing.markdown import markdown_to_state
 from ymer.lineage import record_proposal
 from ymer.models import AuditEvent, FactoryRun, Page, PageType, Proposal, Role, User
+from ymer.pages import next_position
 from ymer.permissions import WorkspaceScope
 
 
@@ -209,6 +210,7 @@ def review_proposal(
                 parent_id=proposal.anchor_page_id,
                 type=PageType.DOCUMENT if proposal.kind == "create_page" else PageType.DATABASE,
                 title=payload["title"],
+                position=next_position(session, scope.workspace.id, proposal.anchor_page_id),
                 created_by_id=scope.user.id,
             )
             session.add(page)

@@ -89,6 +89,28 @@ def test_accept_edit_and_replay(app, db, client, actors):
     assert len(audit) == 2
 
 
+def test_an_accepted_page_goes_after_its_siblings(app, db, client, actors):
+    # As any new page does (ymer.pages.next_position); it used to be given position 0,
+    # which after a drag and drop in the tree showed it second.
+    owner, _, _, _, ws, parent = actors
+    for position, title in enumerate(("first", "second", "third")):
+        make_page(ws, title, parent=parent).position = position
+    db_session.commit()
+    path = f"/api/workspaces/{ws.id}/proposals"
+    for kind in ("create_page", "create_database"):
+        draft = {"kind": kind, "anchor_page_id": str(parent.id), "title": kind}
+        proposal = client.post(path, headers=owner.headers, json=draft).json["proposal"]
+        accepted = client.post(f"{path}/{proposal['id']}/accept", headers=owner.headers, json={})
+        assert accepted.status_code == 200, accepted.json
+    children = db_session.scalars(
+        select(Page).where(Page.parent_id == parent.id).order_by(Page.position, Page.created_at)
+    ).all()
+    assert [(p.title, p.position) for p in children][3:] == [
+        ("create_page", 3),
+        ("create_database", 4),
+    ]
+
+
 def test_stale_rename_and_revoked_actor(app, db, client, actors):
     owner, editor, _, _, ws, parent = actors
     path = f"/api/workspaces/{ws.id}/proposals"
