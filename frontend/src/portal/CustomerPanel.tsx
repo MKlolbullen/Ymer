@@ -9,6 +9,7 @@ import type { Page } from "@/lib/types";
 
 import { absolute, STAGE_LABEL, useCustomer, useCustomerActions } from "./api";
 import { CopyLink } from "./IntakePage";
+import { TeamPayments } from "./Payments";
 import { MessageBox, Timeline } from "./PortalPage";
 
 const STATUS_TONE: Record<string, string> = {
@@ -124,6 +125,8 @@ export function CustomerPanel({ page, factory }: { page: Page; factory: Factory 
         </p>
       )}
       {pending && <p className="mt-2 text-sm text-rose-600">{errorText(pending.error, "That did not work.")}</p>}
+
+      <TeamPayments workspaceId={page.workspace_id} pageId={page.id} />
 
       <details className="mt-4" open={c.events.some((e) => e.kind === "message")}>
         <summary className="cursor-pointer text-sm font-medium">Conversation ({c.events.length})</summary>

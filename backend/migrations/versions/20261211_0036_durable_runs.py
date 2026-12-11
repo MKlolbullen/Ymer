@@ -1,16 +1,16 @@
 """Durable build runs (roadmap YM-02-01, 03, 04, 06): the run state contract, retries
 with backoff, checkpoints, the side-effect ledger and normalized, append-only events.
 
-Revision ID: 0035
-Revises: 0034
+Revision ID: 0036
+Revises: 0035
 """
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0035"
-down_revision = "0034"
+revision = "0036"
+down_revision = "0035"
 branch_labels = None
 depends_on = None
 

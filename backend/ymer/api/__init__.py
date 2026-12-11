@@ -10,6 +10,9 @@ from ymer.api.ai_models import bp as ai_models_bp
 from ymer.api.ai_models import providers_bp
 from ymer.api.ai_settings import bp as ai_settings_bp
 from ymer.api.auth import auth_bp
+from ymer.api.billing import public_bp as billing_public_bp
+from ymer.api.billing import team_bp as billing_team_bp
+from ymer.api.billing import workspace_bp as billing_workspace_bp
 from ymer.api.connectors import bp as connectors_bp
 from ymer.api.dashboard import dashboard_bp
 from ymer.api.databases import databases_bp
@@ -102,5 +105,8 @@ api_bp.register_blueprint(ci_bp)
 api_bp.register_blueprint(portal_admin_bp)
 api_bp.register_blueprint(customer_bp)
 api_bp.register_blueprint(public_bp)
+api_bp.register_blueprint(billing_workspace_bp)
+api_bp.register_blueprint(billing_team_bp)
+api_bp.register_blueprint(billing_public_bp)
 
 __all__ = ["api_bp"]

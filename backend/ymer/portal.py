@@ -288,6 +288,18 @@ def _live(session: Session, project: FactoryProject) -> dict | None:
     }
 
 
+def _payments(session: Session, customer: CustomerProject, taken_on: bool) -> dict:
+    """The customer's payment requests (``ymer.billing``), and whether delivery waits."""
+    from ymer.billing import service
+
+    if not taken_on:
+        return {"payments": [], "delivery_waits_for_payment": False}
+    return {
+        "payments": service.customer_payments(session, customer, for_team=False),
+        "delivery_waits_for_payment": bool(service.blockers(session, customer.id, "delivery")),
+    }
+
+
 def customer_view(
     session: Session, customer: CustomerProject, page: Page, project: FactoryProject
 ) -> dict:
@@ -350,6 +362,7 @@ def customer_view(
         "releases": releases,
         "can_request_changes": taken_on and bool(releases),
         "live": _live(session, project) if taken_on else None,
+        **_payments(session, customer, taken_on),
         "events": [event_json(session, e, for_team=False) for e in events_of(session, customer)],
         "submitted_at": _iso(customer.created_at),
     }

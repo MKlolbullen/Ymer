@@ -642,9 +642,10 @@ def approve(workspace_id: uuid.UUID, page_id: uuid.UUID):
             f"{open_count} question{'s are' if open_count != 1 else ' is'} still open. "
             "Answer or dismiss them first, then rewrite the brief if the answers change it."
         )
-    from ymer.api.portal import require_signoff
+    from ymer.api.portal import require_payment, require_signoff
 
     require_signoff(project)
+    require_payment(project)
     user = current_user()
     content = db_session.get(DocumentContent, project.brief_page_id)
     if content is not None:

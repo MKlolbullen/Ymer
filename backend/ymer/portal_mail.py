@@ -2,7 +2,8 @@
 
 Customers hear when their request arrives (with their private link), when the team
 takes it on or turns it down, when the team writes, when a brief is ready to sign off,
-when a release is ready to try, and when their app goes live. Only the first email and
+when a release is ready to try, when their app goes live, when the team asks for a
+payment and when a payment arrives. Only the first email and
 a link the team or the customer asks for again carry the private link: it is never
 stored, so later emails point to the link they already have, or to the page that sends
 a new one.
@@ -153,6 +154,24 @@ def notify_customer(
         if body.strip():
             lines += ["", _clip(body, 2000)]
         lines += ["", "Try it, then accept it or tell us what to change."]
+    elif kind == "payment_request":
+        subject = f"Payment requested for {title}"
+        lines = [
+            f"{team} asks for a payment for “{title}”:",
+            "",
+            _clip(body, 500),
+            "",
+            "Pay securely online from your project page.",
+        ]
+    elif kind == "payment_received":
+        subject = f"Payment received for {title}"
+        lines = [
+            f"Thank you. We received your payment for “{title}”:",
+            "",
+            _clip(body, 500),
+            "",
+            "Your project page shows this payment.",
+        ]
     elif kind == "live":
         subject = f"{title} is live"
         lines = [f"“{title}” is live:", url or "", "", "Ask for changes at any time."]
@@ -243,6 +262,24 @@ def notify_team(
     elif kind == "changes_requested":
         subject = f"{customer.name} asked for changes to {title}"
         lines = [f"{who} asked for a change after release {number}:", "", _clip(body)]
+    elif kind == "paid":
+        subject = f"{customer.name} paid for {title}"
+        lines = [f"{who} paid:", "", _clip(body, 500)]
+    elif kind == "payment_failed":
+        subject = f"A payment from {customer.name} failed"
+        lines = [
+            f"A subscription payment from {who} for “{title}” did not go through:",
+            "",
+            _clip(body, 500),
+            "",
+            "Whether the payment provider tries again, and whether it asks the customer for "
+            "another card, depends on the provider account's settings. A declined card may "
+            "need the customer to add a new one: check the payment in the provider's "
+            "dashboard.",
+        ]
+    elif kind == "subscription_ended":
+        subject = f"{customer.name}'s subscription ended"
+        lines = [f"The subscription “{_clip(body, 200)}” of {who} for “{title}” has ended."]
     else:
         raise ValueError(f"Unknown team email: {kind}")
     page_link = mail.absolute(settings, f"/w/{customer.workspace_id}/p/{customer.factory_id}")

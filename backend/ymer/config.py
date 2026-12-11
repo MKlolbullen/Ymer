@@ -345,6 +345,44 @@ class Settings(BaseSettings):
     email_send_inline: bool = False
     email_max_attempts: int = Field(default=6, ge=1)
 
+    # --- Billing: customers pay through the portal (ymer.billing) --------------------
+    # Which payment provider new payment requests use, unless a workspace picks another
+    # configured one:
+    #   auto    Stripe when its keys are set, else Paddle when its keys are set, else off
+    #   stripe  Stripe Checkout and the Stripe customer portal
+    #   paddle  Paddle Billing (merchant of record: Paddle collects and pays sales tax/VAT)
+    #   fake    a stand-in checkout page on this server, no keys (development; refused in
+    #           production)
+    #   off     no payments: the team cannot ask for money through the portal
+    billing_provider: Literal["auto", "stripe", "paddle", "fake", "off"] = "auto"
+    # Currency new payment requests start in (ISO 4217, e.g. usd, eur, sek).
+    billing_currency: str = "usd"
+    # Stripe: a secret (sk_test_... or sk_live_...) or restricted (rk_...) key, and the
+    # signing secret (whsec_...) of a webhook endpoint pointing at
+    # <public url>/api/billing/webhooks/stripe.
+    stripe_secret_key: str | None = None
+    stripe_webhook_secret: str | None = None
+    stripe_api_base: str = "https://api.stripe.com"
+    # Paddle Billing: a server API key, the endpoint secret of a notification destination
+    # pointing at <public url>/api/billing/webhooks/paddle, and a client-side token for
+    # the checkout page (public by design). sandbox talks to sandbox-api.paddle.com.
+    paddle_api_key: str | None = None
+    paddle_webhook_secret: str | None = None
+    paddle_client_token: str | None = None
+    paddle_environment: Literal["sandbox", "production"] = "sandbox"
+    paddle_api_base: str | None = None
+    # Webhooks signed longer ago than this many seconds are refused (replays).
+    billing_webhook_tolerance: int = Field(default=300, ge=5)
+    billing_timeout: float = 20.0
+
+    @field_validator("billing_currency")
+    @classmethod
+    def _currency(cls, value: str) -> str:
+        value = value.strip().lower()
+        if len(value) != 3 or not value.isalpha():
+            raise ValueError("YMER_BILLING_CURRENCY must be a 3-letter currency code")
+        return value
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_origins(cls, value: object) -> object:

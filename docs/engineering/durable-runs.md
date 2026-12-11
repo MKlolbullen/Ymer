@@ -9,7 +9,7 @@ a build survives crashes, outages and people pressing Stop, and what is left.
 
 | Ticket | State | Where |
 |---|---|---|
-| YM-02-01 Run state contract | Done | `ymer/factory/states.py`, trigger in migration 0035 |
+| YM-02-01 Run state contract | Done | `ymer/factory/states.py`, trigger in migration 0036 |
 | YM-02-02 Leases and recovery | Done earlier (PRs 86, 87) | `ymer/factory/lease.py`, `ymer/factory/recovery.py` |
 | YM-02-03 Checkpoints and retries | Done | `retry_wait`, `ymer/factory/side_effects.py`, `FactoryRun.checkpoint` |
 | YM-02-04 Cancellation and budgets | Done | `Heartbeat.watch`, `sandbox.run_in`, `check_limits` in `ymer/factory/build.py` |
@@ -105,7 +105,7 @@ lines and its start, finish, retry and reconcile lines.
   turns retries off.
 - `YMER_FACTORY_MAX_RUN_SECONDS=0` removes the time limit.
 - `YMER_FACTORY_EVENT_RETENTION_DAYS=0` keeps every log line.
-- `alembic downgrade 0034` drops the trigger, the ledger and the new columns, and turns
+- `alembic downgrade 0035` drops the trigger, the ledger and the new columns, and turns
   waiting retries back into queued runs.
 
 ## Not done

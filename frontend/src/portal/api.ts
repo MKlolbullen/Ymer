@@ -10,6 +10,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "@/lib/api";
 import { factoryKey, previewStarting, type LivePreview } from "@/factory/api";
 
+import type { Payment } from "./billing";
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
 export const PLATFORM_NAMES: Record<string, string> = {
@@ -29,7 +31,17 @@ export type CustomerStatus = "new" | "active" | "declined" | "closed";
 
 export type CustomerEvent = {
   id: string;
-  kind: "submitted" | "message" | "answer" | "signoff" | "accepted" | "declined" | "release_accepted" | "changes_requested";
+  kind:
+    | "submitted"
+    | "message"
+    | "answer"
+    | "signoff"
+    | "accepted"
+    | "declined"
+    | "release_accepted"
+    | "changes_requested"
+    | "payment_requested"
+    | "payment_received";
   author: "customer" | "team";
   /** The member's display name on team events. */
   name: string | null;
@@ -85,6 +97,10 @@ export type PortalProject = {
     simulated?: boolean;
     deploying_release: number | null;
   } | null;
+  /** Payments the team asked for (``ymer.billing``). */
+  payments: Payment[];
+  /** The download and going live wait for a payment. */
+  delivery_waits_for_payment: boolean;
   events: CustomerEvent[];
   submitted_at: string;
 };
@@ -333,6 +349,10 @@ export function eventTitle(e: CustomerEvent, viewer: "customer" | "team"): strin
       return `${who} accepted release ${e.release}`;
     case "changes_requested":
       return `${who} asked for changes to release ${e.release}`;
+    case "payment_requested":
+      return `${who} asked for a payment`;
+    case "payment_received":
+      return viewer === "customer" ? "You paid" : "Customer paid";
     default:
       return who;
   }

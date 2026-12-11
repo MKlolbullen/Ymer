@@ -69,6 +69,10 @@ class IntakePortal(TimestampMixin, Base):
     # Where the team's notices go (and customers' replies), e.g. a shared inbox. Empty:
     # the workspace's owners.
     team_email: Mapped[str | None] = mapped_column(String(320))
+    # Billing (ymer.billing): which configured provider new payment requests use (None:
+    # the server's default) and the currency they start in (None: the server's default).
+    billing_provider: Mapped[str | None] = mapped_column(String(20))
+    billing_currency: Mapped[str | None] = mapped_column(String(3))
 
 
 class CustomerStatus(enum.StrEnum):
@@ -127,6 +131,8 @@ class CustomerEventKind(enum.StrEnum):
     DECLINED = "declined"
     RELEASE_ACCEPTED = "release_accepted"
     CHANGES_REQUESTED = "changes_requested"  # the customer sent a release back
+    PAYMENT_REQUESTED = "payment_requested"  # the team asked for a payment
+    PAYMENT_RECEIVED = "payment_received"  # a payment arrived (first one of a request)
 
 
 class CustomerEvent(Base):

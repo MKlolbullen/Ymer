@@ -1,6 +1,6 @@
 import { Check, Download, ExternalLink, MessageSquare } from "lucide-react";
 import { useState, type FormEvent, type JSX } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 
 import { Icon } from "@/components/icons";
 import { LivePreviewPanel } from "@/factory/LivePreviewPanel";
@@ -20,6 +20,7 @@ import {
 } from "./api";
 
 import { field, PortalShell } from "./IntakePage";
+import { CustomerPayments } from "./Payments";
 
 const button = "rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-on-brand hover:bg-brand-700 disabled:opacity-50";
 const plain =
@@ -152,7 +153,19 @@ function Brief({ token, project }: { token: string; project: PortalProject }) {
   );
 }
 
-function Release({ token, release, latest, canChange }: { token: string; release: PortalRelease; latest: boolean; canChange: boolean }) {
+function Release({
+  token,
+  release,
+  latest,
+  canChange,
+  waitsForPayment,
+}: {
+  token: string;
+  release: PortalRelease;
+  latest: boolean;
+  canChange: boolean;
+  waitsForPayment: boolean;
+}) {
   const { accept, changes, preview } = usePortalActions(token);
   const [asking, setAsking] = useState(false);
   const [title, setTitle] = useState("");
@@ -194,9 +207,15 @@ function Release({ token, release, latest, canChange }: { token: string; release
             <Icon icon={ExternalLink} size={14} className="mr-1 inline-block align-[-2px]" />Try it
           </button>
         )}
-        <a className={plain} href={portalDownloadUrl(token, release.number)} rel="noreferrer">
-          <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />Download
-        </a>
+        {waitsForPayment ? (
+          <span className={`${plain} cursor-not-allowed opacity-50`} title="The download opens once the payment is made.">
+            <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />Download after payment
+          </span>
+        ) : (
+          <a className={plain} href={portalDownloadUrl(token, release.number)} rel="noreferrer">
+            <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />Download
+          </a>
+        )}
         {latest && release.decision !== "accepted" && (
           <button className={button} disabled={accept.isPending} onClick={() => accept.mutate({ number: release.number, comment: "" })}>
             Accept this release
@@ -292,6 +311,9 @@ export function PortalPage() {
   const { token = "" } = useParams();
   const project = usePortalProject(token);
   const { message } = usePortalActions(token);
+  const [params] = useSearchParams();
+  const returned = params.get("payment");
+  const returnedId = params.get("id");
 
   if (project.isLoading) return <PortalShell><p className="text-sm text-zinc-500">Loading your project…</p></PortalShell>;
   if (!project.data) {
@@ -310,6 +332,8 @@ export function PortalPage() {
   }
   const p = project.data;
   const latest = p.releases[0]?.number;
+  const back = returnedId ? p.payments.find((x) => x.id === returnedId) : undefined;
+  const confirmed = back?.status === "paid" || back?.status === "active";
 
   return (
     <PortalShell team={p.team}>
@@ -321,7 +345,14 @@ export function PortalPage() {
         {p.decline_reason && <p className="mt-1 whitespace-pre-wrap">{p.decline_reason}</p>}
       </div>
 
+      {returned === "paid" && (
+        <p role="status" className="mt-3 rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+          {confirmed ? "Thank you. Your payment arrived." : "Thank you. Your payment is being confirmed, and this page updates by itself."}
+        </p>
+      )}
+
       <div className="mt-6 space-y-6">
+        <CustomerPayments token={token} payments={p.payments ?? []} card={card} button={button} plain={plain} />
         {p.live && (
           <section className={card} aria-labelledby="live">
             <h2 id="live" className="text-lg font-semibold">Your app</h2>
@@ -354,7 +385,14 @@ export function PortalPage() {
             <h2 id="releases" className="text-lg font-semibold">Releases</h2>
             <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
               {p.releases.map((r) => (
-                <Release key={r.number} token={token} release={r} latest={r.number === latest} canChange={p.can_request_changes && r.number === latest} />
+                <Release
+                  key={r.number}
+                  token={token}
+                  release={r}
+                  latest={r.number === latest}
+                  canChange={p.can_request_changes && r.number === latest}
+                  waitsForPayment={p.delivery_waits_for_payment}
+                />
               ))}
             </ul>
           </section>

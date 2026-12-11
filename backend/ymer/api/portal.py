@@ -428,6 +428,18 @@ def require_signoff(project: FactoryProject) -> None:
         )
 
 
+def require_payment(project: FactoryProject) -> None:
+    """Approving the brief waits for payments the team said it waits for (a deposit)."""
+    from ymer.billing.service import gate_problem
+
+    customer = customer_of(db_session, project.page_id)
+    if customer is None:
+        return
+    problem = gate_problem(db_session, customer.id, "approve")
+    if problem:
+        raise Conflict(problem)
+
+
 # --- the public intake form -----------------------------------------------------------------
 
 
@@ -971,9 +983,12 @@ def customer_live_preview(secret: str):
 @public_bp.get("/portal/<secret>/releases/<int:number>/download")
 def customer_download(secret: str, number: int):
     from ymer.api.factory_deliver import _delivered_files
+    from ymer.billing.service import gate_problem
 
     customer, page, project = _project(secret, write=True)
     release = _customer_release(customer, project, number)
+    if gate_problem(db_session, customer.id, "delivery"):
+        raise Conflict("The download opens once the payment the team asked for is made.")
     folder = f"{slug(page.title)}-release-{release.number}"
     data = zip_bytes(_delivered_files(page, release), folder)
     db_session.rollback()
