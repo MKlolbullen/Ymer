@@ -130,6 +130,9 @@ MAX_READ_WORK = 200_000_000
 # the response (computed_size). A response near this size is of no use to anyone.
 MAX_COMPUTED = 20_000_000
 ITEM_SIZE = 8  # what an item of a list takes besides its text
+# A filter compares with text, a number, {"this": property} or a list of those. JSON can
+# nest thousands deep, which no filter means and which cannot be compared or written out.
+FILTER_VALUE_LEVELS = 4
 FILE_LINK = re.compile(r"^(https?|s3|gs|minio|ftp|sftp)://\S+$", re.IGNORECASE)
 
 
@@ -893,8 +896,10 @@ class Engine:
         op = flt.get("op")
         if prop is None or op not in FILTER_OPS:
             return None
-        column = self.column(prop)
         value = flt.get("value")
+        if not nested_within(value, FILTER_VALUE_LEVELS):
+            return None  # stored before values were checked: it cannot be compared
+        column = self.column(prop)
         if isinstance(value, dict) and "this" in value:
             mine = self.prop(here_db, value.get("this"))
             if mine is None:
@@ -999,6 +1004,16 @@ def computed_size(value: Any) -> int:
     if isinstance(value, dict):  # a date range
         return ITEM_SIZE * len(value) + sum(map(computed_size, value.values()))
     return 0
+
+
+def nested_within(value: Any, levels: int) -> bool:
+    """Whether lists and objects in ``value`` are nested at most ``levels`` deep."""
+    if not isinstance(value, list | dict):
+        return True
+    if levels == 0:
+        return False
+    items = value.values() if isinstance(value, dict) else value
+    return all(nested_within(item, levels - 1) for item in items)
 
 
 def _flatten(value: Any) -> list[Any]:
@@ -1308,6 +1323,8 @@ def apply_view(
         op = flt.get("op")
         if prop is None or op not in FILTER_OPS:
             continue  # filters on deleted properties are ignored
+        if not nested_within(flt.get("value"), FILTER_VALUE_LEVELS):
+            continue  # stored before values were checked: it cannot be compared
         rows = [r for r in rows if _matches(prop, r.values.get(str(prop.id)), op, flt.get("value"))]
     # Python's sort is stable: apply sorts from the least to the most significant.
     for srt in reversed(config.get("sorts") or []):

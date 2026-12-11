@@ -1,9 +1,11 @@
 """Databases: schema, values, relations, rollups, views and permissions."""
 
+import uuid
+
 import pytest
 
 from tests.factories import grant, make_page, make_user, make_workspace
-from ymer.models import DatabaseRow, Page, PageType, Role
+from ymer.models import DatabaseProperty, DatabaseRow, DatabaseView, Page, PageType, Role
 
 pytestmark = pytest.mark.db
 
@@ -583,6 +585,40 @@ def test_a_filter_value_nested_without_end_is_refused(client, team, projects, de
             url, data=ok.encode(), content_type="application/json", headers=team.owner.headers
         )
         assert resp.status_code == 201, (url, resp.get_json())
+
+
+def test_a_nested_filter_value_stored_earlier_does_not_fail_the_read(client, team, projects, db):
+    # Such values are refused now, but one stored before that is still there. It cannot
+    # be compared: a view leaves that filter out, and the rollup is empty, as it is when
+    # its filter's property has been deleted. Comparing used to overflow the stack.
+    p = projects
+    flt = {"property_id": p.t_title, "op": "equals", "value": "one"}
+    resp = client.post(
+        db_url(team, team.tasks, "/views"),
+        json={"name": "V", "type": "table", "config": {"filters": [flt]}},
+        headers=team.owner.headers,
+    )
+    view = resp.get_json()["view"]["id"]
+    config = {
+        "relation_property_id": p.reverse["id"],
+        "target_property_id": p.t_title,
+        "function": "count",
+        "filters": [flt],
+    }
+    count = add_property(client, team, p.projects, name="R", type="rollup", config=config)["id"]
+    assert [r["values"][p.t_title] for r in rows(client, team, team.tasks, view_id=view)] == ["one"]
+    assert {r["values"][count] for r in rows(client, team, p.projects)} == {1, 0}
+
+    deep: list | str = "one"
+    for _ in range(700):
+        deep = [deep]
+    stored_view = db.get(DatabaseView, uuid.UUID(view))
+    stored_view.config = {**stored_view.config, "filters": [{**flt, "value": deep}]}
+    stored_prop = db.get(DatabaseProperty, uuid.UUID(count))
+    stored_prop.config = {**stored_prop.config, "filters": [{**flt, "value": deep}]}
+    db.commit()
+    assert len(rows(client, team, team.tasks, view_id=view)) == 3
+    assert {r["values"][count] for r in rows(client, team, p.projects)} == {None}
 
 
 def test_row_search_query(client, team):

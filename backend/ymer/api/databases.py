@@ -44,6 +44,7 @@ from ymer.charts import ChartConfig, ChartError, chart_data
 from ymer.databases import (
     CONVERTIBLE_TYPES,
     FILTER_OPS,
+    FILTER_VALUE_LEVELS,
     ROLLUP_FUNCTIONS,
     STORED_TYPES,
     InvalidValue,
@@ -54,6 +55,7 @@ from ymer.databases import (
     clean_value,
     convert_value,
     names_to_members,
+    nested_within,
     next_row_position,
     properties_of,
     relation_target_id,
@@ -445,19 +447,7 @@ def _property_in(database_id: uuid.UUID | None, raw: Any, what: str) -> Database
     return prop
 
 
-# A filter compares with text, a number, {"this": property} or a list of those. JSON can
-# nest thousands deep, which no filter means and which cannot be written back out.
-FILTER_VALUE_LEVELS = 4
 TOO_NESTED = "A filter's value cannot be nested this deeply."
-
-
-def _nested_within(value: Any, levels: int) -> bool:
-    if not isinstance(value, list | dict):
-        return True
-    if levels == 0:
-        return False
-    items = value.values() if isinstance(value, dict) else value
-    return all(_nested_within(item, levels - 1) for item in items)
 
 
 def _clean_rollup_filters(
@@ -490,7 +480,7 @@ def _clean_rollup_filters(
                     'A {"this": …} filter value must be a property of this database.'
                 )
             value = {"this": str(mine.id)}
-        elif not _nested_within(value, FILTER_VALUE_LEVELS):
+        elif not nested_within(value, FILTER_VALUE_LEVELS):
             raise InvalidValue(TOO_NESTED)
         out.append({"property_id": str(prop.id), "op": op, "value": value})
     return out
@@ -822,7 +812,7 @@ class Filter(BaseModel):
     @field_validator("value")
     @classmethod
     def _not_nested_without_end(cls, value: Any) -> Any:
-        if not _nested_within(value, FILTER_VALUE_LEVELS):
+        if not nested_within(value, FILTER_VALUE_LEVELS):
             raise ValueError(TOO_NESTED)
         return value
 
