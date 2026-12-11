@@ -14,6 +14,7 @@ import type { Page } from "@/lib/types";
 import {
   budgetShare,
   canIterate,
+  costText,
   openChanges,
   plannedChanges,
   runActive,
@@ -265,6 +266,8 @@ export function BudgetLine({ page, factory: f }: { page: Page; factory: Factory 
           ) : (
             `${tokens(b.used)} tokens used, no limit`
           )}
+          {(b.reserved ?? 0) > 0 && ` · ${tokens(b.reserved ?? 0)} held by running builds`}
+          {b.usage && b.usage.calls > 0 && ` · ${costText(b.usage)}`}
         </span>
         {b.limit > 0 && (
           <span
@@ -295,6 +298,37 @@ export function BudgetLine({ page, factory: f }: { page: Page; factory: Factory 
       </div>
       {out && (
         <p className="mt-1 text-rose-600">Builds are paused until next month or until an owner raises the limit.</p>
+      )}
+      {b.usage && b.usage.models.length > 0 && (
+        <details className="mt-1">
+          <summary className="cursor-pointer">Usage by model this month</summary>
+          <table className="mt-1 text-left">
+            <thead>
+              <tr className="text-zinc-400">
+                <th className="pr-3 font-normal">Model</th>
+                <th className="pr-3 font-normal">Calls</th>
+                <th className="pr-3 font-normal">Tokens</th>
+                <th className="pr-3 font-normal">Cost</th>
+                <th className="font-normal">Price from</th>
+              </tr>
+            </thead>
+            <tbody>
+              {b.usage.models.map((m) => (
+                <tr key={`${m.provider}/${m.model}/${m.catalog_id ?? ""}`}>
+                  <td className="pr-3" title={m.versions.length ? `Answered by ${m.versions.join(", ")}` : undefined}>
+                    {m.model} <span className="text-zinc-400">({m.provider}, {m.roles.join(" and ")})</span>
+                  </td>
+                  <td className="pr-3">{m.calls}</td>
+                  <td className="pr-3">{tokens(m.tokens)}</td>
+                  <td className={`pr-3 ${m.cost_usd === null ? "text-amber-700 dark:text-amber-400" : ""}`}>
+                    {costText(m)}
+                  </td>
+                  <td>{m.price_sources.join("; ") || "no price configured"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
       )}
       {editing && (
         <form

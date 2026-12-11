@@ -27,6 +27,8 @@ the bookkeeping:
 - ``factory_previews``: live previews of server apps, short-lived and private.
 - ``factory_deploy_targets`` / ``factory_deployments``: where a factory's app is
   deployed to, and each deploy of a release there (``ymer.factory.deploy``).
+- ``ai_usage``: one row per model call of a build or a review role: its reservation
+  against the budgets, then what it actually used and cost (``ymer.factory.usage``).
 """
 
 import enum
@@ -37,6 +39,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -501,6 +504,73 @@ class FactorySideEffect(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class UsageState(enum.StrEnum):
+    RESERVED = "reserved"  # held against the budgets while the call is out
+    SETTLED = "settled"  # the call answered: actual usage recorded
+    RELEASED = "released"  # the call failed or the run ended first: nothing used
+
+
+class AiUsage(Base):
+    """One model call of a build or a review role (``ymer.factory.usage``).
+
+    Before the call it reserves tokens against the run's and the workspace's budgets
+    (``reserved``); when the model answers it is settled with what was used, which model
+    version answered and what that cost, with where the price came from. ``cost_usd`` is
+    NULL when the price is unknown: never taken as zero.
+    """
+
+    __tablename__ = "ai_usage"
+    __table_args__ = (
+        CheckConstraint("state IN ('reserved', 'settled', 'released')", name="ck_ai_usage_state"),
+        CheckConstraint("role IN ('build', 'review')", name="ck_ai_usage_role"),
+        Index("ix_ai_usage_workspace_created", "workspace_id", "created_at"),
+        Index(
+            "ix_ai_usage_open",
+            "workspace_id",
+            postgresql_where=text("state = 'reserved'"),
+        ),
+        Index("ix_ai_usage_run", "run_id"),
+        Index("ix_ai_usage_ci_run", "ci_run_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    factory_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_projects.page_id", ondelete="SET NULL")
+    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="SET NULL")
+    )
+    ci_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_ci_runs.id", ondelete="SET NULL")
+    )
+    role: Mapped[str] = mapped_column(String(12), nullable=False)
+    provider: Mapped[str] = mapped_column(String(40), nullable=False)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    # The version the provider said answered (a dated snapshot), when it said.
+    model_version: Mapped[str | None] = mapped_column(String(200))
+    catalog_id: Mapped[str | None] = mapped_column(String(40))
+    state: Mapped[str] = mapped_column(String(12), nullable=False)
+    reserved: Mapped[int] = mapped_column(Integer, nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # As counted against the budgets (Usage.weighted).
+    weighted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # False: the provider sent no usage and the counts are estimated from the request.
+    reported: Mapped[bool | None] = mapped_column(Boolean)
+    cost_usd: Mapped[float | None] = mapped_column(Float)
+    # Where the price came from (the catalog's "source"), NULL when it is unknown.
+    price_source: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class FactoryFile(Base):

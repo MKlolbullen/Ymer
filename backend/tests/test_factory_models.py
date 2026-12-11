@@ -434,6 +434,9 @@ def test_the_server_lists_its_models_without_secrets(client, team, catalog):
         "provider": "openai-compatible",
         "provider_label": "OpenAI-compatible",
         "model": "local-coder",
+        "tools": True,
+        "price": None,
+        "capabilities": ["parallel_tools", "tools"],
     }
     assert "TEST_LOCAL_KEY" not in resp.get_data(as_text=True)
     assert "127.0.0.1" not in resp.get_data(as_text=True)
@@ -444,7 +447,7 @@ def test_the_server_lists_its_models_without_secrets(client, team, catalog):
 def test_a_factory_picks_its_models(client, team, catalog):
     url = f"{team.url}/ai-models"
     data = client.get(team.url, headers=team.viewer.headers).get_json()["factory"]["ai"]
-    assert data["models"] == {"plan": None, "build": None}
+    assert data["models"] == {"default": None, "plan": None, "build": None, "review": None}
     assert data["effective"]["build"]["id"] == "default"
     assert [o["id"] for o in data["options"]] == ["default", "local", "gpt"]
 
@@ -455,7 +458,8 @@ def test_a_factory_picks_its_models(client, team, catalog):
 
     resp = client.put(url, json={"plan": "default", "build": "local"}, headers=team.editor.headers)
     ai = resp.get_json()["factory"]["ai"]
-    assert ai["models"] == {"plan": "default", "build": "local"}
+    assert ai["models"] == {"default": None, "plan": "default", "build": "local", "review": None}
+    assert ai["effective"]["review"]["same_as_build"] is True
     assert ai["effective"]["build"]["label"] == "Local coder"
 
     # The planning role now goes to the chosen model: this one only builds, so it fails.
@@ -465,7 +469,7 @@ def test_a_factory_picks_its_models(client, team, catalog):
     )
     assert client.post(f"{team.url}/brief", headers=team.editor.headers).status_code == 502
     cleared = client.put(url, json={"plan": None, "build": None}, headers=team.editor.headers)
-    assert cleared.get_json()["factory"]["ai"]["models"] == {"plan": None, "build": None}
+    assert set(cleared.get_json()["factory"]["ai"]["models"].values()) == {None}
 
 
 @pytest.mark.db

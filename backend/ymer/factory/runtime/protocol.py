@@ -1,7 +1,8 @@
 """The contracts between a build and the model driving it.
 
 A *driver* is one way of talking to a model with tools: Claude over the Messages API,
-any OpenAI-style server over Chat Completions, or the scripted demo agent. A build opens a
+any OpenAI-style server over Chat Completions, OpenAI's Responses API (the Codex models),
+or the scripted demo agent. A build opens a
 *session* (one conversation per task) from a :class:`SessionSpec` and steps it: each
 :class:`AgentTurn` carries the model's text, its :class:`ToolCall` requests and the
 :class:`Usage` it cost. The build runs the calls through the run's toolbox
@@ -95,6 +96,8 @@ class AgentTurn:
     stop_reason: str = "end_turn"  # end_turn, tool_use, max_tokens or pause_turn
     tokens: int = 0  # weighted, as counted against budgets
     usage: Usage | None = None
+    # The model version the provider says answered (e.g. a dated snapshot), when it says.
+    model_version: str | None = None
 
 
 @dataclass

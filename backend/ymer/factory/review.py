@@ -324,6 +324,7 @@ def run_role(
     max_tokens: int,
     timeout: int,
     spent: Callable[[int], None] | None = None,
+    meter: Any = None,
 ) -> RoleRun:
     """One role's conversation, to its verdict. Raises :class:`ReviewError` when it
     cannot reach one."""
@@ -338,17 +339,24 @@ def run_role(
         validate=toolbox.validate,
         system=ROLE_SYSTEM[role],
     )
-    steps = tokens = 0
+    from ymer.factory.usage import BudgetExceeded, metered_step
+
+    steps = tokens = last = 0
     nudged = False
     while steps < max_steps:
         if tokens >= max_tokens:
             raise ReviewError(f"The {role.value} used its {max_tokens:,} tokens without a verdict.")
         try:
-            turn = agent.step()
+            turn, ticket = metered_step(meter, agent, last)
+        except BudgetExceeded as exc:
+            raise ReviewError(str(exc)) from exc
         except AiError as exc:
             raise ReviewError(str(exc)) from exc
         steps += 1
         tokens += turn.tokens
+        last = turn.tokens
+        if ticket is not None:
+            meter.settle(ticket, turn)  # committed with the check run's tokens below
         if spent is not None:
             spent(turn.tokens)
         if turn.stop_reason == "pause_turn":
@@ -557,12 +565,22 @@ def review_chat(
     evidence: Evidence,
     chat: ChatProvider | None,
     settings: Any,
+    project: FactoryProject | None = None,
 ) -> ChatProvider:
-    """The model that plays the roles: YMER_FACTORY_REVIEW_MODEL, else the one the
-    latest build used (the factory's pick), else the server default."""
+    """The model that plays the roles: the factory's review pick (or its project default),
+    else YMER_FACTORY_REVIEW_MODEL, else the one the latest build used, else the server
+    default."""
+    from ymer.factory.ai_choice import chosen
     from ymer.factory.build import RunFailed, _catalog_chat, run_chat
 
     try:
+        own = chosen(project, "review") if project is not None else None
+        if own == "default":
+            if chat is None:
+                raise RunFailed("AI features are turned off on this server.")
+            return chat
+        if own:
+            return _catalog_chat(settings, own)
         named = getattr(settings, "factory_review_model", None)
         if named:
             return _catalog_chat(settings, named)
@@ -607,7 +625,7 @@ def run_review_steps(
     out: list[dict] = []
 
     try:
-        model = review_chat(session, evidence, chat, settings)
+        model = review_chat(session, evidence, chat, settings, project)
     except ReviewError as exc:
         model, problem = None, str(exc)
     for key_name in STEPS:
@@ -645,6 +663,21 @@ def run_review_steps(
                 # Each turn is progress: it keeps the lease alive and checks the fence.
                 session.commit()
 
+            from ymer.factory.usage import Meter
+
+            meter = (
+                Meter(
+                    session,
+                    settings,
+                    workspace.id,
+                    model,
+                    "review",
+                    factory_id=project.page_id,
+                    ci_run_id=ci.id,
+                )
+                if workspace is not None
+                else None
+            )
             try:
                 done = run_role(
                     model,
@@ -661,6 +694,7 @@ def run_review_steps(
                     ),
                     timeout=settings.factory_command_timeout,
                     spent=spend,
+                    meter=meter,
                 )
             except ReviewError as exc:
                 result = step(
@@ -695,6 +729,9 @@ def run_review_steps(
         out.append(result)
         if on_step is not None:
             on_step(result)
+    from ymer.factory.usage import release_open
+
+    release_open(session, ci_run_id=ci.id)
     return out
 
 

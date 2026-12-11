@@ -141,12 +141,13 @@ def build_services(settings: Settings) -> AiServices:
 
 
 def init_ai(app: Flask, settings: Settings) -> None:
-    from ymer.ai.catalog import CatalogError, parse_catalog
+    from ymer.ai.catalog import CatalogError, default_price, parse_catalog
     from ymer.factory.mcp import ConnectorError, parse_connectors
     from ymer.factory.skills import SkillError, skills_for
 
     try:
         parse_catalog(settings.ai_models)  # a bad list stops the server now, not a build
+        default_price(settings)
         parse_connectors(settings.mcp_servers)
         skills_for(settings)
     except (CatalogError, ConnectorError, SkillError) as exc:
