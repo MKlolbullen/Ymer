@@ -63,6 +63,9 @@ def set_settings(app, **changes):
 # --- a stand-in for the providers' HTTP APIs -----------------------------------------------------
 
 
+UNSET = object()
+
+
 class FakeApi:
     """Answers Stripe- and Paddle-shaped calls and remembers each request."""
 
@@ -76,6 +79,8 @@ class FakeApi:
         self.refuse_lookup: int | None = None
         # What became of the PaymentIntent's payment on that invoice: paid, open, canceled.
         self.invoice_payment_status = "paid"
+        # Set to any JSON to answer that lookup with it instead (a list, a string, null).
+        self.lookup_answer = UNSET
         # Set to an unset threading.Event to keep that lookup waiting until it is set.
         self.hold_lookup: threading.Event | None = None
         api = self
@@ -132,6 +137,8 @@ class FakeApi:
                 self.hold_lookup.wait(3)
             if self.refuse_lookup:
                 return self.refuse_lookup, {"error": {"message": "Not now."}}
+            if self.lookup_answer is not UNSET:
+                return 200, self.lookup_answer
             intent = dict(parse_qsl(path.split("?", 1)[1])).get("payment[payment_intent]", "")
             found = [
                 {
@@ -1374,7 +1381,16 @@ def test_a_refund_comes_again_when_stripe_cannot_be_asked(client, shop, api):
     db_session.expire_all()
     assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
 
+    # An answer that is not what Stripe sends (a proxy in between, say) is no answer.
     api.refuse_lookup = None
+    for odd in ([], "busy", None, {"object": "list"}, {"data": None}, {"data": {}}):
+        api.lookup_answer = odd
+        assert _stripe(client, "charge.refunded", charge, "evt_ref").status_code == 503, odd
+        db_session.expire_all()
+        assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+    assert db_session.query(BillingPayment).one().refunded_amount == 0
+
+    api.lookup_answer = UNSET
     resp = _stripe(client, "charge.refunded", charge, "evt_ref")
     assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
     db_session.expire_all()

@@ -276,7 +276,12 @@ def call(
         try:
             with opener.open(req, timeout=timeout) as response:
                 raw = response.read()
-                return json.loads(raw) if raw else {}
+                answer = json.loads(raw) if raw else {}
+                if not isinstance(answer, dict):
+                    # Both providers answer with an object. A list, a string or null (from
+                    # a proxy in between, say) is no more an answer than broken JSON.
+                    raise ValueError("not a JSON object")
+                return answer
         except urllib.error.HTTPError as exc:
             try:
                 detail = json.loads(exc.read() or b"{}")
