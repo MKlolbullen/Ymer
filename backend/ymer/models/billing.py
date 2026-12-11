@@ -101,6 +101,8 @@ class PaymentRequest(TimestampMixin, Base):
     payment_id: Mapped[str | None] = mapped_column(String(255))
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     canceled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Who ended a canceled request: "team" (withdrawn or stopped) or "provider".
+    ended_by: Mapped[str | None] = mapped_column(String(20))
     # A subscription told to stop: it runs until the end of the period paid for.
     cancel_at_period_end: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"

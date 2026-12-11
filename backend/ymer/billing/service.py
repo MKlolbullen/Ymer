@@ -13,7 +13,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -46,6 +46,15 @@ from ymer.models import (
 )
 
 log = logging.getLogger(__name__)
+
+
+class RetryLater(Exception):
+    """The event cannot be applied yet (a refund ahead of its payment). Nothing of it is
+    kept, and the webhook answers so the provider delivers it again later."""
+
+
+# session.info key: deployments a cleared delivery gate queued, started after commit.
+DEPLOYS_KEY = "ymer_billing_deploys"
 
 # A checkout page is offered again for this long; Stripe's sessions last 24 hours.
 CHECKOUT_REUSE = timedelta(hours=23)
@@ -174,7 +183,11 @@ def _urls(settings: Settings, request: PaymentRequest) -> dict[str, str]:
 def start_checkout(
     session: Session, request: PaymentRequest, customer: CustomerProject, settings: Settings
 ) -> str:
-    """A checkout page for the customer: the one opened recently, or a new one."""
+    """A checkout page for the customer: the one opened recently, or a new one.
+
+    The request row stays locked until the caller commits, so two clicks at once share
+    one checkout instead of opening two that could both be paid."""
+    session.refresh(request, with_for_update=True)
     if request.status != PaymentStatus.OPEN.value:
         raise BillingError("This payment is not open.")
     if (
@@ -185,11 +198,9 @@ def start_checkout(
         return request.checkout_url
     provider = get_provider(request.provider, settings)
     if request.checkout_id:
-        # Close the old page so one customer cannot pay the same request twice.
-        try:
-            provider.expire_checkout(request.checkout_id)
-        except BillingError:
-            log.info("Could not expire old checkout %s", request.checkout_id)
+        # Close the old page first, so the same request can never be paid twice. If it
+        # cannot be closed (or was just paid), no new page is opened.
+        provider.expire_checkout(request.checkout_id)
     checkout = provider.create_checkout(request, email=customer.email, **_urls(settings, request))
     request.checkout_id = checkout.id
     request.checkout_url = checkout.url
@@ -210,14 +221,14 @@ def manage_link(request: PaymentRequest, settings: Settings) -> str:
 def cancel_request(session: Session, request: PaymentRequest, settings: Settings) -> str:
     """Withdraw an open request, or stop a subscription at the end of its period.
     Answers what happened: withdrawn, ending or ended."""
+    session.refresh(request, with_for_update=True)
     if request.status == PaymentStatus.OPEN.value:
         if request.checkout_id:
-            try:
-                get_provider(request.provider, settings).expire_checkout(request.checkout_id)
-            except BillingError:
-                log.info("Could not expire checkout %s", request.checkout_id)
+            # Withdrawn only once its payment page is closed, so it cannot be paid later.
+            get_provider(request.provider, settings).expire_checkout(request.checkout_id)
         request.status = PaymentStatus.CANCELED.value
         request.canceled_at = _now()
+        request.ended_by = "team"
         request.checkout_url = None
         return "withdrawn"
     if request.kind == PaymentKind.RECURRING.value and request.status in (
@@ -232,6 +243,7 @@ def cancel_request(session: Session, request: PaymentRequest, settings: Settings
         if immediate:
             request.status = PaymentStatus.CANCELED.value
             request.canceled_at = _now()
+            request.ended_by = "team"
             return "ended"
         request.cancel_at_period_end = True
         if ends:
@@ -313,6 +325,7 @@ def apply_event(
         return "ignored"
     record.request_id = request.id
     _remember_ids(request, event)
+    waited = bool(blockers(session, request.customer_id, "delivery"))
     handler = {
         PAID: _paid,
         PAYMENT_FAILED: _failed,
@@ -322,6 +335,8 @@ def apply_event(
     }[event.action]
     changed = handler(session, request, event, settings)
     record.outcome = "applied" if changed else "ignored"
+    if changed and waited and not blockers(session, request.customer_id, "delivery"):
+        _resume_delivery(session, request, settings)
     return record.outcome
 
 
@@ -341,20 +356,28 @@ def _paid(session: Session, request: PaymentRequest, event: ProviderEvent, setti
     from ymer.portal_mail import notify_customer, notify_team
 
     payment_id = event.payment_id or event.checkout_id
+    amount = event.amount if event.amount is not None else request.amount
+    currency = (event.currency or request.currency).lower()[:3]
     if payment_id and _payment_row(session, request.provider, [payment_id]) is None:
-        session.add(
-            BillingPayment(
-                workspace_id=request.workspace_id,
-                request_id=request.id,
-                provider=request.provider,
-                provider_payment_id=payment_id[:255],
-                amount=event.amount if event.amount is not None else request.amount,
-                currency=(event.currency or request.currency).lower()[:3],
-                status=BillingPaymentStatus.SUCCEEDED.value,
-                created_at=_now(),
-            )
-        )
-        session.flush()
+        try:
+            # Two event types for one payment can arrive at once (Stripe's
+            # checkout.session.completed and invoice.paid): the unique key settles it.
+            with session.begin_nested():
+                session.add(
+                    BillingPayment(
+                        workspace_id=request.workspace_id,
+                        request_id=request.id,
+                        provider=request.provider,
+                        provider_payment_id=payment_id[:255],
+                        amount=amount,
+                        currency=currency,
+                        status=BillingPaymentStatus.SUCCEEDED.value,
+                        created_at=_now(),
+                    )
+                )
+                session.flush()
+        except IntegrityError:
+            log.info("Payment %s was recorded by another delivery", payment_id)
     first = request.paid_at is None
     if first:
         request.paid_at = _now()
@@ -364,12 +387,15 @@ def _paid(session: Session, request: PaymentRequest, event: ProviderEvent, setti
     if request.kind == PaymentKind.ONE_TIME.value:
         if request.status in (PaymentStatus.OPEN.value, PaymentStatus.CANCELED.value):
             request.status = PaymentStatus.PAID.value
-    elif first or request.status != PaymentStatus.CANCELED.value:
-        # A renewal, or a first payment (even of a request withdrawn while the customer
-        # was paying: the subscription now runs, and the team sees it).
+    elif request.status != PaymentStatus.CANCELED.value:
         request.status = PaymentStatus.ACTIVE.value
-        if first:
-            request.canceled_at = None
+    elif first and request.ended_by != "provider":
+        # A first payment of a request withdrawn while the customer was paying: the
+        # subscription now runs, and the team sees it. One the provider already ended
+        # stays ended; the payment is still counted.
+        request.status = PaymentStatus.ACTIVE.value
+        request.canceled_at = None
+        request.ended_by = None
     if event.period_end:
         request.current_period_end = event.period_end
     elif first and request.kind == PaymentKind.RECURRING.value and request.provider == "fake":
@@ -379,7 +405,8 @@ def _paid(session: Session, request: PaymentRequest, event: ProviderEvent, setti
     if first:
         customer = _customer(session, request)
         if customer is not None:
-            text = f"{request.title}: {describe_amount(request)}"
+            # What was collected (with tax, say), not only what was asked for.
+            text = f"{request.title}: {format_amount(amount, currency)}"
             add_event(
                 session,
                 customer,
@@ -400,6 +427,9 @@ def _paid(session: Session, request: PaymentRequest, event: ProviderEvent, setti
 def _failed(session: Session, request: PaymentRequest, event: ProviderEvent, settings) -> bool:
     from ymer.portal_mail import notify_team
 
+    row = _payment_row(session, request.provider, [event.payment_id or ""])
+    if row is not None:
+        return False  # a failed attempt of an invoice that was paid after all
     request.last_error = (event.error or "A payment did not go through.")[:500]
     if request.status == PaymentStatus.ACTIVE.value:
         request.status = PaymentStatus.PAST_DUE.value
@@ -436,7 +466,9 @@ def _subscription(
         request.cancel_at_period_end = event.cancel_at_period_end
     before = request.status
     if event.status == "active":
-        if before != PaymentStatus.CANCELED.value or request.paid_at is None:
+        # Running counts once money came in (the payment event does that); a
+        # subscription the provider already ended is not revived by an old event.
+        if request.paid_at is not None and before != PaymentStatus.CANCELED.value:
             request.status = PaymentStatus.ACTIVE.value
             request.last_error = None
     elif event.status == "past_due":
@@ -446,6 +478,7 @@ def _subscription(
         request.status = PaymentStatus.CANCELED.value
         request.canceled_at = _now()
         request.cancel_at_period_end = False
+        request.ended_by = "provider"
         customer = _customer(session, request)
         if customer is not None and before in (
             PaymentStatus.ACTIVE.value,
@@ -460,9 +493,11 @@ def _subscription(
 def _refund(session: Session, request: PaymentRequest, event: ProviderEvent, settings) -> bool:
     row = _payment_row(session, request.provider, [event.payment_id or "", *event.payment_aliases])
     if row is None:
-        return False
+        # A refund ahead of its payment: applied once the payment is known.
+        raise RetryLater(f"refund {event.id} waits for its payment")
     if event.refunded_total is not None:
-        row.refunded_amount = min(event.refunded_total, row.amount)
+        # Stripe's total is cumulative; an older event never lowers it.
+        row.refunded_amount = max(row.refunded_amount, min(event.refunded_total, row.amount))
     elif event.refunded_delta:
         row.refunded_amount = min(row.refunded_amount + event.refunded_delta, row.amount)
     if row.refunded_amount >= row.amount:
@@ -480,6 +515,9 @@ def _refund(session: Session, request: PaymentRequest, event: ProviderEvent, set
 def _blocks(request: PaymentRequest) -> bool:
     if request.status in (PaymentStatus.OPEN.value, PaymentStatus.PAST_DUE.value):
         return True
+    if request.status in SETTLED and request.paid_at is None:
+        return True  # running, says the provider, but no money came in yet
+
     if request.status == PaymentStatus.REFUNDED.value:
         return True
     # A subscription that ran and then ended (not one withdrawn before it was paid).
@@ -506,7 +544,9 @@ def gate_problem(session: Session, customer_id: uuid.UUID, step: str) -> str | N
 # --- JSON ---------------------------------------------------------------------------------------
 
 
-def request_json(session: Session, request: PaymentRequest, *, for_team: bool) -> dict:
+def request_json(
+    session: Session, request: PaymentRequest, *, for_team: bool, history: bool = True
+) -> dict:
     out = {
         "id": str(request.id),
         "title": request.title,
@@ -544,6 +584,7 @@ def request_json(session: Session, request: PaymentRequest, *, for_team: bool) -
             "subscription": request.subscription_id,
             "payment": request.payment_id,
         }
+    if for_team and history:
         out["payments"] = [
             {
                 "amount": p.amount,
@@ -598,8 +639,7 @@ def summary(session: Session, workspace_id: uuid.UUID) -> dict:
             PaymentStatus.PAST_DUE.value
         }:
             b["monthly"] += request.amount if request.interval == "month" else request.amount // 12
-        data = request_json(session, request, for_team=True)
-        data.pop("payments")
+        data = request_json(session, request, for_team=True, history=False)
         data["customer"] = customer.name
         data["company"] = customer.company
         data["project"] = page.title
@@ -609,3 +649,88 @@ def summary(session: Session, workspace_id: uuid.UUID) -> dict:
         "totals": [{"currency": c, **v} for c, v in sorted(totals.items())],
         "requests": requests,
     }
+
+
+# --- after a payment clears the way -------------------------------------------------------------
+
+
+def _resume_delivery(session: Session, request: PaymentRequest, settings: Settings) -> None:
+    """The customer accepted a release while delivery waited for this payment: deploy it
+    now, as acceptance would have, when the team turned automatic deploys on."""
+    from ymer.factory import deploy
+    from ymer.models import CustomerEvent, FactoryRelease
+
+    customer = _customer(session, request)
+    if customer is None:
+        return
+    number = session.scalar(
+        select(CustomerEvent.release_number)
+        .where(
+            CustomerEvent.project_id == customer.id,
+            CustomerEvent.kind == CustomerEventKind.RELEASE_ACCEPTED.value,
+            CustomerEvent.release_number.is_not(None),
+        )
+        .order_by(CustomerEvent.created_at.desc())
+        .limit(1)
+    )
+    if number is None:
+        return
+    release = session.scalar(
+        select(FactoryRelease).where(
+            FactoryRelease.factory_id == customer.factory_id, FactoryRelease.number == number
+        )
+    )
+    target = deploy.target_for(session, customer.factory_id)
+    if release is None or target is None or not target.auto_on_accept:
+        return
+    try:
+        row, queued = deploy.request_deploy(
+            session, release, target, settings, customer_id=customer.id, only_if_newer=True
+        )
+    except deploy.DeployError as exc:
+        audit.record(
+            "factory.deploy_skipped",
+            workspace_id=customer.workspace_id,
+            target=("page", customer.factory_id),
+            details={"release": release.number, "reason": str(exc)[:300]},
+        )
+        return
+    if not queued or row is None:
+        return
+    audit.record(
+        "factory.deploy",
+        workspace_id=customer.workspace_id,
+        target=("page", customer.factory_id),
+        details={"release": release.number, "kind": row.kind, "by": "payment"},
+    )
+    session.info.setdefault(DEPLOYS_KEY, []).append(row.id)
+
+
+def running_subscriptions(
+    session: Session, *, page_ids=None, workspace_id: uuid.UUID | None = None
+) -> int:
+    """Subscriptions that will bill customers of these factories (pages, or a whole
+    workspace) again. Deleting them would lose the only handle to stop them."""
+    query = (
+        select(func.count())
+        .select_from(PaymentRequest)
+        .join(CustomerProject, CustomerProject.id == PaymentRequest.customer_id)
+        .where(
+            PaymentRequest.kind == PaymentKind.RECURRING.value,
+            PaymentRequest.subscription_id.is_not(None),
+            # One told to stop at the end of its period ends by itself.
+            PaymentRequest.cancel_at_period_end.is_(False),
+            PaymentRequest.status.in_(
+                (
+                    PaymentStatus.OPEN.value,
+                    PaymentStatus.ACTIVE.value,
+                    PaymentStatus.PAST_DUE.value,
+                )
+            ),
+        )
+    )
+    if page_ids is not None:
+        query = query.where(CustomerProject.factory_id.in_(list(page_ids)))
+    if workspace_id is not None:
+        query = query.where(PaymentRequest.workspace_id == workspace_id)
+    return session.scalar(query) or 0

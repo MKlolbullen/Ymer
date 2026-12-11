@@ -46,9 +46,10 @@ from ymer.api.workspaces import scope_for
 from ymer.app import settings_for
 from ymer.auth import current_user, login_required
 from ymer.billing import BillingError, WebhookError, service
-from ymer.billing.base import PAID, PAYMENT_FAILED, ProviderEvent, parse_amount
+from ymer.billing.base import PAID, PAYMENT_FAILED, ProviderEvent, check_currency, parse_amount
 from ymer.db import db_session
 from ymer.models import (
+    CustomerStatus,
     IntakePortal,
     PaymentGate,
     PaymentKind,
@@ -114,10 +115,9 @@ class BillingSettingsBody(BaseModel):
     def _currency(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        value = value.strip().lower()
-        if value and (len(value) != 3 or not value.isalpha()):
-            raise ValueError("Use a 3-letter currency code, e.g. USD or EUR.")
-        return value
+        value = value.strip()
+        # The same rules as a payment request, so the default can always be used.
+        return check_currency(value) if value else ""
 
 
 @workspace_bp.put("/billing")
@@ -158,6 +158,10 @@ def update_billing(workspace_id: uuid.UUID):
 # --- one customer's payments, for the team -------------------------------------------------
 
 
+def _is_taken_on(customer) -> bool:
+    return customer.status in (CustomerStatus.ACTIVE.value, CustomerStatus.CLOSED.value)
+
+
 def _team_payments(customer) -> list[dict]:
     return service.customer_payments(db_session, customer, for_team=True)
 
@@ -170,6 +174,7 @@ def list_payments(workspace_id: uuid.UUID, page_id: uuid.UUID):
     data = {
         "payments": _team_payments(customer),
         "can_request": scope.is_owner,
+        "taken_on": _is_taken_on(customer),
         "providers": billing.describe(settings),
         "provider": service.workspace_provider(db_session, workspace_id, settings),
         "currency": service.workspace_currency(db_session, workspace_id, settings),
@@ -196,6 +201,9 @@ def request_payment(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope, page, _project_row, customer = _customer(workspace_id, page_id, Role.VIEWER)
     if not scope.is_owner:
         raise Conflict("Only the workspace's owners ask customers for payments.")
+    if not _is_taken_on(customer):
+        # The customer sees and pays payments once the team has taken the request on.
+        raise Conflict("Take this customer's request on before asking them for a payment.")
     body = parse_body(PaymentBody)
     settings = _settings()
     provider = body.provider or service.workspace_provider(db_session, workspace_id, settings)
@@ -209,10 +217,8 @@ def request_payment(workspace_id: uuid.UUID, page_id: uuid.UUID):
     if not title:
         raise BadRequest("Give the payment a name the customer understands.")
     currency = body.currency or service.workspace_currency(db_session, workspace_id, settings)
-    currency = currency.lower()
-    if not currency.isalpha():
-        raise BadRequest("Use a 3-letter currency code, e.g. USD or EUR.")
     try:
+        currency = check_currency(currency)
         amount = parse_amount(body.amount, currency)
     except ValueError as exc:
         raise BadRequest(str(exc)) from exc
@@ -343,19 +349,33 @@ def webhook(provider: str):
     try:
         outcome = service.apply_event(db_session, provider, event, settings)
         db_session.commit()
+    except service.RetryLater as exc:
+        db_session.rollback()
+        current_app.logger.info("Deferred %s event %s: %s", provider, event.id, exc)
+        # Not kept: the provider delivers it again later, when it can be applied.
+        return _no_cache({"received": False, "retry": True}, 503)
     except Exception:
         db_session.rollback()
         current_app.logger.exception("Could not apply %s event %s", provider, event.id)
         # A 5xx makes the provider deliver it again later.
         raise
+    _start_deploys()
     return _no_cache({"received": True, "outcome": outcome})
+
+
+def _start_deploys() -> None:
+    """Deploys that a payment let through (``service._resume_delivery``), after commit."""
+    from ymer.api.factory_deploy import start_deploy
+
+    for deployment_id in db_session.info.pop(service.DEPLOYS_KEY, []):
+        start_deploy(deployment_id)
 
 
 @public_bp.get("/billing/paddle/<uuid:request_id>")
 def paddle_page(request_id: uuid.UUID):
     """What the Paddle checkout page needs. The client token is public by design."""
     settings = _settings()
-    if "paddle" not in billing.configured(settings):
+    if "paddle" not in billing.available(settings):
         raise NotFound("Paddle is not set up here.")
     db_session.rollback()
     return _no_cache(
@@ -414,13 +434,17 @@ def fake_checkout_answer(checkout_id: str, choice: str):
         raise NotFound()
     ratelimit.hit("portal", ratelimit.client_ip(), _settings().rate_limit_portal, 60, "Slow down.")
     row = _fake_request(checkout_id)
+    if row.status != PaymentStatus.OPEN.value or row.checkout_id != checkout_id:
+        # Like a real checkout: a page that was paid, withdrawn or replaced is closed.
+        raise Conflict("This test checkout is closed.")
     event = ProviderEvent(
         id=f"fake_evt_{uuid.uuid4().hex}",
         type=f"fake.checkout.{choice}",
         action=PAID if choice == "pay" else PAYMENT_FAILED,
         request_id=str(row.id),
         checkout_id=checkout_id,
-        payment_id=f"fake_pay_{uuid.uuid4().hex}" if choice == "pay" else None,
+        # One payment per checkout, so a double submit counts once.
+        payment_id=f"fake_pay_{checkout_id}" if choice == "pay" else None,
         customer_id=f"fake_cus_{row.customer_id.hex[:12]}",
         subscription_id=f"fake_sub_{row.id.hex[:12]}" if row.kind == "recurring" else None,
         amount=row.amount,
@@ -430,4 +454,5 @@ def fake_checkout_answer(checkout_id: str, choice: str):
     service.apply_event(db_session, "fake", event, _settings())
     result = "paid" if choice == "pay" else "canceled"
     db_session.commit()
+    _start_deploys()
     return redirect(mail.absolute(_settings(), f"/portal/return?payment={row.id}&result={result}"))

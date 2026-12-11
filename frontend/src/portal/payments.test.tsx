@@ -41,6 +41,9 @@ describe("payments", () => {
   it("shows amounts in their currency's smallest unit", () => {
     expect(money(125050, "usd")).toMatch(/1,?250\.50/);
     expect(money(5000, "jpy")).toMatch(/5,?000/);
+    // ISK is stored in hundredths, like the server does, though shown whole.
+    expect(money(10000, "isk")).toMatch(/100/);
+    expect(money(10000, "isk")).not.toMatch(/10,?000/);
   });
 
   it("names payment events from the reader's side", () => {

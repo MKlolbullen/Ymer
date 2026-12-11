@@ -22,13 +22,14 @@ from ymer.billing import paddle as paddle_mod
 from ymer.billing import stripe as stripe_mod
 from ymer.billing.base import WebhookError, format_amount, parse_amount
 from ymer.db import db_session
-from ymer.factory.runner import work_once
+from ymer.factory.runner import work_deploys_once, work_once
 from ymer.models import (
     AuditEvent,
     BillingEvent,
     BillingPayment,
     CustomerEvent,
     CustomerProject,
+    FactoryDeployment,
     PaymentRequest,
     Role,
 )
@@ -64,6 +65,8 @@ class FakeApi:
 
     def __init__(self):
         self.calls: list[SimpleNamespace] = []
+        # Set to "open" or "complete"/"completed" to make closing a checkout fail.
+        self.refuse_close: str | None = None
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -91,7 +94,7 @@ class FakeApi:
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_GET = do_POST = do_DELETE = _answer
+            do_GET = do_POST = do_PATCH = do_DELETE = _answer
 
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -103,7 +106,11 @@ class FakeApi:
         if path == "/v1/checkout/sessions":
             return 200, {"id": f"cs_test_{n}", "url": f"https://checkout.stripe.com/c/pay/cs_{n}"}
         if path.startswith("/v1/checkout/sessions/") and path.endswith("/expire"):
+            if self.refuse_close:
+                return 400, {"error": {"message": "This Checkout Session is not open."}}
             return 200, {"id": path.split("/")[4], "status": "expired"}
+        if path.startswith("/v1/checkout/sessions/") and method == "GET":
+            return 200, {"id": path.split("/")[4], "status": self.refuse_close or "expired"}
         if path == "/v1/billing_portal/sessions":
             return 200, {"url": "https://billing.stripe.com/p/session/test"}
         if path.startswith("/v1/subscriptions/"):
@@ -118,6 +125,12 @@ class FakeApi:
             return 201, {
                 "data": {"id": txn, "checkout": {"url": f"{body['checkout']['url']}?_ptxn={txn}"}}
             }
+        if path.startswith("/transactions/") and method == "PATCH":
+            if self.refuse_close:
+                return 400, {"error": {"detail": "Transaction cannot be canceled."}}
+            return 200, {"data": {"id": path.split("/")[2], "status": body["status"]}}
+        if path.startswith("/transactions/") and method == "GET":
+            return 200, {"data": {"id": path.split("/")[2], "status": self.refuse_close}}
         if path.endswith("/portal-sessions"):
             return 201, {
                 "data": {"urls": {"general": {"overview": "https://customer-portal.paddle.com/x"}}}
@@ -236,7 +249,20 @@ def test_amounts_are_read_as_people_write_them(text, currency, minor):
 
 @pytest.mark.parametrize(
     ("text", "currency"),
-    [("0", "usd"), ("-5", "usd"), ("1.234", "usd"), ("12.5", "jpy"), ("abc", "usd"), ("1", "kwd")],
+    [
+        ("0", "usd"),
+        ("-5", "usd"),
+        ("1.234", "usd"),
+        ("12.5", "jpy"),
+        ("abc", "usd"),
+        ("1", "kwd"),
+        ("Infinity", "usd"),
+        ("sNaN", "usd"),
+        ("1e200000", "usd"),
+        ("1.0000000000000000000000000001", "usd"),
+        ("1000000", "usd"),
+        ("5", "us1"),
+    ],
 )
 def test_bad_amounts_are_refused(text, currency):
     with pytest.raises(ValueError):
@@ -249,7 +275,19 @@ def test_amounts_are_shown_in_their_currency():
 
 
 def test_providers_come_from_the_keys_that_are_set(app):
-    settings = app.extensions["ymer_settings"]
+    # From a known baseline, whatever a developer's own environment sets.
+    settings = app.extensions["ymer_settings"].model_copy(
+        update={
+            "billing_provider": "auto",
+            "env": "development",
+            "stripe_secret_key": None,
+            "stripe_webhook_secret": None,
+            "paddle_api_key": None,
+            "paddle_webhook_secret": None,
+            "paddle_client_token": None,
+            "paddle_environment": "sandbox",
+        }
+    )
     assert billing.configured(settings) == []
     assert billing.default_provider(settings) is None
 
@@ -267,7 +305,11 @@ def test_providers_come_from_the_keys_that_are_set(app):
     paddle_first = both.model_copy(update={"billing_provider": "paddle"})
     assert billing.default_provider(paddle_first) == "paddle"
     assert [p["test_mode"] for p in billing.describe(both)] == [True, True]
-    assert billing.configured(both.model_copy(update={"billing_provider": "off"})) == []
+    off = both.model_copy(update={"billing_provider": "off"})
+    # Off stops new requests; payments asked for earlier still reach their provider.
+    assert billing.configured(off) == [] and billing.default_provider(off) is None
+    assert billing.available(off) == ["stripe", "paddle"]
+    assert billing.get_provider("paddle", off) is not None
 
     # Paddle needs its client token too; a missing key is reported, not guessed around.
     half = settings.model_copy(update={"billing_provider": "paddle", "paddle_api_key": "k"})
@@ -705,15 +747,233 @@ def test_payments_off_without_keys(app, client, shop):
     assert client.post("/api/billing/webhooks/stripe", data=b"{}").status_code == 404
 
 
+def _second_customer(client, shop):
+    form = client.get(f"{shop.base}/intake-portal", headers=shop.owner.headers).get_json()
+    path = client.post(
+        "/api" + form["portal"]["path"], json={**IDEA, "email": "other@example.com"}
+    ).get_json()["path"]
+    row = db_session.query(CustomerProject).filter_by(email="other@example.com").one()
+    factory = f"{shop.base}/factories/{row.factory_id}"
+    return SimpleNamespace(portal="/api" + path, factory=factory)
+
+
 def test_customers_only_reach_their_own_payments(client, shop):
     made = _ask(client, shop)
-    other = client.post(
-        "/api"
-        + client.get(f"{shop.base}/intake-portal", headers=shop.owner.headers).get_json()["portal"][
-            "path"
-        ],
-        json={**IDEA, "email": "other@example.com"},
-    ).get_json()["path"]
-    resp = client.post(f"/api{other}/payments/{made['id']}/checkout")
-    assert resp.status_code in (404, 409)  # not theirs (or not taken on yet)
+    other = _second_customer(client, shop)
+    # Not taken on yet: no payment can be asked of them.
+    resp = client.post(
+        f"{other.factory}/customer/payments",
+        json={"title": "Deposit", "amount": "10"},
+        headers=shop.owner.headers,
+    )
+    assert resp.status_code == 409
+    client.post(f"{other.factory}/customer/accept", headers=shop.editor.headers)
+    theirs = client.post(
+        f"{other.factory}/customer/payments",
+        json={"title": "Deposit", "amount": "10"},
+        headers=shop.owner.headers,
+    ).get_json()["payments"][0]
+    assert client.post(f"{other.portal}/payments/{theirs['id']}/checkout").status_code == 200
+    # The first customer's payment is not theirs to open.
+    resp = client.post(f"{other.portal}/payments/{made['id']}/checkout")
+    assert resp.status_code == 404
+    assert client.post(f"{other.portal}/payments/{made['id']}/manage").status_code == 404
     assert db_session.query(CustomerEvent).filter_by(kind="payment_received").count() == 0
+
+
+# --- review follow-ups: closing checkouts, order of events, refunds, deletes ----------------------
+
+
+def test_withdrawing_closes_the_payment_page_at_the_provider(client, shop, api):
+    made = _ask(client, shop, provider="paddle")
+    client.post(f"{shop.portal}/payments/{made['id']}/checkout")
+    txn = db_session.get(PaymentRequest, made["id"]).checkout_id
+
+    # Paddle cannot cancel it (it was paid a moment ago): nothing is withdrawn.
+    api.refuse_close = "completed"
+    resp = client.post(f"{shop.payments}/{made['id']}/cancel", headers=shop.owner.headers)
+    assert resp.status_code == 409 and "just paid" in resp.get_json()["message"]
+    db_session.expire_all()
+    assert db_session.get(PaymentRequest, made["id"]).status == "open"
+
+    api.refuse_close = None
+    resp = client.post(f"{shop.payments}/{made['id']}/cancel", headers=shop.owner.headers)
+    assert resp.get_json()["outcome"] == "withdrawn"
+    patch = [c for c in api.calls if c.method == "PATCH"][-1]
+    assert patch.path == f"/transactions/{txn}" and patch.body == {"status": "canceled"}
+
+    # A Stripe session that already expired by itself is fine to replace.
+    made = _ask(client, shop, title="Second")
+    client.post(f"{shop.portal}/payments/{made['id']}/checkout")
+    row = db_session.get(PaymentRequest, made["id"])
+    row.checkout_created_at = row.checkout_created_at.replace(year=2020)
+    db_session.commit()
+    api.refuse_close = "expired"
+    url = client.post(f"{shop.portal}/payments/{made['id']}/checkout").get_json()["url"]
+    assert url.startswith("https://checkout.stripe.com/")
+    assert len([c for c in api.calls if c.path == "/v1/checkout/sessions"]) == 2
+    # One still open that Stripe would not expire: no second page is opened.
+    row = db_session.get(PaymentRequest, made["id"])
+    row.checkout_created_at = row.checkout_created_at.replace(year=2020)
+    db_session.commit()
+    api.refuse_close = "open"
+    assert client.post(f"{shop.portal}/payments/{made['id']}/checkout").status_code == 409
+    assert len([c for c in api.calls if c.path == "/v1/checkout/sessions"]) == 2
+
+
+def _stripe_subscription(client, shop):
+    made = _ask(client, shop, title="Hosting", amount="49", kind="recurring", interval="month")
+    meta = {"payment_request_id": made["id"]}
+    sub = {"id": "sub_9", "customer": "cus_9", "status": "active", "metadata": meta}
+    invoice = {
+        "id": "in_9",
+        "customer": "cus_9",
+        "amount_paid": 4900,
+        "currency": "usd",
+        "parent": {"subscription_details": {"subscription": "sub_9", "metadata": meta}},
+    }
+    return made, sub, invoice
+
+
+def test_a_subscription_counts_as_paid_only_once_money_came_in(client, shop):
+    made, sub, invoice = _stripe_subscription(client, shop)
+    row = db_session.get(PaymentRequest, made["id"])
+    row.gate = "delivery"
+    db_session.commit()
+    _stripe(client, "customer.subscription.created", sub, "evt_a")
+    db_session.expire_all()
+    row = db_session.get(PaymentRequest, made["id"])
+    assert row.status == "open" and row.subscription_id == "sub_9"
+    assert client.get(shop.portal).get_json()["project"]["delivery_waits_for_payment"]
+
+    # A failed attempt of an invoice that was then paid does not undo the payment.
+    _stripe(client, "invoice.paid", invoice, "evt_b")
+    _stripe(client, "invoice.payment_failed", invoice, "evt_c")
+    db_session.expire_all()
+    row = db_session.get(PaymentRequest, made["id"])
+    assert row.status == "active" and row.last_error is None
+    assert not client.get(shop.portal).get_json()["project"]["delivery_waits_for_payment"]
+
+
+def test_a_subscription_the_provider_ended_stays_ended(client, shop, outbox):
+    made, sub, invoice = _stripe_subscription(client, shop)
+    _stripe(client, "customer.subscription.deleted", {**sub, "status": "canceled"}, "evt_a")
+    _stripe(client, "invoice.paid", invoice, "evt_b")  # its first payment, late
+    _stripe(client, "customer.subscription.updated", sub, "evt_c")  # an old update, late
+    db_session.expire_all()
+    row = db_session.get(PaymentRequest, made["id"])
+    assert row.status == "canceled" and row.ended_by == "provider"
+    assert db_session.query(BillingPayment).count() == 1  # the money still counts
+
+
+def test_refunds_wait_for_their_payment_and_never_shrink(client, shop):
+    made = _ask(client, shop)
+    meta = {"payment_request_id": made["id"]}
+    charge = {"id": "ch_1", "payment_intent": "pi_1", "amount_refunded": 125000, "metadata": meta}
+    # The refund comes first: it is not kept, and the provider sends it again later.
+    assert _stripe(client, "charge.refunded", charge, "evt_r1").status_code == 503
+    assert db_session.query(BillingEvent).count() == 0
+    session = {
+        "id": "cs_1",
+        "mode": "payment",
+        "payment_status": "paid",
+        "payment_intent": "pi_1",
+        "customer": "cus_1",
+        "amount_total": 125000,
+        "currency": "usd",
+        "metadata": meta,
+    }
+    _stripe(client, "checkout.session.completed", session, "evt_pay")
+    assert _stripe(client, "charge.refunded", charge, "evt_r1").status_code == 200
+    # An older event with a smaller total arrives last: the full refund stands.
+    _stripe(client, "charge.refunded", {**charge, "amount_refunded": 20000}, "evt_r0")
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.refunded_amount == 125000 and payment.status == "refunded"
+    assert db_session.get(PaymentRequest, made["id"]).status == "refunded"
+
+
+def test_a_running_subscription_keeps_its_factory_from_being_deleted(client, shop):
+    made, sub, invoice = _stripe_subscription(client, shop)
+    _stripe(client, "invoice.paid", invoice, "evt_b")
+    page = shop.factory.replace("/factories/", "/pages/")
+    resp = client.delete(page, headers=shop.owner.headers)
+    assert resp.status_code == 409 and "subscription" in resp.get_json()["message"]
+    resp = client.delete(shop.base, headers=shop.owner.headers)
+    assert resp.status_code == 409 and "subscription" in resp.get_json()["message"]
+    # Once it is told to stop, it ends by itself, and the page can go.
+    client.post(f"{shop.payments}/{made['id']}/cancel", headers=shop.owner.headers)
+    assert client.delete(page, headers=shop.owner.headers).status_code == 204
+
+
+def test_payments_off_still_serves_payments_asked_for_earlier(app, client, shop):
+    made, sub, invoice = _stripe_subscription(client, shop)
+    set_settings(app, billing_provider="off")
+    resp = client.post(
+        shop.payments, json={"title": "More", "amount": "10"}, headers=shop.owner.headers
+    )
+    assert resp.status_code == 503
+    assert _stripe(client, "invoice.paid", invoice, "evt_b").status_code == 200
+    assert db_session.get(PaymentRequest, made["id"]).status == "active"
+
+
+def test_the_notice_says_what_was_collected_and_currency_defaults_are_checked(client, shop, outbox):
+    made = _ask(client, shop, amount="20", currency="EUR", provider="paddle")
+    completed = {
+        "id": "txn_9",
+        "status": "completed",
+        "customer_id": "ctm_9",
+        "currency_code": "EUR",
+        "origin": "web",
+        "custom_data": {"payment_request_id": made["id"]},
+        "details": {"totals": {"grand_total": "2500"}},
+    }
+    _paddle(client, "transaction.completed", completed, "evt_9")
+    (email,) = [m for m in outbox if m.kind == "customer.payment_received"]
+    assert "25.00 EUR" in email.body
+    resp = client.put(f"{shop.base}/billing", json={"currency": "KWD"}, headers=shop.owner.headers)
+    assert resp.status_code == 422
+
+
+def test_a_fake_checkout_is_paid_once(app, client, shop):
+    set_settings(app, billing_provider="fake")
+    made = _ask(client, shop)
+    url = client.post(f"{shop.portal}/payments/{made['id']}/checkout").get_json()["url"]
+    path = url[len(BASE) :]
+    assert client.post(f"{path}/pay").status_code == 302
+    assert client.post(f"{path}/pay").status_code == 409
+    assert db_session.query(BillingPayment).count() == 1
+
+
+def test_a_release_accepted_before_payment_deploys_once_paid(app, client, shop):
+    set_settings(app, billing_provider="fake", factory_deploy_url="http://*.app.test")
+    _brief_ready(client, shop)
+    h = shop.editor.headers
+    client.post(f"{shop.factory}/approve", headers=h)
+    client.post(f"{shop.factory}/architecture", json={"stack": "static-web"}, headers=h)
+    client.post(f"{shop.factory}/approve-plan", headers=h)
+    client.post(f"{shop.factory}/runs", headers=h)
+    work_once(app)
+    client.post(f"{shop.factory}/releases", json={}, headers=h)
+    target = {"kind": "hosted", "name": "harbour", "auto_on_accept": True}
+    assert client.put(f"{shop.factory}/deploy/target", json=target, headers=h).status_code == 200
+    made = _ask(client, shop, title="Final invoice", amount="3000", gate="delivery")
+
+    # Accepted while the final invoice is open: nothing deploys yet.
+    client.post(f"{shop.portal}/releases/1/accept", json={})
+    assert db_session.query(FactoryDeployment).count() == 0
+    url = client.post(f"{shop.portal}/payments/{made['id']}/checkout").get_json()["url"]
+    client.post(f"{url[len(BASE) :]}/pay")
+    (row,) = db_session.query(FactoryDeployment).all()
+    assert row.status == "queued" and row.customer_id is not None
+
+    # Refunded before the worker gets to it: the deploy stops before going live.
+    payment = db_session.query(BillingPayment).one()
+    payment.status = "refunded"
+    payment.refunded_amount = payment.amount
+    db_session.get(PaymentRequest, made["id"]).status = "refunded"
+    db_session.commit()
+    work_deploys_once(app)
+    db_session.expire_all()
+    row = db_session.query(FactoryDeployment).one()
+    assert row.status == "failed" and "Final invoice" in (row.error or "")

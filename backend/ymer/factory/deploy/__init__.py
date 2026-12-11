@@ -750,6 +750,9 @@ def _execute_held(
     mode = mode_for(pack, release_files(release))
     if mode is None:
         return fail("This kind of app is not deployed to a server.")
+    # The customer's payment may have been refunded since this deploy was queued.
+    if problem := _payment_problem(session, release):
+        return fail(problem)
     page = session.get(Page, row.factory_id)
     endpoint = (target.ssh_host, target.ssh_port)
 
@@ -782,6 +785,8 @@ def _execute_held(
         if beat is not None:
             beat.stop()
         guard()
+        if problem := _payment_problem(session, release):
+            raise DeployError(problem)
         # Persist intent before remote mutations. If the process dies after this
         # commit, recovery must not assume the previous container is still live.
         row.stop_reason = CUTOVER_PENDING

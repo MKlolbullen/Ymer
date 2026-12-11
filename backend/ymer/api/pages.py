@@ -190,7 +190,14 @@ def delete_page(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page = scope.get_page(page_id, Role.EDITOR)
     subtree = scope.subtree_ids(page.id)
+    from ymer.billing.service import running_subscriptions
     from ymer.factory.deploy import blocking_delete
+
+    if running_subscriptions(db_session, page_ids=subtree):
+        raise Conflict(
+            "A customer here still pays a running subscription. Stop it from the factory's "
+            "Customer section first, so Ymer can still end it with the payment provider."
+        )
 
     if blocking_delete(db_session, page_ids=subtree):
         raise Conflict(

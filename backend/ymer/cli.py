@@ -195,6 +195,19 @@ def register_cli(app: Flask) -> None:
         if problem:
             raise click.ClickException(problem)
         providers = billing.describe(settings)
+        if settings.billing_provider == "off":
+            click.echo(
+                "Payments are off (YMER_BILLING_PROVIDER=off): no new payment requests. "
+                "Set YMER_BILLING_PROVIDER=auto to turn them on."
+            )
+            for name in billing.available(settings):
+                if name in ("stripe", "paddle"):
+                    hook = mail.absolute(settings, f"/api/billing/webhooks/{name}")
+                    click.echo(
+                        f"{billing.LABELS[name]} keys stay set, so payments asked for "
+                        f"earlier still work. Webhook address: {hook}"
+                    )
+            return
         if not providers:
             click.echo(
                 "Payments are off: set Stripe (YMER_STRIPE_SECRET_KEY, "

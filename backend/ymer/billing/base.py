@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 from typing import Any, Protocol
 
 log = logging.getLogger(__name__)
@@ -85,7 +85,10 @@ class PaymentProvider(Protocol):
         page_url: str,
     ) -> Checkout: ...
 
-    def expire_checkout(self, checkout_id: str) -> None: ...
+    def expire_checkout(self, checkout_id: str) -> None:
+        """Close a checkout so it can no longer be paid. Returns quietly when it is
+        already closed; raises BillingError when it may still be payable, or was paid."""
+        ...
 
     def parse_webhook(self, body: bytes, headers: dict[str, str]) -> ProviderEvent: ...
 
@@ -129,12 +132,20 @@ def decimals(currency: str) -> int:
     return 0 if currency.lower() in ZERO_DECIMAL else 2
 
 
+def check_currency(currency: str) -> str:
+    """A currency code payments can be asked for in, lower case; ValueError if not."""
+    code = currency.strip().lower()
+    if len(code) != 3 or not code.isascii() or not code.isalpha():
+        raise ValueError("Use a 3-letter currency code, e.g. USD or EUR.")
+    if code in THREE_DECIMAL:
+        raise ValueError("Payments in this currency are not supported.")
+    return code
+
+
 def parse_amount(text: str, currency: str) -> int:
     """'1 250,50' or '1250.50' in ``currency`` as an integer of its smallest unit."""
-    currency = currency.lower()
-    if currency in THREE_DECIMAL:
-        raise ValueError("Payments in this currency are not supported.")
-    cleaned = text.strip().replace(" ", "").replace(" ", "")
+    currency = check_currency(currency)
+    cleaned = text.strip().replace(" ", "").replace("\u00a0", "")
     if cleaned.count(",") == 1 and "." not in cleaned:
         cleaned = cleaned.replace(",", ".")
     cleaned = cleaned.replace(",", "")
@@ -142,17 +153,24 @@ def parse_amount(text: str, currency: str) -> int:
         value = Decimal(cleaned)
     except InvalidOperation as exc:
         raise ValueError("Enter the amount as a number, e.g. 1250.00.") from exc
+    if not value.is_finite():
+        raise ValueError("Enter the amount as a number, e.g. 1250.00.")
     places = decimals(currency)
-    minor = value * (10**places)
-    if minor != minor.to_integral_value():
+    # Bounds first, on the exact value: a huge exponent never becomes a huge integer.
+    if value <= 0:
+        raise ValueError("The amount must be more than zero.")
+    if value > Decimal(MAX_AMOUNT).scaleb(-places):
+        raise ValueError("The amount is too large for one payment.")
+    # The fraction check on the exact digits, so no rounding hides a fractional cent.
+    _sign, digits, exponent = value.as_tuple()
+    trailing = len(digits) - len("".join(map(str, digits)).rstrip("0"))
+    if isinstance(exponent, int) and exponent + min(trailing, -exponent) + places < 0:
         raise ValueError(
             "This currency has no fractions." if places == 0 else "Use at most 2 decimals."
         )
-    minor_int = int(minor)
+    minor_int = int(value.scaleb(places, context=Context(prec=40)))
     if minor_int <= 0:
         raise ValueError("The amount must be more than zero.")
-    if minor_int > MAX_AMOUNT:
-        raise ValueError("The amount is too large for one payment.")
     return minor_int
 
 
@@ -236,8 +254,8 @@ def call(
 ) -> dict:
     """One API request. ``message`` turns an error answer's JSON into a safe sentence.
 
-    Writes carry an idempotency key (Stripe) or are safe to repeat (Paddle drafts), so a
-    retry after a timeout or a 5xx does not charge anyone twice."""
+    A request is repeated after a timeout or a 5xx only when that is safe: Stripe's
+    writes carry an idempotency key. Paddle has none, so its creates pass retries=0."""
     opener = urllib.request.build_opener(_NoRedirect)
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)

@@ -65,8 +65,15 @@ A payment request can hold a step back until it is paid:
   or on the customer's acceptance) wait. Delivery also waits for anything approval waits
   for.
 
-A request withdrawn before anyone paid it no longer holds anything back. A refund, an
-overdue subscription, or a subscription that ran and then ended holds it back again.
+A request withdrawn before anyone paid it no longer holds anything back. A one-time
+payment refunded in full, an overdue subscription, or a subscription that ran and then
+ended holds it back again. A partial refund, or a refund of one subscription payment,
+does not.
+
+A subscription counts as paid once its first payment arrives, not when the provider first
+reports it running. If the customer accepted a release while delivery waited, the payment
+that clears the way deploys it, when the team turned automatic deploys on. A deploy that
+was queued before a refund checks the payment again before it goes live.
 
 ## Webhooks are applied once, in any order
 
@@ -80,8 +87,19 @@ overdue subscription, or a subscription that ran and then ended holds it back ag
 - An event is matched to its request by Ymer's id in the provider's metadata (Stripe
   `metadata.payment_request_id`, Paddle `custom_data`), then by checkout, subscription or
   payment id. Paddle renewals carry no custom data and are matched by subscription.
+- A subscription the provider ended stays ended, even when its first payment arrives
+  later; a failed attempt of an invoice that was paid is ignored; an older Stripe refund
+  total never lowers a newer one.
 - Events Ymer did not create are answered 200 and ignored. Signature failures get 400.
-  An error while applying an event gets 5xx, so the provider delivers it again.
+  An error while applying an event gets 5xx, so the provider delivers it again. A refund
+  that arrives before its payment is answered 503 and not kept, so it comes again later.
+- Withdrawing a request, or opening a new payment page for it, first closes the old one at
+  the provider (Stripe expires the session, Paddle cancels the draft transaction). If that
+  fails, nothing changes and the team or customer tries again.
+- `YMER_BILLING_PROVIDER=off` stops new payment requests only. Webhooks, payment pages and
+  subscription management keep working through the providers whose keys are set.
+- A factory page or workspace with a running subscription cannot be deleted until the
+  subscription is stopped, so Ymer never loses the handle to end it.
 
 Events handled:
 
@@ -137,7 +155,8 @@ Known limits:
 
 - A refund of a Stripe *subscription* payment is matched only on API versions whose charge
   still names its invoice. One-time payments are always matched.
-- Partial refunds are summed per payment. The request turns `refunded` only when every
-  payment has been refunded in full.
+- Partial refunds are summed per payment. A one-time request turns `refunded` (and holds
+  its step back again) only when every payment has been refunded in full; subscription
+  refunds and partial refunds never restore a gate by themselves.
 - Prices are sent as one-off ("non-catalog") prices, so nothing has to be set up in either
   provider's product catalog. Coupons, trials and quantity changes are out of scope.

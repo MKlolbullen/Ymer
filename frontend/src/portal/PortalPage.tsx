@@ -313,6 +313,7 @@ export function PortalPage() {
   const { message } = usePortalActions(token);
   const [params] = useSearchParams();
   const returned = params.get("payment");
+  const returnedId = params.get("id");
 
   if (project.isLoading) return <PortalShell><p className="text-sm text-zinc-500">Loading your project…</p></PortalShell>;
   if (!project.data) {
@@ -331,6 +332,8 @@ export function PortalPage() {
   }
   const p = project.data;
   const latest = p.releases[0]?.number;
+  const back = returnedId ? p.payments.find((x) => x.id === returnedId) : undefined;
+  const confirmed = back?.status === "paid" || back?.status === "active";
 
   return (
     <PortalShell team={p.team}>
@@ -344,7 +347,7 @@ export function PortalPage() {
 
       {returned === "paid" && (
         <p role="status" className="mt-3 rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
-          Thank you. Your payment is being confirmed, and this page updates by itself.
+          {confirmed ? "Thank you. Your payment arrived." : "Thank you. Your payment is being confirmed, and this page updates by itself."}
         </p>
       )}
 

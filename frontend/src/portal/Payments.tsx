@@ -110,7 +110,7 @@ export function PaymentReturnPage() {
   const result = params.get("result") === "paid" ? "paid" : "canceled";
   const token = payment ? recallReturn(payment) : null;
   useEffect(() => {
-    if (token) navigate(`/portal/${token}?payment=${result}`, { replace: true });
+    if (token) navigate(`/portal/${token}?payment=${result}&id=${encodeURIComponent(payment ?? "")}`, { replace: true });
   }, [token, result, navigate]);
   if (token) return <PortalShell><p className="text-sm text-zinc-500">Taking you back to your project…</p></PortalShell>;
   return (
@@ -137,6 +137,7 @@ export function PaddleCheckoutPage() {
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let gone = false;
+    let later: ReturnType<typeof setTimeout> | undefined;
     paddleSetup(paymentId)
       .then((setup) => {
         const script = document.createElement("script");
@@ -149,8 +150,9 @@ export function PaddleCheckoutPage() {
           paddle.Initialize({
             token: setup.client_token,
             eventCallback: (event) => {
+              if (gone) return; // the customer already left this page
               if (event.name === "checkout.completed") {
-                setTimeout(() => navigate(`/portal/return?payment=${paymentId}&result=paid`, { replace: true }), 1500);
+                later = setTimeout(() => navigate(`/portal/return?payment=${paymentId}&result=paid`, { replace: true }), 1500);
               } else if (event.name === "checkout.closed") {
                 navigate(`/portal/return?payment=${paymentId}&result=canceled`, { replace: true });
               }
@@ -163,6 +165,7 @@ export function PaddleCheckoutPage() {
       .catch(() => setError("This payment page is not available. Go back to your project and try again."));
     return () => {
       gone = true;
+      if (later !== undefined) clearTimeout(later);
     };
   }, [paymentId, navigate]);
   return (
@@ -198,7 +201,8 @@ function NewPaymentForm({
   const submit = (e: FormEvent) => {
     e.preventDefault();
     create.mutate(
-      { ...form, interval: form.kind === "recurring" ? form.interval : null },
+      // The provider the form shows, so a default changed elsewhere meanwhile does not decide.
+      { ...form, provider: form.provider ?? (provider as NewPayment["provider"]), interval: form.kind === "recurring" ? form.interval : null },
       {
         onSuccess: () => {
           setForm({ ...EMPTY, currency: form.currency });
@@ -333,7 +337,10 @@ export function TeamPayments({ workspaceId, pageId }: { workspaceId: string; pag
           Payments are not set up on this server. Your administrator adds Stripe or Paddle keys to the server's settings (see the Customer portal page).
         </p>
       )}
-      {d.can_request && !off && !adding && (
+      {d.can_request && !off && !d.taken_on && (
+        <p className="mt-2 text-xs text-zinc-500">Take this request on first; then you can ask the customer for a payment.</p>
+      )}
+      {d.can_request && !off && d.taken_on && !adding && (
         <button className={`${secondary} mt-2`} onClick={() => setAdding(true)}>
           <Icon icon={CreditCard} size={14} className="mr-1 inline-block align-[-2px]" />
           Ask for a payment

@@ -82,7 +82,7 @@ class PaddleProvider:
     def test_mode(self) -> bool:
         return self.environment == "sandbox"
 
-    def _call(self, method: str, path: str, body: dict | None = None) -> dict:
+    def _call(self, method: str, path: str, body: dict | None = None, *, retries: int = 1) -> dict:
         headers = {
             "Authorization": f"Bearer {self.key}",
             "Accept": "application/json",
@@ -100,6 +100,7 @@ class PaddleProvider:
             data=data,
             timeout=self.timeout,
             message=_message,
+            retries=retries,
         )
         return answer.get("data") or {}
 
@@ -135,7 +136,9 @@ class PaddleProvider:
         }
         if request.provider_customer_id:
             body["customer_id"] = request.provider_customer_id
-        txn = self._call("POST", "/transactions", body)
+        # Paddle has no idempotency keys: a create is never repeated after a timeout,
+        # which could leave a second transaction. The customer simply tries again.
+        txn = self._call("POST", "/transactions", body, retries=0)
         url = dig(txn, "checkout", "url")
         if not txn.get("id") or not url:
             raise BillingError(
@@ -145,8 +148,19 @@ class PaddleProvider:
         return Checkout(id=txn["id"], url=url)
 
     def expire_checkout(self, checkout_id: str) -> None:
-        # An unpaid draft transaction stays in Paddle harmlessly; nothing to close.
-        return None
+        # A draft or ready transaction can still be paid through its checkout link, so
+        # it is canceled; Paddle refuses that once it is canceled, paid or completed.
+        path = f"/transactions/{quote(checkout_id, safe='')}"
+        try:
+            self._call("PATCH", path, {"status": "canceled"})
+            return
+        except BillingError:
+            status = self._call("GET", path).get("status")
+        if status == "canceled":
+            return
+        if status in ("paid", "completed", "billed"):
+            raise BillingError("The customer just paid this; it shows here in a moment.")
+        raise BillingError("Paddle did not close the old payment page. Try again shortly.")
 
     def manage_url(self, request: Any, *, return_url: str) -> str:
         if not request.provider_customer_id:

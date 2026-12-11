@@ -172,7 +172,15 @@ def update_workspace(workspace_id: uuid.UUID):
 def delete_workspace(workspace_id: uuid.UUID):
     scope = scope_for(workspace_id)
     scope.require_workspace_role(Role.OWNER)
+    from ymer.billing.service import running_subscriptions
     from ymer.factory.deploy import blocking_delete
+
+    if running_subscriptions(db_session, workspace_id=workspace_id):
+        raise Conflict(
+            "A customer in this workspace still pays a running subscription. Stop it from "
+            "its factory's Customer section first, so Ymer can still end it with the payment "
+            "provider."
+        )
 
     if blocking_delete(db_session, workspace_id=workspace_id):
         raise Conflict(

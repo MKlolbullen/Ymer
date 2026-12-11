@@ -71,14 +71,21 @@ export const GATE_TEXT: Record<PaymentGate, string> = {
   delivery: "Download and going live wait for it",
 };
 
-/** A whole amount in a currency's smallest unit, shown the reader's way. */
+// The server's rule for a currency's smallest unit (ymer/billing/base.py, as Stripe has it):
+// these have none, every other one has cents. ISK, for one, counts in hundredths there even
+// though it is shown without decimals.
+const ZERO_DECIMAL = new Set([
+  "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf",
+]);
+
+/** A whole amount in a currency's smallest unit (as the server stores it), shown the reader's way. */
 export function money(amount: number, currency: string): string {
   const code = currency.toUpperCase();
+  const value = amount / (ZERO_DECIMAL.has(currency.toLowerCase()) ? 1 : 100);
   try {
-    const digits = new Intl.NumberFormat(undefined, { style: "currency", currency: code }).resolvedOptions().maximumFractionDigits ?? 2;
-    return new Intl.NumberFormat(undefined, { style: "currency", currency: code }).format(amount / 10 ** digits);
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: code }).format(value);
   } catch {
-    return `${(amount / 100).toFixed(2)} ${code}`;
+    return `${value.toFixed(2)} ${code}`;
   }
 }
 
@@ -89,6 +96,7 @@ const paymentsKey = (w: string, p: string) => ["customer-payments", w, p] as con
 type PaymentsAnswer = {
   payments: TeamPayment[];
   can_request: boolean;
+  taken_on: boolean;
   providers: ProviderInfo[];
   provider: ProviderName | null;
   currency: string;

@@ -163,7 +163,18 @@ class StripeProvider:
         return Checkout(id=session["id"], url=session["url"])
 
     def expire_checkout(self, checkout_id: str) -> None:
-        self._call("POST", f"/v1/checkout/sessions/{quote(checkout_id, safe='')}/expire", {})
+        path = f"/v1/checkout/sessions/{quote(checkout_id, safe='')}"
+        try:
+            self._call("POST", f"{path}/expire", {})
+            return
+        except BillingError:
+            # Stripe refuses to expire a session that is no longer open: see which it is.
+            status = self._call("GET", path).get("status")
+        if status == "expired":
+            return
+        if status == "complete":
+            raise BillingError("The customer just paid this; it shows here in a moment.")
+        raise BillingError("Stripe did not close the old payment page. Try again shortly.")
 
     def manage_url(self, request: Any, *, return_url: str) -> str:
         if not request.provider_customer_id:

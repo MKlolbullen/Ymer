@@ -170,7 +170,7 @@ def notify_customer(
             "",
             _clip(body, 500),
             "",
-            "The payment provider emails you a receipt.",
+            "Your project page shows this payment.",
         ]
     elif kind == "live":
         subject = f"{title} is live"
@@ -272,8 +272,10 @@ def notify_team(
             "",
             _clip(body, 500),
             "",
-            "The payment provider tries again by itself and asks the customer to update "
-            "their card.",
+            "Whether the payment provider tries again, and whether it asks the customer for "
+            "another card, depends on the provider account's settings. A declined card may "
+            "need the customer to add a new one: check the payment in the provider's "
+            "dashboard.",
         ]
     elif kind == "subscription_ended":
         subject = f"{customer.name}'s subscription ended"

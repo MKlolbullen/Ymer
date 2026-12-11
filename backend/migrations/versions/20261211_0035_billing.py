@@ -60,6 +60,7 @@ def upgrade() -> None:
         sa.Column("payment_id", sa.String(255)),
         sa.Column("paid_at", sa.DateTime(timezone=True)),
         sa.Column("canceled_at", sa.DateTime(timezone=True)),
+        sa.Column("ended_by", sa.String(20)),
         sa.Column("cancel_at_period_end", sa.Boolean(), nullable=False, server_default="false"),
         sa.Column("current_period_end", sa.DateTime(timezone=True)),
         sa.Column("last_error", sa.Text()),

@@ -35,11 +35,18 @@ def _has_keys(name: str, settings: Settings) -> bool:
     return False
 
 
+def available(settings: Settings) -> list[str]:
+    """Providers whose keys are set. Payments already asked for keep working through
+    them (webhooks, checkout, managing and stopping subscriptions) even with
+    ``YMER_BILLING_PROVIDER=off``, which only stops new payment requests."""
+    return [name for name in PROVIDER_NAMES if _has_keys(name, settings)]
+
+
 def configured(settings: Settings) -> list[str]:
-    """Providers that can take payments on this server, in order of preference."""
+    """Providers new payment requests may use, in order of preference."""
     if settings.billing_provider == "off":
         return []
-    return [name for name in PROVIDER_NAMES if _has_keys(name, settings)]
+    return available(settings)
 
 
 def default_provider(settings: Settings) -> str | None:
@@ -51,7 +58,7 @@ def default_provider(settings: Settings) -> str | None:
 
 def get_provider(name: str, settings: Settings) -> PaymentProvider:
     """The provider called ``name``; BillingError when it is not set up here."""
-    if name not in configured(settings):
+    if name not in available(settings):
         raise BillingError(f"{LABELS.get(name, name)} is not set up on this server.")
     if name == "stripe":
         from ymer.billing.stripe import StripeProvider
@@ -103,6 +110,7 @@ __all__ = [
     "LABELS",
     "PaymentProvider",
     "WebhookError",
+    "available",
     "configured",
     "default_provider",
     "describe",
