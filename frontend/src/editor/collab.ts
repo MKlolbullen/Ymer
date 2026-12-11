@@ -239,12 +239,15 @@ export type CollabState = ReturnType<typeof useCollabSession>;
 
 /** The banner text for a live page's connection, or "" when there is nothing to say. */
 export function collabNotice(
-  { status, localCopy, unsaved }: Pick<CollabState, "status" | "localCopy"> & { unsaved?: boolean },
+  { status, localCopy, unsaved, readOnly }: Pick<CollabState, "status" | "localCopy"> & { unsaved?: boolean; readOnly?: boolean },
   online: boolean,
 ): string {
   if (status === "denied") return "You no longer have access to this page.";
   if (status === "connected") {
-    return unsaved ? "The server can't save changes right now. Your edits are kept on this device and are saved as soon as it can." : "";
+    if (!unsaved) return "";
+    // A viewer has no edits of their own to be told about.
+    if (readOnly) return "The server can't save changes to this page right now.";
+    return "The server can't save changes right now. Your edits are kept on this device and are saved as soon as it can.";
   }
   if (!online || status === "disconnected") {
     if (localCopy === false) return "You're offline, and this page hasn't been opened on this device before, so there is no copy of it here yet.";

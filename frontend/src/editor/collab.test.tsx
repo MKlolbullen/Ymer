@@ -218,6 +218,15 @@ test("the server saying it cannot save keeps the page pending until it says it c
   expect(notices).toEqual(["comments-changed"]);
 });
 
+test("a viewer is told the server cannot save without a word about edits of their own", () => {
+  const { hook, fire } = open();
+  fire((c) => c.onStatus?.({ status: "connected" }));
+  fire((c) => c.onAuthenticated?.({ scope: "readonly" }));
+  fire((c) => c.onStateless?.({ payload: '{"type":"save-failed"}' }));
+  expect(hook.result.current.readOnly).toBe(true);
+  expect(collabNotice(hook.result.current, true)).toBe("The server can't save changes to this page right now.");
+});
+
 // --- Background sync of pages that are not open (offline/sync.ts) ------------------------
 
 async function backgroundSync(answer: (config: Config) => void) {
