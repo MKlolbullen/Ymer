@@ -2,7 +2,7 @@
 
 from flask import request
 from pydantic import BaseModel, ValidationError
-from werkzeug.exceptions import UnprocessableEntity
+from werkzeug.exceptions import BadRequest, UnprocessableEntity
 
 from ymer.text import storable
 
@@ -14,7 +14,10 @@ class InvalidBody(UnprocessableEntity):
 
 
 def parse_body[M: BaseModel](model: type[M]) -> M:
-    sent = request.get_json(silent=True)
+    try:
+        sent = request.get_json(silent=True)
+    except RecursionError as exc:  # not the ValueError that "silent" covers
+        raise BadRequest("The request body is nested too deeply.") from exc
     if sent is None:
         sent = {}
     # PostgreSQL cannot store NUL or half a surrogate pair, so no text is taken with them.

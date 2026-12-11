@@ -28,11 +28,30 @@ def storable_text(text: str) -> str:
 
 
 def storable(value: Any) -> Any:
-    """``value`` (anything JSON holds) with its text and its keys made storable."""
+    """``value`` (anything JSON holds) with its text and its keys made storable.
+
+    Lists and objects are copied, never changed."""
     if isinstance(value, str):
         return storable_text(value)
-    if isinstance(value, list):
-        return [storable(item) for item in value]
-    if isinstance(value, dict):
-        return {storable_text(key): storable(item) for key, item in value.items()}
-    return value
+    if not isinstance(value, list | dict):
+        return value
+    # A loop, not recursion: the JSON parser reads deeper than Python will recurse.
+    out: list[Any] = [None]
+    todo: list[tuple[Any, Any, Any]] = [(out, 0, value)]  # (copy to fill, where, original)
+    while todo:
+        into, where, original = todo.pop()
+        if isinstance(original, str):
+            into[where] = storable_text(original)
+        elif isinstance(original, list):
+            into[where] = copy = [None] * len(original)
+            todo.extend((copy, i, item) for i, item in enumerate(original))
+        elif isinstance(original, dict):
+            into[where] = made = {}
+            # Popped last to first, so pushed in reverse: keys keep their order.
+            todo.extend(
+                (made, storable_text(key) if isinstance(key, str) else key, item)
+                for key, item in reversed(original.items())
+            )
+        else:
+            into[where] = original
+    return out[0]

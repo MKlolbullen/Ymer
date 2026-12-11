@@ -258,3 +258,37 @@ def test_a_user_agent_with_nul_is_recorded_without_it(client, db):
     )
     assert resp.status_code == 401
     assert db.scalars(select(AuditEvent.user_agent)).all() == ["ab"]
+
+
+# --- deeply nested JSON ------------------------------------------------------------------
+
+
+def test_deeply_nested_json_is_cleaned_without_recursion():
+    # The JSON parser reads deeper than Python will recurse, so the walk is a loop.
+    deep: list = ["x\x00"]
+    for _ in range(50_000):
+        deep = [deep, {"k\x00": "v"}]
+    cleaned = storable(deep)
+    for _ in range(50_000):
+        assert cleaned[1] == {"k": "v"}
+        cleaned = cleaned[0]
+    assert cleaned == ["x"]
+    # Order is kept, and of two keys that clean to the same one the later wins, as when
+    # a JSON object repeats a key.
+    assert list(storable({"b": 1, "a\x00": 2, "a": 3, "c": [1, "2\x00"]}).items()) == [
+        ("b", 1),
+        ("a", 3),
+        ("c", [1, "2"]),
+    ]
+
+
+@pytest.mark.parametrize("depth", [1_500, 100_000])
+def test_a_deeply_nested_body_is_not_a_server_error(client, team, depth):
+    # 1 500 levels parse but used to overflow the walk that cleans the text; 100 000 do
+    # not even parse (RecursionError, which is not the ValueError Flask expects).
+    body = '{"type": "document", "title": "Deep", "extra": ' + "[" * depth + "]" * depth + "}"
+    resp = post_raw(client, f"{team.base}/pages", body, team.owner.headers)
+    assert resp.status_code in (201, 400), resp.get_json()
+    assert (resp.status_code == 400) == (depth == 100_000)
+    resp = post_raw(client, "/api/auth/login", body, {})
+    assert resp.status_code in (400, 422)
