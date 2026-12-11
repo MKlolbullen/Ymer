@@ -847,8 +847,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # Caches Gradle and its downloaded plugins between runs.
+      # Caches Gradle and its downloaded plugins between runs. By default the action
+      # only saves on the default branch, and tag runs never run there, so every
+      # release downloaded Gradle and its dependencies cold (and met Maven Central's
+      # 429s). Tag and manual runs save too (a rerun of a tag finds its own cache);
+      # a manual "build" run on main saves the cache that every later tag restores.
+      # Pull requests only read it.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable ref, explicit toolchain
         with:
           toolchain: '1.100.1'
