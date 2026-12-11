@@ -514,6 +514,17 @@ jobs:
           mkdir run
           tar -C run -xzf "dist/ymer-server-$VERSION.tar.gz"
           cd "run/ymer-server-$VERSION"
+          ./ymerctl init
+          for attempt in 1 2 3; do
+            if ./ymerctl compose pull postgres redis minio; then break; fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Bundle dependency image pull failed three times."
+              exit 1
+            fi
+            delay=$((attempt * 10))
+            echo "::warning::Bundle dependency image pull failed (attempt $attempt of 3), retrying in $delay s"
+            sleep "$delay"
+          done
           ./ymerctl start
           ./ymerctl status
       - run: python3 packaging/smoke.py http://localhost:8080 --save-state smoke-state.json
