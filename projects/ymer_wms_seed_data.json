@@ -1,0 +1,297 @@
+{
+  "products_skus": [
+    {
+      "sku_id": "SKU-1001",
+      "name": "YubiKey 5C NFC Security Key",
+      "category": "Hardware Security",
+      "unit_cost": 45.0,
+      "reorder_point": 30,
+      "supplier": "NordicSec Supply",
+      "current_on_hand_qty": 40,
+      "stock_status": "OK"
+    },
+    {
+      "sku_id": "SKU-1002",
+      "name": "27-inch 4K USB-C Monitor",
+      "category": "Displays",
+      "unit_cost": 320.0,
+      "reorder_point": 15,
+      "supplier": "OptiTech AB",
+      "current_on_hand_qty": 13,
+      "stock_status": "Reorder Needed"
+    },
+    {
+      "sku_id": "SKU-1003",
+      "name": "Mechanical Keyboard (ISO Nordic)",
+      "category": "Peripherals",
+      "unit_cost": 95.0,
+      "reorder_point": 25,
+      "supplier": "KeyCraft Co",
+      "current_on_hand_qty": 30,
+      "stock_status": "OK"
+    },
+    {
+      "sku_id": "SKU-1004",
+      "name": "Cat6A Shielded Patch Cable (2m)",
+      "category": "Networking",
+      "unit_cost": 4.5,
+      "reorder_point": 100,
+      "supplier": "WireLink",
+      "current_on_hand_qty": 90,
+      "stock_status": "Reorder Needed"
+    },
+    {
+      "sku_id": "SKU-1005",
+      "name": "1U Rackmount Switch 24-Port",
+      "category": "Networking",
+      "unit_cost": 410.0,
+      "reorder_point": 10,
+      "supplier": "WireLink",
+      "current_on_hand_qty": 10,
+      "stock_status": "Reorder Needed"
+    }
+  ],
+  "bins_locations": [
+    {
+      "bin_id": "BIN-A01",
+      "zone": "Pick",
+      "max_capacity": 200,
+      "primary_sku_id": "SKU-1001",
+      "current_occupancy": 40
+    },
+    {
+      "bin_id": "BIN-A02",
+      "zone": "Pick",
+      "max_capacity": 100,
+      "primary_sku_id": "SKU-1003",
+      "current_occupancy": 30
+    },
+    {
+      "bin_id": "BIN-B01",
+      "zone": "Bulk",
+      "max_capacity": 60,
+      "primary_sku_id": "SKU-1002",
+      "current_occupancy": 13
+    },
+    {
+      "bin_id": "BIN-B02",
+      "zone": "Bulk",
+      "max_capacity": 40,
+      "primary_sku_id": "SKU-1005",
+      "current_occupancy": 10
+    },
+    {
+      "bin_id": "BIN-C01",
+      "zone": "Pick",
+      "max_capacity": 500,
+      "primary_sku_id": "SKU-1004",
+      "current_occupancy": 90
+    }
+  ],
+  "inbound_shipments": [
+    {
+      "po_id": "PO-2026-01",
+      "supplier": "NordicSec Supply",
+      "sku_id": "SKU-1001",
+      "bin_id": "BIN-A01",
+      "expected_date": "2026-11-15",
+      "qty_ordered": 100,
+      "qty_received": 100,
+      "status": "Putaway",
+      "bol_pdf": "s3://ymer-wms/bol/PO-2026-01.pdf"
+    },
+    {
+      "po_id": "PO-2026-02",
+      "supplier": "OptiTech AB",
+      "sku_id": "SKU-1002",
+      "bin_id": "BIN-B01",
+      "expected_date": "2026-11-20",
+      "qty_ordered": 25,
+      "qty_received": 25,
+      "status": "Putaway",
+      "bol_pdf": "s3://ymer-wms/bol/PO-2026-02.pdf"
+    },
+    {
+      "po_id": "PO-2026-03",
+      "supplier": "KeyCraft Co",
+      "sku_id": "SKU-1003",
+      "bin_id": "BIN-A02",
+      "expected_date": "2026-11-22",
+      "qty_ordered": 40,
+      "qty_received": 40,
+      "status": "Putaway",
+      "bol_pdf": "s3://ymer-wms/bol/PO-2026-03.pdf"
+    },
+    {
+      "po_id": "PO-2026-04",
+      "supplier": "WireLink",
+      "sku_id": "SKU-1004",
+      "bin_id": "BIN-C01",
+      "expected_date": "2026-11-25",
+      "qty_ordered": 250,
+      "qty_received": 250,
+      "status": "Putaway",
+      "bol_pdf": "s3://ymer-wms/bol/PO-2026-04.pdf"
+    },
+    {
+      "po_id": "PO-2026-05",
+      "supplier": "WireLink",
+      "sku_id": "SKU-1005",
+      "bin_id": "BIN-B02",
+      "expected_date": "2026-12-14",
+      "qty_ordered": 20,
+      "qty_received": 0,
+      "status": "In Transit",
+      "bol_pdf": null
+    }
+  ],
+  "outbound_orders": [
+    {
+      "order_id": "ORD-9001",
+      "customer": "NordicFin AB",
+      "sku_id": "SKU-1001",
+      "qty": 60,
+      "priority": "Express",
+      "stage": "Shipped",
+      "tracking_number": "SE-99481022"
+    },
+    {
+      "order_id": "ORD-9002",
+      "customer": "CloudMesh Systems",
+      "sku_id": "SKU-1002",
+      "qty": 12,
+      "priority": "Standard",
+      "stage": "Shipped",
+      "tracking_number": "SE-99481055"
+    },
+    {
+      "order_id": "ORD-9003",
+      "customer": "Valkyrie Logistics",
+      "sku_id": "SKU-1003",
+      "qty": 10,
+      "priority": "Standard",
+      "stage": "Packing",
+      "tracking_number": null
+    },
+    {
+      "order_id": "ORD-9004",
+      "customer": "Krona Health",
+      "sku_id": "SKU-1004",
+      "qty": 160,
+      "priority": "Standard",
+      "stage": "Shipped",
+      "tracking_number": "SE-99481109"
+    },
+    {
+      "order_id": "ORD-9005",
+      "customer": "Fjord Robotics",
+      "sku_id": "SKU-1001",
+      "qty": 15,
+      "priority": "Express",
+      "stage": "Picking",
+      "tracking_number": null
+    }
+  ],
+  "stock_movements": [
+    {
+      "movement_id": "MOV-001",
+      "timestamp": "2026-11-15T09:00:00Z",
+      "sku_id": "SKU-1001",
+      "bin_id": "BIN-A01",
+      "type": "Receive",
+      "qty_delta": 100,
+      "reference_id": "PO-2026-01",
+      "operator": "Tariq"
+    },
+    {
+      "movement_id": "MOV-002",
+      "timestamp": "2026-11-20T10:30:00Z",
+      "sku_id": "SKU-1002",
+      "bin_id": "BIN-B01",
+      "type": "Receive",
+      "qty_delta": 25,
+      "reference_id": "PO-2026-02",
+      "operator": "Tariq"
+    },
+    {
+      "movement_id": "MOV-003",
+      "timestamp": "2026-11-22T11:15:00Z",
+      "sku_id": "SKU-1003",
+      "bin_id": "BIN-A02",
+      "type": "Receive",
+      "qty_delta": 40,
+      "reference_id": "PO-2026-03",
+      "operator": "Hanna"
+    },
+    {
+      "movement_id": "MOV-004",
+      "timestamp": "2026-11-25T08:45:00Z",
+      "sku_id": "SKU-1004",
+      "bin_id": "BIN-C01",
+      "type": "Receive",
+      "qty_delta": 250,
+      "reference_id": "PO-2026-04",
+      "operator": "Hanna"
+    },
+    {
+      "movement_id": "MOV-005",
+      "timestamp": "2026-11-10T09:00:00Z",
+      "sku_id": "SKU-1005",
+      "bin_id": "BIN-B02",
+      "type": "Receive",
+      "qty_delta": 12,
+      "reference_id": "INIT-STOCK",
+      "operator": "Tariq"
+    },
+    {
+      "movement_id": "MOV-006",
+      "timestamp": "2026-12-01T14:00:00Z",
+      "sku_id": "SKU-1001",
+      "bin_id": "BIN-A01",
+      "type": "Pick",
+      "qty_delta": -60,
+      "reference_id": "ORD-9001",
+      "operator": "Sofia"
+    },
+    {
+      "movement_id": "MOV-007",
+      "timestamp": "2026-12-03T15:20:00Z",
+      "sku_id": "SKU-1002",
+      "bin_id": "BIN-B01",
+      "type": "Pick",
+      "qty_delta": -12,
+      "reference_id": "ORD-9002",
+      "operator": "Sofia"
+    },
+    {
+      "movement_id": "MOV-008",
+      "timestamp": "2026-12-05T13:10:00Z",
+      "sku_id": "SKU-1003",
+      "bin_id": "BIN-A02",
+      "type": "Pick",
+      "qty_delta": -10,
+      "reference_id": "ORD-9003",
+      "operator": "Hanna"
+    },
+    {
+      "movement_id": "MOV-009",
+      "timestamp": "2026-12-06T16:00:00Z",
+      "sku_id": "SKU-1004",
+      "bin_id": "BIN-C01",
+      "type": "Pick",
+      "qty_delta": -160,
+      "reference_id": "ORD-9004",
+      "operator": "Sofia"
+    },
+    {
+      "movement_id": "MOV-010",
+      "timestamp": "2026-12-08T10:00:00Z",
+      "sku_id": "SKU-1005",
+      "bin_id": "BIN-B02",
+      "type": "Adjustment",
+      "qty_delta": -2,
+      "reference_id": "CYCLE-COUNT",
+      "operator": "Tariq"
+    }
+  ]
+}
