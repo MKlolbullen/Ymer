@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from ymer.factory.redact import redact
 from ymer.models import ACTIVE_RUN_STATUSES, FactoryRun, FactoryRunEvent
+from ymer.text import storable_text
 
 log = logging.getLogger(__name__)
 
@@ -57,10 +58,14 @@ def add_event(
     attempt_id: uuid.UUID | None = None,
 ) -> FactoryRunEvent:
     """Add a line in the caller's transaction (it commits it, or not)."""
-    title = redact(title) or ""
+    # What a command printed is text from outside (a test may dump a binary file):
+    # without what PostgreSQL cannot store, or the line would fail to save.
+    title = storable_text(redact(title) or "")
     detail = redact(detail)
-    if detail is not None and len(detail) > DETAIL_CHARS:
-        detail = detail[:DETAIL_CHARS] + "\n… [cut]"
+    if detail is not None:
+        detail = storable_text(detail)
+        if len(detail) > DETAIL_CHARS:
+            detail = detail[:DETAIL_CHARS] + "\n… [cut]"
     event = FactoryRunEvent(
         run_id=run_id,
         seq=next_seq(session, run_id),

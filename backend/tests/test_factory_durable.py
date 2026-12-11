@@ -549,6 +549,19 @@ def test_reconnecting_replays_missed_lines_in_order(app, client, team):
     assert [e["seq"] for e in rest] == list(range(251, 621))
 
 
+def test_output_with_a_nul_character_is_logged_without_it(app, client, team):
+    # What a command printed is text from outside: a test that dumps a binary file prints
+    # NUL, which PostgreSQL cannot store (ymer.text). The line used to fail to save.
+    _planned(client, team)
+    run_id = _start(client, team)
+    with app.app_context():
+        add_event(db_session, run_id, "command", "$ cat app\x00.bin", "ELF\x00\x00 done\n")
+        db_session.commit()
+        db_session.remove()
+    event = _get(client, team, run_id).get_json()["events"][-1]
+    assert (event["title"], event["detail"]) == ("$ cat app.bin", "ELF done\n")
+
+
 def test_secrets_never_reach_the_log(app, client, team):
     _settings(app).ai_api_key = "sk-ant-test-0123456789abcdefghij-secretvalue"
     _planned(client, team)
