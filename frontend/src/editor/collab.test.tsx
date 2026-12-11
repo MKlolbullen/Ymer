@@ -234,6 +234,50 @@ test("background sync treats a refusal as final and everything else as try again
   expect(await backgroundSync((c) => c.onAuthenticationFailed?.({ reason: "backend-unavailable" }))).toBe("unavailable");
 });
 
+test("background sync keeps a page pending while the server says it cannot save it", async () => {
+  // The collab service has the edits then, but only in memory: if it dies before a save
+  // works, this device must still know it has something to push.
+  const synced = (c: Config) => {
+    latest().isSynced = true;
+    c.onUnsyncedChanges?.({ number: 0 });
+  };
+  expect(
+    await backgroundSync((c) => {
+      c.onStateless?.({ payload: '{"type":"save-failed"}' });
+      synced(c);
+    }),
+  ).toBe("unavailable");
+  // The notice may also come just after the sync is done.
+  providers.length = 0;
+  expect(
+    await backgroundSync((c) => {
+      synced(c);
+      c.onStateless?.({ payload: '{"type":"save-failed"}' });
+    }),
+  ).toBe("unavailable");
+  // Saving works again before the sync is done, or another notice came by: nothing is wrong.
+  providers.length = 0;
+  expect(
+    await backgroundSync((c) => {
+      c.onStateless?.({ payload: '{"type":"save-failed"}' });
+      c.onStateless?.({ payload: '{"type":"save-recovered"}' });
+      c.onStateless?.({ payload: '{"type":"comments-changed"}' });
+      c.onStateless?.({ payload: "not json" });
+      synced(c);
+    }),
+  ).toBe("synced");
+
+  markPending("u1", "p2");
+  providers.length = 0;
+  const run = syncPendingPages("u1");
+  await vi.waitFor(() => expect(providers.length).toBe(1));
+  latest().config.onStateless?.({ payload: '{"type":"save-failed"}' });
+  synced(latest().config);
+  await run;
+  expect(pendingPages("u1")).toEqual(["p2"]);
+  clearPending("u1", "p2");
+});
+
 test("background sync does not take a failed token fetch for a refusal", async () => {
   vi.useRealTimers();
   collabToken.mockRejectedValue(new TypeError("Failed to fetch"));

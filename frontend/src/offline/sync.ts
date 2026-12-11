@@ -8,8 +8,9 @@
  * comes back online.
  *
  * A page also leaves the list when the server refuses it (the user lost access). It
- * stays on it when access could not be checked: the API was down, or the token could
- * not be fetched. Those edits exist only on this device.
+ * stays on it when access could not be checked (the API was down, or the token could
+ * not be fetched) and when the collab service says it cannot save the page right now:
+ * it has the edits then, but only in memory, so this device keeps offering them.
  */
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import { useEffect } from "react";
@@ -21,6 +22,15 @@ import { collabUrl, DENIED, openPages, tokenSource } from "@/editor/collab";
 import { clearPending, docName, pendingPages } from "./store";
 
 const TIMEOUT_MS = 20_000;
+
+/** The type of a message the collab service sent to everyone on the page, if it has one. */
+function noticeType(payload: string): unknown {
+  try {
+    return (JSON.parse(payload) as { type?: unknown }).type;
+  } catch {
+    return undefined;
+  }
+}
 
 export type SyncResult = "synced" | "read-only" | "denied" | "unavailable" | "timeout";
 
@@ -38,6 +48,8 @@ export async function syncPage(userId: string, pageId: string): Promise<SyncResu
         clearTimeout(timer);
         resolve(result);
       };
+      // The service tells a newcomer when the page's last save failed ("save-failed").
+      let unsaved = false;
       provider = new HocuspocusProvider({
         url: collabUrl(),
         name: pageId,
@@ -47,9 +59,16 @@ export async function syncPage(userId: string, pageId: string): Promise<SyncResu
           if (scope === "readonly") finish("read-only");
         },
         onAuthenticationFailed: ({ reason }) => finish(!token.failed && reason === DENIED ? "denied" : "unavailable"),
+        onStateless: ({ payload }) => {
+          const type = noticeType(payload);
+          if (type === "save-failed") unsaved = true;
+          else if (type === "save-recovered") unsaved = false;
+        },
         onUnsyncedChanges: ({ number }) => {
-          // Give the server a moment to answer our reply to its own sync step.
-          if (number === 0 && provider?.isSynced) setTimeout(() => finish("synced"), 300);
+          // Give the server a moment to answer our reply to its own sync step. The sync
+          // is finished either way, so the service has the edits and saves them when it
+          // can; "synced" is only for edits it has no trouble storing.
+          if (number === 0 && provider?.isSynced) setTimeout(() => finish(unsaved ? "unavailable" : "synced"), 300);
         },
       });
     });
