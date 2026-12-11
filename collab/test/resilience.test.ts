@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { after, before, beforeEach, test } from "node:test";
+import { after, afterEach, before, beforeEach, test } from "node:test";
 
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import * as Y from "yjs";
@@ -107,6 +107,13 @@ beforeEach(() => {
   flask.stored.clear();
 });
 
+// A test that fails half-way must not leave a client behind that keeps reconnecting:
+// the run would never end and CI would show a timeout instead of the failed test.
+const clients: Client[] = [];
+afterEach(() => {
+  for (const client of clients.splice(0)) client.provider.destroy();
+});
+
 after(async () => {
   for (const server of servers) await server.shutdown(500);
   await new Promise((resolve) => http.close(resolve));
@@ -151,6 +158,7 @@ function connect(ws: string, token: string | (() => Promise<string>), name = DOC
   return new Promise((resolve) => {
     const doc = new Y.Doc();
     const client: Client = { provider: null as unknown as HocuspocusProvider, doc, failures: [], statuses: [], scopes: [], notices: [] };
+    clients.push(client);
     client.provider = new HocuspocusProvider({
       url: ws,
       name,
