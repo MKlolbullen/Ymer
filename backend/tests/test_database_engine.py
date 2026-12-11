@@ -128,6 +128,40 @@ def test_an_expensive_formula_is_empty_and_a_deep_one_is_refused(client, team, p
     assert by_title(client, team, team.tasks, p.t_title)["one"][deep] in (999, None)
 
 
+def test_the_text_formulas_return_in_one_read_is_bounded(client, team, projects, monkeypatch):
+    # One formula may build 100 000 characters, for every row and for every formula
+    # property: a few thousand rows of that is gigabytes in one response. Past the limit
+    # for one read the text results are empty; numbers are still computed.
+    p = projects
+    wide = add_property(
+        client,
+        team,
+        team.tasks,
+        name="Wide",
+        type="formula",
+        config={"expression": f'prop("Name") + "{"w" * 60}"'},
+    )
+    count = add_property(
+        client,
+        team,
+        team.tasks,
+        name="Count",
+        type="formula",
+        config={"expression": 'length(prop("Wide"))'},
+    )
+    got = by_title(client, team, team.tasks, p.t_title)
+    assert [got[t][count["id"]] for t in ("one", "two", "three")] == [63, 63, 65]
+
+    monkeypatch.setattr("ymer.databases.MAX_FORMULA_TEXT", 130)
+    got = by_title(client, team, team.tasks, p.t_title)
+    assert [got[t][wide["id"]] for t in ("one", "two", "three")] == [
+        "one" + "w" * 60,
+        "two" + "w" * 60,
+        None,
+    ]
+    assert [got[t][count["id"]] for t in ("one", "two", "three")] == [63, 63, 0]
+
+
 def test_properties_that_depend_on_each_other_come_back_empty(client, team, projects):
     p = projects
     a = add_property(client, team, team.tasks, name="A", type="formula", config={"expression": "1"})

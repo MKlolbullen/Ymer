@@ -19,7 +19,9 @@ lookup through a relation) counts as that value.
 A formula runs for every row each time its database is read, so one evaluation has to
 stay cheap whatever the formula says. Text a formula builds can be at most ``MAX_TEXT``
 characters and one evaluation handles at most ``MAX_WORK`` characters of text and lists
-in all; past either limit the result is empty, like a division by zero.
+in all; past either limit the result is empty, like a division by zero. What all the
+formulas of one read may return together is bounded where they are run
+(:class:`ymer.databases.Engine`).
 """
 
 import math
@@ -658,11 +660,13 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
 # --- evaluation -----------------------------------------------------------------------
 
 
-def _size(value: Any) -> int:
+def size(value: Any) -> int:
+    """What a value counts for against the limits: its characters, and LIST_ITEM for
+    each item of a list. Numbers, dates and true/false count for nothing."""
     if isinstance(value, str):
         return len(value)
     if isinstance(value, list):
-        return LIST_ITEM * len(value) + sum(_size(v) for v in value)
+        return LIST_ITEM * len(value) + sum(size(v) for v in value)
     return 0
 
 
@@ -681,7 +685,7 @@ class _Budget:
         self.left = MAX_WORK
 
     def spend(self, value: Any) -> None:
-        self.left -= _size(value)
+        self.left -= size(value)
         if self.left < 0:
             raise _TooExpensive
 

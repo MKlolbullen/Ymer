@@ -35,6 +35,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ymer.formulas import FormulaError, compile_formula, evaluate, references
+from ymer.formulas import size as formula_size
 from ymer.models import (
     DatabaseProperty,
     DatabaseRelation,
@@ -102,6 +103,11 @@ FILTER_OPS = {
 MAX_TEXT = 10_000
 MAX_TITLE = 2_000
 MAX_FILES = 50
+# Characters of text the formulas of one read may return in all (ymer.formulas.size).
+# One formula can build 100 000 from nothing, for every row and every formula property,
+# and a read returns every row: without this a small database could answer in gigabytes.
+# A response anywhere near this size is already of no use to anyone.
+MAX_FORMULA_TEXT = 20_000_000
 FILE_LINK = re.compile(r"^(https?|s3|gs|minio|ftp|sftp)://\S+$", re.IGNORECASE)
 
 
@@ -591,6 +597,7 @@ class Engine:
         self._visible: dict[uuid.UUID, bool] = {}
         self._users: dict[str, str] = {}
         self._members: dict[str, str] | None = None
+        self._formula_text = 0
 
     # schema and rows
 
@@ -848,7 +855,13 @@ class Engine:
             columns[name] = self.plain_column(ref) if ref is not None else {}
         out = {}
         for row in rows:
-            out[row.id] = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid))
+            value = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid))
+            if isinstance(value, str | list):
+                # Past MAX_FORMULA_TEXT for this read, text results are empty.
+                self._formula_text += formula_size(value)
+                if self._formula_text > MAX_FORMULA_TEXT:
+                    value = None
+            out[row.id] = value
         return out
 
 
