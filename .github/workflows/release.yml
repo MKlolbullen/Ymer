@@ -795,6 +795,21 @@ jobs:
           # Apple Silicon refuses code without at least an ad-hoc signature.
           codesign --verify --deep --strict "$RUNNER_TEMP/Ymer.app"
           codesign -dv "$RUNNER_TEMP/Ymer.app" 2>&1 | grep -E 'Signature|Identifier|TeamIdentifier' || true
+          # Plain-http servers by name (http://ymer.lan:8080) need the App Transport
+          # Security exception from desktop/src-tauri/Info.macos.plist. Any of the
+          # narrower keys would make macOS ignore NSAllowsArbitraryLoads.
+          plist="$RUNNER_TEMP/Ymer.app/Contents/Info.plist"
+          ats="$(plutil -extract NSAppTransportSecurity.NSAllowsArbitraryLoads raw -o - "$plist" || true)"
+          if [[ "$ats" != true ]]; then
+            echo "::error::Info.plist lacks NSAppTransportSecurity.NSAllowsArbitraryLoads = true (got '$ats')."
+            exit 1
+          fi
+          for key in NSAllowsLocalNetworking NSAllowsArbitraryLoadsInWebContent NSAllowsArbitraryLoadsForMedia; do
+            if plutil -extract "NSAppTransportSecurity.$key" raw -o - "$plist" >/dev/null 2>&1; then
+              echo "::error::Info.plist sets NSAppTransportSecurity.$key, which makes macOS ignore NSAllowsArbitraryLoads."
+              exit 1
+            fi
+          done
           "$binary" > "$RUNNER_TEMP/app.log" 2>&1 &
           pid=$!
           sleep 20

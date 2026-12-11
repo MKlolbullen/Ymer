@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the macOS app's Info.plist (bundle.macOS.infoPlist in tauri.conf.json).
+     Not named Info.plist: the Tauri CLI would merge that into the iOS app as well. -->
+<plist version="1.0">
+<dict>
+  <!-- The app opens whatever Ymer server the user types, often plain http on the
+       local network (http://ymer.lan:8080). App Transport Security would block http
+       to any name that is not an IP address. Do not add NSAllowsLocalNetworking or
+       NSAllowsArbitraryLoadsInWebContent here: with either present, macOS ignores
+       NSAllowsArbitraryLoads. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+  </dict>
+</dict>
+</plist>
