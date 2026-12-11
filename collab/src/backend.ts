@@ -80,6 +80,22 @@ export class Backend {
     });
   }
 
+  /**
+   * Whether Flask and its database answer right now. Asks for a document that cannot
+   * exist: "not found" means both work.
+   */
+  async answers(): Promise<boolean> {
+    try {
+      const response = await fetch(this.url("/documents/00000000-0000-0000-0000-000000000000"), {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      });
+      return response.status < 500;
+    } catch {
+      return false;
+    }
+  }
+
   /** The stored Yjs state, or null for a document nobody has written to yet. */
   fetchDocument(documentName: string): Promise<Uint8Array | null> {
     return this.retrying(async () => {

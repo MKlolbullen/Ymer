@@ -433,12 +433,32 @@ test("a token for another user does not pass a re-check", async () => {
   client.provider.destroy();
 });
 
+/** A client that connects normally and then never answers a request for a fresh token. */
+function connectSilent(ws: string) {
+  let asked = 0;
+  return connect(ws, () => (asked++ === 0 ? Promise.resolve("alice-token") : new Promise<string>(() => {})));
+}
+
 test("a client that does not answer a re-check is disconnected", async () => {
   const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 150 });
-  let asked = 0;
-  const silent = await connect(ws, () => (asked++ === 0 ? Promise.resolve("alice-token") : new Promise<string>(() => {})));
+  const silent = await connectSilent(ws);
   await until(() => silent.statuses.includes("disconnected"), "the silent client to be dropped");
   assert.equal(server.hocuspocus.getConnectionsCount(), 0);
+  silent.provider.destroy();
+});
+
+test("while Flask is down a client that cannot answer a re-check is kept", async () => {
+  // With the API down a browser cannot fetch a fresh token, so silence says nothing.
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 150 });
+  const silent = await connectSilent(ws);
+  flask.getStatus = 503;
+  await sleep(700);
+  assert.deepEqual(silent.statuses.filter((s) => s === "disconnected"), []);
+  assert.equal(server.hocuspocus.getConnectionsCount(), 1);
+
+  // Flask is back: the next unanswered re-check closes the connection.
+  flask.getStatus = 200;
+  await until(() => silent.statuses.includes("disconnected"), "the silent client to be dropped");
   silent.provider.destroy();
 });
 

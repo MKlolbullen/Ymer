@@ -129,7 +129,8 @@ export function createServer(config: Config, backend = new Backend(config.backen
   // lives two minutes. So every open connection is asked for a fresh token now and then
   // (the provider answers on its own) and Flask checks that one. A connection that lost
   // access, lost write access, or does not answer is closed; the client then reconnects
-  // and is refused or gets its new role.
+  // and is refused or gets its new role. While Flask is down nothing can be checked (a
+  // client cannot even get a token), so then connections are kept and asked again later.
   const checks = new WeakMap<Connection, AccessCheck>();
   let sweeper: NodeJS.Timeout | null = null;
 
@@ -142,17 +143,32 @@ export function createServer(config: Config, backend = new Backend(config.backen
 
   function sweep(instance: Hocuspocus): void {
     const now = Date.now();
+    const silent: Connection[] = [];
     for (const document of instance.documents.values()) {
       for (const connection of document.getConnections()) {
         const check = checks.get(connection);
         if (!check || check.verifying) continue;
         if (check.asked !== null) {
-          if (now - check.asked >= config.reauthTimeout) drop(connection, UNAUTHORIZED);
+          if (now - check.asked >= config.reauthTimeout) silent.push(connection);
         } else if (now - check.since >= config.reauthInterval) {
           check.asked = now;
           connection.requestToken();
         }
       }
+    }
+    if (silent.length > 0) void settleSilent(silent);
+  }
+
+  /** Connections that did not answer in time: close them, unless the reason is that Flask is down. */
+  async function settleSilent(connections: Connection[]): Promise<void> {
+    const waiting = connections.map((connection) => checks.get(connection)).filter((check) => check !== undefined);
+    for (const check of waiting) check.verifying = true;
+    const flaskAnswers = await backend.answers();
+    for (const connection of connections) {
+      const check = checks.get(connection);
+      if (!check) continue;
+      if (flaskAnswers) drop(connection, UNAUTHORIZED);
+      else checks.set(connection, { since: Date.now(), asked: null, verifying: false });
     }
   }
 
