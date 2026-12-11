@@ -59,11 +59,12 @@ def add_event(
 ) -> FactoryRunEvent:
     """Add a line in the caller's transaction (it commits it, or not)."""
     # What a command printed is text from outside (a test may dump a binary file):
-    # without what PostgreSQL cannot store, or the line would fail to save.
-    title = storable_text(redact(title) or "")
-    detail = redact(detail)
+    # without what PostgreSQL cannot store, or the line would fail to save. That comes
+    # out before secrets do: one with NUL between its letters (UTF-16 output) matches
+    # nothing until then, and would be left readable once they are gone.
+    title = redact(storable_text(title or "")) or ""
     if detail is not None:
-        detail = storable_text(detail)
+        detail = redact(storable_text(detail)) or ""
         if len(detail) > DETAIL_CHARS:
             detail = detail[:DETAIL_CHARS] + "\n… [cut]"
     event = FactoryRunEvent(
