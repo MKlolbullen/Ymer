@@ -41,6 +41,7 @@ MAX_FILES = 3000
 MAX_PAGES = 1000
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
+_ENCRYPTED = 0x1  # a zip entry's flag bit: its content needs a password
 
 DOC_EXTENSIONS = (".md", ".markdown")
 _NOTION_ID = re.compile(r"\s+([0-9a-f]{32})$")
@@ -133,22 +134,36 @@ class _Reader:
         self.files.append(SourceFile(path, data))
 
     def unzip(self, data: bytes, *, depth: int) -> None:
+        # A zip that is damaged, or made by something unusual, fails inside the zip
+        # library in many ways (BadZipFile, zlib.error, OSError, ValueError, ...). Only
+        # the library is called inside these try blocks, so any of them means that.
         try:
             archive = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile as exc:
+        except Exception as exc:  # noqa: BLE001
             raise ImportProblem("That zip file could not be opened.") from exc
         with archive:
             for info in archive.infolist():
                 if info.is_dir():
                     continue
+                if info.flag_bits & _ENCRYPTED:
+                    raise ImportProblem(
+                        "That zip file is password-protected. Unpack it and import the "
+                        "files or the folder instead."
+                    )
                 if self.total + info.file_size > MAX_TOTAL_BYTES:
                     raise ImportProblem(
                         "That import is larger than "
                         f"{MAX_TOTAL_BYTES // (1024 * 1024)} MB unpacked."
                     )
-                with archive.open(info) as handle:
-                    # Read at most one byte more than allowed, whatever the header claims.
-                    content = handle.read(MAX_TOTAL_BYTES - self.total + 1)
+                try:
+                    with archive.open(info) as handle:
+                        # Read at most one byte more than allowed, whatever the header claims.
+                        content = handle.read(MAX_TOTAL_BYTES - self.total + 1)
+                except Exception as exc:  # noqa: BLE001
+                    raise ImportProblem(
+                        "That zip file could not be read: it is damaged, or packed in a "
+                        "way Ymer cannot unpack."
+                    ) from exc
                 self.add(info.filename, content, depth=depth)
 
 

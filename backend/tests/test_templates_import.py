@@ -267,6 +267,58 @@ def test_imports_with_nothing_to_import_or_bad_zips_are_refused():
         read_uploads([("broken.zip", b"not a zip")])
 
 
+def damaged_zips() -> dict[str, bytes]:
+    """Zips the library opens but then cannot read a file out of, one way or another."""
+
+    def packed(method: int = zipfile.ZIP_DEFLATED, body: bytes = b"# Hello\n\nworld") -> bytearray:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", method) as archive:
+            archive.writestr("Notes.md", body)
+        return bytearray(buffer.getvalue())
+
+    def directory(data: bytearray) -> int:
+        return data.find(b"PK\x01\x02")
+
+    def body_at(data: bytearray) -> int:
+        return data.find(b"Notes.md") + len("Notes.md")
+
+    protected = packed()
+    protected[6] |= 1  # the "encrypted" flag, in the file's header and in the directory
+    protected[directory(protected) + 8] |= 1
+    deflate = packed(body=b"x" * 5000)
+    deflate[body_at(deflate) + 5] ^= 0xFF
+    checksum = packed(zipfile.ZIP_STORED)
+    checksum[body_at(checksum)] ^= 0xFF
+    bzip = packed(zipfile.ZIP_BZIP2, body=b"x" * 5000)
+    bzip[body_at(bzip) + 12] ^= 0xFF
+    method = packed()
+    method[8] = method[directory(method) + 10] = 99  # a compression method nobody has
+    header = packed()  # the directory points at a file header that is not there
+    header[directory(header) + 42 : directory(header) + 46] = b"\xff\xff\xff\x7f"
+    start = packed()  # the directory is said to start further on than it does
+    start[start.rfind(b"PK\x05\x06") + 17] = 0x6F
+    return {
+        "protected": bytes(protected),
+        "deflate": bytes(deflate),
+        "checksum": bytes(checksum),
+        "bzip": bytes(bzip),
+        "method": bytes(method),
+        "header": bytes(header),
+        "start": bytes(start),
+    }
+
+
+@pytest.mark.parametrize("kind", sorted(damaged_zips()))
+def test_zips_that_cannot_be_read_are_refused(kind):
+    # Each of these raised something else than BadZipFile from inside the zip library
+    # (RuntimeError, zlib.error, OSError, NotImplementedError, ValueError): a 500.
+    wanted = "password-protected" if kind == "protected" else "could not be (read|opened)"
+    with pytest.raises(ImportProblem, match=wanted):
+        read_uploads([("export.zip", damaged_zips()[kind])])
+    with pytest.raises(ImportProblem, match=wanted):  # also one level down
+        read_uploads([("outer.zip", zipped({"inner.zip": damaged_zips()[kind]}))])
+
+
 def test_every_builtin_template_plans_cleanly():
     today = date(2026, 11, 25)
     for template in PAGE_TEMPLATES + WORKSPACE_TEMPLATES:
@@ -393,6 +445,11 @@ def test_import_permissions_and_bad_uploads(client, team, db):
     resp = upload(client, team, {"photo.png": PNG})
     assert resp.status_code == 422
     assert "Nothing to import" in resp.get_json()["message"]
+    for kind, data in damaged_zips().items():
+        resp = upload(client, team, {"export.zip": data})
+        assert resp.status_code == 422, kind
+        assert "zip" in resp.get_json()["message"]
+    assert db.query(Page).count() == 0
     resp = client.post(
         f"{team.base}/import",
         data={},
