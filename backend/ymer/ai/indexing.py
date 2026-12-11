@@ -17,10 +17,11 @@ import hashlib
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Iterable
 
 from flask import current_app, has_app_context
-from sqlalchemy import delete, select, true
+from sqlalchemy import delete, func, select, true, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -145,35 +146,67 @@ def _hash(model: str, text: str) -> str:
     return hashlib.sha256(f"{model}\0{text}".encode()).hexdigest()
 
 
-def index_page(session: Session, page: Page, embedder: Embedder) -> int:
-    """Bring ``page``'s chunks up to date. Returns how many were embedded. Caller commits."""
-    wanted = page_chunks(session, page)
+def _to_embed(session: Session, page: Page, model: str) -> dict[str, str]:
+    """The chunks ``page`` should have and has no row for yet, as text by content hash.
+    Reads only, so it locks nothing."""
+    have = Counter(
+        session.scalars(
+            select(AiChunk.content_hash).where(AiChunk.page_id == page.id, AiChunk.model == model)
+        )
+    )
+    want: Counter[str] = Counter()
+    texts: dict[str, str] = {}
+    for _, text in page_chunks(session, page):
+        digest = _hash(model, text)
+        want[digest] += 1
+        texts[digest] = text
+    return {digest: texts[digest] for digest in want if want[digest] > have[digest]}
+
+
+def _embed(embedder: Embedder, texts: dict[str, str]) -> dict[str, list[float]]:
+    """A vector for each text, by content hash. This is the slow part (the network)."""
+    digests = list(texts)
+    vectors: dict[str, list[float]] = {}
+    for start in range(0, len(digests), EMBED_BATCH):
+        batch = digests[start : start + EMBED_BATCH]
+        embedded = embedder.embed([texts[digest] for digest in batch])
+        vectors.update(zip(batch, embedded, strict=True))
+    return vectors
+
+
+def _write_chunks(
+    session: Session, page: Page, model: str, vectors: dict[str, list[float]]
+) -> tuple[int, bool]:
+    """Replace ``page``'s rows with its chunks as they are now, taking new embeddings
+    from ``vectors``. Returns how many rows were added, and whether the page is now up
+    to date: it is not when a chunk has no vector, which happens when the page changed
+    after the vectors were made. Such a chunk is left out until it is embedded."""
     existing = {
         c.content_hash: c
         for c in session.scalars(
-            select(AiChunk).where(AiChunk.page_id == page.id, AiChunk.model == embedder.model)
+            select(AiChunk).where(AiChunk.page_id == page.id, AiChunk.model == model)
         )
     }
     keep: set[uuid.UUID] = set()
     new: list[tuple[int, uuid.UUID | None, str, str]] = []
-    for position, (row_id, text) in enumerate(wanted):
-        digest = _hash(embedder.model, text)
+    complete = True
+    for position, (row_id, text) in enumerate(page_chunks(session, page)):
+        digest = _hash(model, text)
         chunk = existing.get(digest)
         if chunk is not None and chunk.id not in keep:
             keep.add(chunk.id)
             chunk.position = position
-        else:
+        elif digest in vectors:
             new.append((position, row_id, text, digest))
-    vectors: list[list[float]] = []
-    for start in range(0, len(new), EMBED_BATCH):
-        vectors.extend(embedder.embed([text for _, _, text, _ in new[start : start + EMBED_BATCH]]))
+        else:
+            complete = False
     session.execute(
         delete(AiChunk).where(
             AiChunk.page_id == page.id,
             ~AiChunk.id.in_(keep) if keep else true(),
         )
     )
-    for (position, row_id, text, digest), vector in zip(new, vectors, strict=True):
+    for position, row_id, text, digest in new:
         session.add(
             AiChunk(
                 workspace_id=page.workspace_id,
@@ -182,11 +215,17 @@ def index_page(session: Session, page: Page, embedder: Embedder) -> int:
                 position=position,
                 content=text,
                 content_hash=digest,
-                model=embedder.model,
-                embedding=vector,
+                model=model,
+                embedding=vectors[digest],
             )
         )
-    return len(new)
+    return len(new), complete
+
+
+def index_page(session: Session, page: Page, embedder: Embedder) -> int:
+    """Bring ``page``'s chunks up to date. Returns how many were embedded. Caller commits."""
+    vectors = _embed(embedder, _to_embed(session, page, embedder.model))
+    return _write_chunks(session, page, embedder.model, vectors)[0]
 
 
 # --- the queue ------------------------------------------------------------------------
@@ -235,10 +274,66 @@ def _run_job(session: Session, page_id: uuid.UUID, embedder: Embedder) -> bool:
         return False
 
 
+# The advisory lock a worker holds while it indexes a page: this number ("YMIX") with a
+# number from the page's id. Two-number locks never meet the one-number locks used
+# elsewhere; two pages that share a number only take turns.
+CLAIM_SPACE = 0x59_4D_49_58
+
+
+def _claim(session: Session, page_id: uuid.UUID) -> bool:
+    key = int.from_bytes(page_id.bytes[:4], "big", signed=True)
+    return bool(session.scalar(select(func.pg_try_advisory_xact_lock(CLAIM_SPACE, key))))
+
+
+def _index_queued(session: Session, page_id: uuid.UUID, embedder: Embedder) -> bool:
+    """Index one queued page, in a transaction of its own. True if its job is done.
+
+    While the embedder is called (the network, possibly for minutes) the worker holds
+    only an advisory lock, which nothing but another worker asks for. A page save marks
+    the job's row, so it would wait for a lock on that row; the row is therefore locked
+    only for the final write, which is quick. A worker that dies loses its claim with
+    its connection and leaves the job as it was.
+    """
+    model = embedder.model
+    if not _claim(session, page_id):
+        return False  # another worker is on this page
+    queued = select(AiIndexJob.page_id).where(AiIndexJob.page_id == page_id)
+    if session.scalar(queued.where(AiIndexJob.attempts < MAX_ATTEMPTS)) is None:
+        return False  # that worker finished it between our look at the queue and now
+    page = session.get(Page, page_id)
+    if page is None:
+        return True
+    try:
+        vectors = _embed(embedder, _to_embed(session, page, model))
+    except AiError as exc:
+        session.execute(
+            update(AiIndexJob)
+            .where(AiIndexJob.page_id == page_id)
+            .values(attempts=AiIndexJob.attempts + 1, last_error=str(exc)[:1000])
+        )
+        log.warning("Indexing page %s failed: %s", page_id, exc)
+        return False
+    # From here a save of this page waits for us (and we for one that is committing),
+    # so what is read next is what the page holds when the job is taken off the queue.
+    if session.scalar(queued.with_for_update()) is None:
+        return True  # the page was deleted meanwhile, and its job with it
+    session.expire_all()
+    page = session.get(Page, page_id)
+    if page is None:
+        return True
+    _, complete = _write_chunks(session, page, model, vectors)
+    if complete:
+        session.execute(delete(AiIndexJob).where(AiIndexJob.page_id == page_id))
+    # Otherwise the page changed while it was being embedded. What is still right is
+    # kept, and the job stays queued for the rest.
+    return complete
+
+
 def process_queue(session: Session, embedder: Embedder, limit: int = 20) -> int:
     """Index up to ``limit`` queued pages, oldest first. Returns how many were done.
 
-    Rows are locked with SKIP LOCKED, so several workers can share the queue.
+    Each page is claimed, indexed and committed by itself, so several workers can share
+    the queue and a page save never waits for the embedder (see ``_index_queued``).
     """
     ids = list(
         session.scalars(
@@ -246,13 +341,17 @@ def process_queue(session: Session, embedder: Embedder, limit: int = 20) -> int:
             .where(AiIndexJob.attempts < MAX_ATTEMPTS)
             .order_by(AiIndexJob.enqueued_at)
             .limit(limit)
-            .with_for_update(skip_locked=True)
         )
     )
+    session.commit()
     done = 0
     for page_id in ids:
-        done += _run_job(session, page_id, embedder)
-    session.commit()
+        try:
+            done += _index_queued(session, page_id, embedder)
+            session.commit()
+        except BaseException:
+            session.rollback()  # gives up the claim; the job is as it was
+            raise
     return done
 
 
