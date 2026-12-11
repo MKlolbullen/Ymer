@@ -2,10 +2,10 @@
 //!
 //! It mirrors the web app's service worker cache (frontend/vite.config.ts): GET
 //! requests under /api except sign-in, health, AI, customer portal links and
-//! downloads, network first. The
-//! phone apps need their own copy because iOS web views run no service worker for an
-//! address chosen at run time. Entries live in the app's private data folder and are
-//! dropped when someone signs in or out, or when the server changes.
+//! downloads, network first. The phone apps need their own copy because iOS web
+//! views run no service worker for an address chosen at run time. Entries live in the
+//! app's private data folder and are dropped when someone signs in or out, or when
+//! the server changes.
 
 use std::fs;
 use std::io;
