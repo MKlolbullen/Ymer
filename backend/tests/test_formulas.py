@@ -256,6 +256,14 @@ def test_changing_case_cannot_grow_text_past_the_cap():
     assert run('lower(prop("T"))', T="İ" * (MAX_TEXT // 2 + 1)) is None
 
 
+def test_writing_out_a_long_list_cannot_make_text_past_the_cap():
+    names = ["n" * 48] * 2000  # 50 characters each with the ", " between them
+    assert len(run('format(prop("L"))', L=names)) == MAX_TEXT - 2
+    assert run('format(prop("L"))', L=[*names, "x"]) is None
+    assert run('toText(prop("L"))', L=[*names, "x"]) is None
+    assert run('format(prop("L"))', L=["a", 2, True]) == "a, 2, true"
+
+
 def test_rounding_to_the_last_digit_a_number_can_have():
     assert run("round(2, 308)") == 2
     assert run("round(1.5, 308)") == 1.5

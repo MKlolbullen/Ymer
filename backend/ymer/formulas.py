@@ -593,6 +593,12 @@ def _cased(change: Callable[[str], str]) -> Callable[[Any], str]:
     return get
 
 
+def _format(value: Any) -> str:
+    text = to_text(value)
+    _fits(len(text))  # a long list, written out
+    return text
+
+
 def _length(value: Any) -> int:
     if isinstance(value, list):
         return len(value)
@@ -671,8 +677,8 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
     "upper": (_cased(str.upper), 1, 1),
     "contains": (_contains, 2, 2),
     "replace": (_replace, 3, 3),
-    "format": (to_text, 1, 1),
-    "totext": (to_text, 1, 1),
+    "format": (_format, 1, 1),
+    "totext": (_format, 1, 1),
     "tonumber": (_to_number, 1, 1),
     "today": (lambda: date.today().isoformat(), 0, 0),
     "now": (lambda: datetime.now().replace(microsecond=0).isoformat(), 0, 0),
