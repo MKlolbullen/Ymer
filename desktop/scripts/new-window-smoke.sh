@@ -80,9 +80,12 @@ echo "\$*" >>"$work/browser.log"
 EOF
 chmod +x "$work/bin/xdg-open"
 
-Xvfb :97 -screen 0 1400x900x24 -nolisten tcp >"$work/xvfb.log" 2>&1 &
+# Xvfb picks a free display number itself and writes it to the file.
+Xvfb -displayfd 3 -screen 0 1400x900x24 -nolisten tcp 3>"$work/display" >"$work/xvfb.log" 2>&1 &
 pids+=($!)
-export DISPLAY=:97
+wait_for 10 test -s "$work/display" || fail "the virtual display did not start"
+DISPLAY=":$(cat "$work/display")"
+export DISPLAY
 wait_for 10 xdotool getdisplaygeometry >/dev/null 2>&1 || fail "the virtual display did not start"
 
 # A fresh profile: the app starts at its server picker.
@@ -109,7 +112,8 @@ click_page() {
   xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT / 2))" click 1
 }
 app_windows() { xdotool search --onlyvisible --pid "$app_pid" 2>/dev/null | wc -l; }
-page_loads() { grep -c '^/ ' "$work/requests.log" 2>/dev/null || echo 0; }
+# grep -c prints 0 itself when nothing matches.
+page_loads() { grep -c '^/ ' "$work/requests.log" 2>/dev/null || true; }
 
 start_app
 eval "$(xdotool getwindowgeometry --shell "$window")"
