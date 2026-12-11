@@ -101,9 +101,9 @@ it goes live; one stopped that way is deployed again by hand once paid.
   names only on API versions before `2025-03-31.basil`. On later versions Ymer asks Stripe
   which invoice the PaymentIntent paid (`GET /v1/invoice_payments`, once per delivery, and
   only when the refund matches nothing Ymer knows). Stripe is waiting for its webhook's
-  answer meanwhile, so the lookup waits at most 5 seconds (less when `YMER_BILLING_TIMEOUT`
-  is lower). If Stripe cannot be asked, or does not answer in that time, the refund is
-  answered 503 and not kept, so it comes again later.
+  answer meanwhile, so the lookup gives up after 5 seconds without an answer (sooner when
+  `YMER_BILLING_TIMEOUT` is lower). If Stripe cannot be asked, or does not answer in that
+  time, the refund is answered 503 and not kept, so it comes again later.
 - A subscription the provider ended stays ended, even when its first payment arrives
   later; a failed attempt of an invoice that was paid is ignored; an older Stripe refund
   total never lowers a newer one.

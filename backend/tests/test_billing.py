@@ -24,7 +24,7 @@ from ymer.billing import base as base_mod
 from ymer.billing import paddle as paddle_mod
 from ymer.billing import service
 from ymer.billing import stripe as stripe_mod
-from ymer.billing.base import WebhookError, format_amount, parse_amount
+from ymer.billing.base import BillingError, WebhookError, format_amount, parse_amount
 from ymer.db import db_session
 from ymer.factory.runner import work_deploys_once, work_once
 from ymer.models import (
@@ -1507,6 +1507,33 @@ def test_a_refund_comes_again_when_stripe_cannot_be_asked(client, shop, api):
     assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
     db_session.expire_all()
     assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_a_provider_answer_that_is_not_an_object_is_refused_for_every_call(api):
+    # The check sits where both providers' calls go through, not in the refund lookup.
+    for odd in ([], "busy", None, 7):
+        api.lookup_answer = odd
+        with pytest.raises(BillingError, match="Paddle sent an answer Ymer could not read"):
+            base_mod.call(
+                "Paddle",
+                "GET",
+                f"{api.url}/v1/invoice_payments?any=call",
+                headers={},
+                data=None,
+                timeout=5,
+                message=lambda detail: None,
+            )
+    api.lookup_answer = {"data": []}
+    answer = base_mod.call(
+        "Paddle",
+        "GET",
+        f"{api.url}/v1/invoice_payments?any=call",
+        headers={},
+        data=None,
+        timeout=5,
+        message=lambda detail: None,
+    )
+    assert answer == {"data": []}
 
 
 def test_a_slow_refund_lookup_does_not_keep_stripe_waiting(client, shop, api, monkeypatch):
