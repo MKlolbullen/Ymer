@@ -2,7 +2,7 @@
 # Checks that the Linux desktop client hands links that open a new tab to the
 # user's browser.
 #
-#   desktop/scripts/new-window-smoke.sh <ymer-desktop binary>
+#   desktop/scripts/new-window-smoke.sh <ymer-desktop binary or .AppImage>
 #
 # Attachments, database file cells and Factory previews open with target="_blank"
 # or window.open. Without a new-window handler the web view drops those clicks and
@@ -10,10 +10,15 @@
 # with a stand-in browser (xdg-open) first on PATH, connects it to a test page,
 # clicks a target="_blank" link and a window.open button, and expects both
 # addresses in the stand-in browser, and a blob: window.open refused.
+#
+# The browser must also get the environment the app was started with. The AppImage
+# points GTK, GIO and GSettings at its own copies before it starts the app; a
+# browser that inherited that would load the image's modules and keep paths into a
+# mount that is gone once Ymer quits.
 # Needs python3, Xvfb and xdotool.
 set -euo pipefail
 
-app=$(readlink -f -- "${1:?usage: new-window-smoke.sh <ymer-desktop binary>}")
+app=$(readlink -f -- "${1:?usage: new-window-smoke.sh <ymer-desktop binary or .AppImage>}")
 work=$(mktemp -d)
 pids=()
 cleanup() {
@@ -72,10 +77,12 @@ pids+=($!)
 wait_for 10 test -s "$work/port" || fail "the test server did not start"
 port=$(cat "$work/port")
 
-# The stand-in browser only records what the app asked it to open.
+# The stand-in browser only records what the app asked it to open, and the
+# environment it was started with.
 mkdir -p "$work/bin"
 cat >"$work/bin/xdg-open" <<EOF
 #!/bin/sh
+env >"$work/browser.env"
 echo "\$*" >>"$work/browser.log"
 EOF
 chmod +x "$work/bin/xdg-open"
@@ -91,6 +98,12 @@ wait_for 10 xdotool getdisplaygeometry >/dev/null 2>&1 || fail "the virtual disp
 # A fresh profile: the app starts at its server picker.
 export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" PATH="$work/bin:$PATH"
 export WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1
+# Known values, to compare with what the browser gets.
+data_dirs=/usr/local/share:/usr/share
+export XDG_DATA_DIRS="$data_dirs"
+unset GTK_THEME
+# CI runners and containers have no FUSE: unpack an AppImage instead of mounting it.
+if [[ "$app" == *.AppImage ]]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
@@ -100,6 +113,8 @@ start_app() {
   pids+=("$app_pid")
   wait_for 60 xdotool search --onlyvisible --name '^Ymer$' >/dev/null 2>&1 || fail "no Ymer window appeared"
   window=$(xdotool search --onlyvisible --name '^Ymer$' | head -n1)
+  # An AppImage starts the app as a child, so ask the window whose it is.
+  window_pid=$(xdotool getwindowpid "$window")
   sleep 3
 }
 stop_app() {
@@ -111,7 +126,7 @@ click_page() {
   eval "$(xdotool getwindowgeometry --shell "$window")"
   xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT / 2))" click 1
 }
-app_windows() { xdotool search --onlyvisible --pid "$app_pid" 2>/dev/null | wc -l; }
+app_windows() { xdotool search --onlyvisible --pid "$window_pid" 2>/dev/null | wc -l; }
 # grep -c prints 0 itself when nothing matches.
 page_loads() { grep -c '^/ ' "$work/requests.log" 2>/dev/null || true; }
 
@@ -129,6 +144,20 @@ click_page
 wait_for 15 grep -qx "http://127.0.0.1:$port/opened-blank?a=1&b=2" "$work/browser.log" ||
   fail 'a target="_blank" link did not reach the browser'
 echo 'new-window-smoke: target="_blank" opened in the browser'
+
+# The browser's environment: nothing from the AppImage, the rest as it was.
+wait_for 5 test -s "$work/browser.env" || fail "the stand-in browser did not record its environment"
+appdir=$(tr '\0' '\n' <"/proc/$window_pid/environ" | sed -n 's/^APPDIR=//p')
+if [[ "$app" == *.AppImage && -z "$appdir" ]]; then fail "the AppImage did not set APPDIR for the app"; fi
+if [[ -n "$appdir" ]] && grep -F -- "$appdir" "$work/browser.env"; then
+  fail "the browser was started with paths into the AppImage ($appdir)"
+fi
+if grep -E '^(APPIMAGE|APPDIR|ARGV0|OWD|GTK_THEME)=' "$work/browser.env"; then
+  fail "the browser was started with the AppImage's own variables"
+fi
+grep -qx "XDG_DATA_DIRS=$data_dirs" "$work/browser.env" ||
+  fail "the browser got $(grep '^XDG_DATA_DIRS=' "$work/browser.env" || echo 'no XDG_DATA_DIRS'), not XDG_DATA_DIRS=$data_dirs"
+echo "new-window-smoke: the browser got the environment the app was started with${appdir:+ (AppImage unpacked at $appdir)}"
 
 for mode in winopen blob; do
   echo "$mode" >"$work/mode"

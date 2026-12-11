@@ -668,6 +668,12 @@ jobs:
           npm ci
           npm run icons
           npx tauri build --ci ${{ matrix.args }}
+      # What the AppImage's start script changes in the environment, and what the
+      # browser must get instead. After the build, which makes the icons.
+      - name: Unit tests
+        if: matrix.name == 'Linux'
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib
       - name: Collect the installers
         shell: bash
         env:
@@ -715,9 +721,16 @@ jobs:
             for f in dist/*; do mv "$f" "dist/Ymer-Desktop-${f#*_}"; done
           fi
           ls -l dist
+      # The AppImage too: it starts the app with its own libraries first in the
+      # environment, and the browser must not inherit that.
       - name: Links that open a new tab reach the browser
         if: matrix.name == 'Linux'
-        run: desktop/scripts/new-window-smoke.sh desktop/src-tauri/target/release/ymer-desktop
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          desktop/scripts/new-window-smoke.sh desktop/src-tauri/target/release/ymer-desktop
+          desktop/scripts/new-window-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.AppImage"
       # Each installer must really install and open its window, on a machine that
       # has only what the installer itself brings or asks for.
       - name: Install and start the Linux packages

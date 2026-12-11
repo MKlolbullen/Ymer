@@ -34,12 +34,177 @@ mod desktop {
         if matches!(url.scheme(), "http" | "https") {
             // The launcher can take a moment; keep it off the window's event loop.
             std::thread::spawn(move || {
-                if let Err(e) = open::that_detached(url.as_str()) {
+                if let Err(e) = launch_browser(url.as_str()) {
                     eprintln!("Could not open {url} in the browser: {e}");
                 }
             });
         }
         NewWindowResponse::Deny
+    }
+
+    fn launch_browser(url: &str) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(appdir) = std::env::var("APPDIR").ok().filter(|dir| dir.trim_end_matches('/').starts_with('/')) {
+            return appimage::launch_browser(url, &appdir);
+        }
+        open::that_detached(url)
+    }
+
+    /// The AppImage starts the app through AppRun, which puts the image first in
+    /// LD_LIBRARY_PATH and PATH, points GTK, GIO, GSettings, gdk-pixbuf, GStreamer,
+    /// Qt, Python and Perl at the image (GTK_PATH, GIO_MODULE_DIR, XDG_DATA_DIRS,
+    /// PYTHONHOME and more), forces GTK_THEME and moves to a folder in the image. A
+    /// browser started like that would load the image's libraries, built for another
+    /// system, and keep paths into a mount that goes away when Ymer quits. The
+    /// browser gets the environment and folder Ymer was started with instead.
+    #[cfg(target_os = "linux")]
+    mod appimage {
+        use std::io;
+        use std::os::unix::process::CommandExt;
+        use std::path::Path;
+        use std::process::Stdio;
+
+        /// What to change in the app's environment for a program outside the image:
+        /// (name, new value), where no value means the variable is removed.
+        pub(super) fn host_environment(
+            appdir: &str,
+            vars: impl IntoIterator<Item = (String, String)>,
+        ) -> Vec<(String, Option<String>)> {
+            let appdir = appdir.trim_end_matches('/');
+            let inside = |path: &str| {
+                path.strip_prefix(appdir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            // AppRun's GTK step puts these two entries in front of the value it found.
+            let added_data_dirs = format!("{appdir}/usr/share:/usr/share:");
+            let mut changes = Vec::new();
+            for (name, value) in vars {
+                // Set by the AppImage runtime and AppRun for the app alone.
+                if matches!(name.as_str(), "APPIMAGE" | "APPDIR" | "ARGV0" | "OWD" | "GTK_THEME") {
+                    changes.push((name, None));
+                    continue;
+                }
+                let mut rest = value.clone();
+                if name == "XDG_DATA_DIRS" {
+                    rest = rest.replacen(&added_data_dirs, "", 1);
+                }
+                // Anything else that points into the image: drop those entries.
+                let kept = rest.split(':').filter(|entry| !inside(entry)).collect::<Vec<_>>().join(":");
+                if kept != value {
+                    changes.push((name, Some(kept).filter(|kept| !kept.is_empty())));
+                }
+            }
+            changes
+        }
+
+        /// What open::that_detached does, with the environment put back first.
+        pub(super) fn launch_browser(url: &str, appdir: &str) -> io::Result<()> {
+            let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+            let changes = host_environment(appdir, vars);
+            // The AppImage runtime keeps the folder the user started Ymer in.
+            let started_in = std::env::var_os("OWD").filter(|dir| Path::new(dir).is_dir());
+            let mut not_started = None;
+            for mut launcher in open::commands(url) {
+                for (name, value) in &changes {
+                    match value {
+                        Some(value) => launcher.env(name, value),
+                        None => launcher.env_remove(name),
+                    };
+                }
+                // Its own process group: Ctrl+C in the terminal that started Ymer
+                // must not close the browser.
+                launcher.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+                launcher.current_dir(started_in.as_deref().unwrap_or("/".as_ref()));
+                match launcher.spawn() {
+                    Ok(mut child) => {
+                        // The launcher may live as long as the browser; this thread
+                        // only waits so that it leaves no zombie.
+                        let status = child.wait()?;
+                        if !status.success() {
+                            eprintln!("{} {url}: {status}", launcher.get_program().to_string_lossy());
+                        }
+                        return Ok(());
+                    }
+                    // Not installed: try the next launcher.
+                    Err(e) => not_started = Some(e),
+                }
+            }
+            Err(not_started.unwrap_or_else(|| io::Error::other("no launcher to try")))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::host_environment;
+
+            fn changes(appdir: &str, vars: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+                host_environment(appdir, vars.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+            }
+            fn removed(name: &str) -> (String, Option<String>) {
+                (name.to_string(), None)
+            }
+            fn set(name: &str, value: &str) -> (String, Option<String>) {
+                (name.to_string(), Some(value.to_string()))
+            }
+
+            /// The values are what the built AppImage gives the app: AppRun's GTK step
+            /// first, then AppRun.wrapped in front of that.
+            #[test]
+            fn the_browser_gets_the_environment_from_before_apprun() {
+                let got = changes(
+                    "/img",
+                    &[
+                        ("APPIMAGE", "/home/u/Ymer.AppImage"),
+                        ("APPDIR", "/img"),
+                        ("ARGV0", "./Ymer.AppImage"),
+                        ("OWD", "/home/u"),
+                        ("GTK_THEME", "Adwaita:light"),
+                        ("GTK_DATA_PREFIX", "/img"),
+                        ("GTK_PATH", "/img//usr/lib/gtk-3.0"),
+                        ("GIO_MODULE_DIR", "/img//usr/lib/gio/modules"),
+                        ("GSETTINGS_SCHEMA_DIR", "/img/usr/share/glib-2.0/schemas/:/img//usr/share/glib-2.0/schemas"),
+                        ("XDG_DATA_DIRS", "/img/usr/share/:/img/usr/share:/usr/share:/usr/local/share:/usr/share"),
+                        ("LD_LIBRARY_PATH", "/img/usr/lib/:/img/usr/lib64/:/img/lib/:"),
+                        ("PYTHONHOME", "/img/usr/"),
+                        ("PATH", "/img/usr/bin/:/img/sbin/:/usr/local/bin:/usr/bin"),
+                        ("PWD", "/img/usr"),
+                        ("HOME", "/home/u"),
+                        // Another folder whose name only starts the same is not the image.
+                        ("OTHER", "/img2/usr"),
+                    ],
+                );
+                assert_eq!(
+                    got,
+                    [
+                        removed("APPIMAGE"),
+                        removed("APPDIR"),
+                        removed("ARGV0"),
+                        removed("OWD"),
+                        removed("GTK_THEME"),
+                        removed("GTK_DATA_PREFIX"),
+                        removed("GTK_PATH"),
+                        removed("GIO_MODULE_DIR"),
+                        removed("GSETTINGS_SCHEMA_DIR"),
+                        set("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+                        removed("LD_LIBRARY_PATH"),
+                        removed("PYTHONHOME"),
+                        set("PATH", "/usr/local/bin:/usr/bin"),
+                        removed("PWD"),
+                    ]
+                );
+            }
+
+            #[test]
+            fn what_was_unset_is_unset_again_and_the_users_own_entries_stay() {
+                let got = changes(
+                    "/img/",
+                    &[
+                        // XDG_DATA_DIRS was not set when Ymer started.
+                        ("XDG_DATA_DIRS", "/img/usr/share/:/img/usr/share:/usr/share:"),
+                        ("LD_LIBRARY_PATH", "/img/usr/lib/:/img/lib/:/opt/lib"),
+                    ],
+                );
+                assert_eq!(got, [removed("XDG_DATA_DIRS"), set("LD_LIBRARY_PATH", "/opt/lib")]);
+            }
+        }
     }
 
     /// The main window is built here rather than from tauri.conf.json ("create":
