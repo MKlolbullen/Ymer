@@ -40,7 +40,7 @@ const flask = {
   getStatus: 200,
   putStatus: 204,
   /** Every PUT: the HTTP status it got and the text of the stored document. */
-  puts: [] as { doc: string; status: number; text: string; userId: string | undefined }[],
+  puts: [] as { doc: string; status: number; text: string; userId: string | undefined; at: number }[],
   stored: new Map<string, Uint8Array>(),
 };
 
@@ -91,7 +91,8 @@ before(async () => {
       if (req.method === "PUT") {
         const state = new Uint8Array(await body(req));
         const status = flask.putStatus;
-        flask.puts.push({ doc: name, status, text: textOf(state), userId: req.headers["x-ymer-user-id"] as string | undefined });
+        const userId = req.headers["x-ymer-user-id"] as string | undefined;
+        flask.puts.push({ doc: name, status, text: textOf(state), userId, at: Date.now() });
         if (status === 204) flask.stored.set(name, state);
         return res.writeHead(status).end();
       }
@@ -359,10 +360,12 @@ test("a refused save is tried again by itself now and then, so it is saved once 
     alice.provider.destroy();
     await until(() => server.hocuspocus.getConnectionsCount() === 0, "the client to leave");
 
-    // Ten times the longest pause of an outage: 300 ms here.
-    const first = Date.now();
-    await until(() => flask.puts.length >= 3, "two slow retries");
-    assert.ok(Date.now() - first >= 500, `two retries took ${Date.now() - first} ms`);
+    // Ten times the longest pause of an outage: 300 ms here, where an outage would be
+    // retried every 30 ms.
+    const before = flask.puts.length;
+    await until(() => flask.puts.length >= before + 2, "two slow retries");
+    const pause = flask.puts[before + 1]!.at - flask.puts[before]!.at;
+    assert.ok(pause >= 250, `retried after ${pause} ms`);
     assert.equal(errors.filter((line) => line.includes("refuses to store")).length, 1, "said once, not on every attempt");
     assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 1);
 
