@@ -2,10 +2,22 @@
 """Database engine v2: formulas, filtered and two-step rollups, date ranges, files and
 people by name, through the HTTP API. The full blueprints are in test_blueprints.py."""
 
+import json
+import time
+
 import pytest
 
-from tests.test_databases import add_property, add_row, db_url, projects, rows, team  # noqa: F401
-from ymer.databases import ROLLUP_FUNCTIONS, rollup
+from tests.test_databases import (  # noqa: F401
+    add_property,
+    add_row,
+    db_url,
+    projects,
+    rows,
+    schema,
+    team,
+)
+from ymer.databases import ITEM_SIZE, MAX_COMPUTED, ROLLUP_FUNCTIONS, computed_size, rollup
+from ymer.formulas import LIST_ITEM, STEP
 
 pytestmark = pytest.mark.db
 
@@ -152,7 +164,7 @@ def test_the_text_formulas_return_in_one_read_is_bounded(client, team, projects,
     got = by_title(client, team, team.tasks, p.t_title)
     assert [got[t][count["id"]] for t in ("one", "two", "three")] == [63, 63, 65]
 
-    monkeypatch.setattr("ymer.databases.MAX_FORMULA_TEXT", 130)
+    monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 130)
     got = by_title(client, team, team.tasks, p.t_title)
     assert [got[t][wide["id"]] for t in ("one", "two", "three")] == [
         "one" + "w" * 60,
@@ -160,6 +172,181 @@ def test_the_text_formulas_return_in_one_read_is_bounded(client, team, projects,
         None,
     ]
     assert [got[t][count["id"]] for t in ("one", "two", "three")] == [63, 63, 0]
+
+
+def formula(client, team, database_id, name, expression):
+    made = add_property(
+        client, team, database_id, name=name, type="formula", config={"expression": expression}
+    )
+    return made["id"]
+
+
+def rollup_of(client, team, database_id, name, relation, target, function, **config):
+    config |= {
+        "relation_property_id": relation,
+        "target_property_id": target,
+        "function": function,
+    }
+    return add_property(client, team, database_id, name=name, type="rollup", config=config)["id"]
+
+
+def test_formulas_that_read_a_long_text_over_and_over_do_not_hold_the_read(client, team):
+    # One evaluation being bounded was not enough: twenty formula properties that each
+    # searched 87 000 dashes for a number 22 times took 50 ms for every row, ten seconds
+    # to read ten rows, and as long again to add or change one.
+    for _ in range(10):
+        add_row(client, team, team.tasks)
+    dashes = f'replace(replace("{"-" * 100}", "", "{"-" * 40}"), "", "{"-" * 20}")'
+    text = formula(client, team, team.tasks, "D", dashes)
+    scan = "+".join(['tonumber(prop("D"))'] * 22)
+    scans = [formula(client, team, team.tasks, f"S{i}", scan) for i in range(20)]
+    started = time.process_time()
+    got = rows(client, team, team.tasks, who=team.viewer)
+    took = time.process_time() - started
+    assert took < 4, took  # of this process's own time: it is under a second now
+    assert all(len(r["values"][text]) == 86_960 for r in got)
+    assert all(r["values"][s] is None for r in got for s in scans)
+
+
+def test_the_work_of_one_read_is_bounded(client, team, projects, monkeypatch, caplog):
+    # A read computes every formula and rollup for every row. Each is counted
+    # (ymer.formulas.Work), and when the read has done all it may, the values still to
+    # come are empty: the rest of that property, and the computed properties after it.
+    p = projects
+    double = formula(client, team, team.tasks, "Double", 'prop("Points") * 2')  # three steps
+    after = formula(client, team, team.tasks, "After", 'prop("Double") + 1')
+    total = rollup_of(client, team, p.projects, "Total", p.reverse["id"], p.points, "sum")
+    titles = ("one", "two", "three")
+    got = by_title(client, team, team.tasks, p.t_title)
+    assert [got[t][double] for t in titles] == [6, 10, 2]
+    assert [got[t][after] for t in titles] == [7, 11, 3]
+    assert "computed more" not in caplog.text
+
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", 7 * STEP)
+    got = by_title(client, team, team.tasks, p.t_title)
+    assert [got[t][double] for t in titles] == [6, 10, None]
+    assert [got[t][after] for t in titles] == [None, None, None]
+    assert caplog.text.count("computed more than one read may (work") == 1
+
+    # A rollup: a step for each row it reaches and a list item for each value it reads.
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", 2 * (STEP + LIST_ITEM) + 1)
+    got = by_title(client, team, p.projects, p.p_title)
+    assert (got["Alpha"][total], got["Beta"][total]) == (8, None)
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", 3 * (STEP + LIST_ITEM) + 1)
+    got = by_title(client, team, p.projects, p.p_title)
+    assert (got["Alpha"][total], got["Beta"][total]) == (8, 1)
+
+
+def test_comparing_with_this_row_in_a_rollup_filter_is_counted_as_work(
+    client, team, projects, monkeypatch
+):
+    # The filter runs for every pair of rows, and a value can be a long text or list.
+    p = projects
+    others = rollup_of(
+        client,
+        team,
+        p.projects,
+        "Others",
+        p.reverse["id"],
+        p.points,
+        "sum",
+        filters=[{"property_id": p.t_title, "op": "not_equals", "value": {"this": p.p_title}}],
+    )
+    reach = 2 * (STEP + LIST_ITEM)  # Alpha's two tasks and their points
+    compare = len("Alpha") + len("one") + len("Alpha") + len("two")
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", reach + compare + 1)
+    assert by_title(client, team, p.projects, p.p_title)["Alpha"][others] == 8
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", reach + compare)
+    assert by_title(client, team, p.projects, p.p_title)["Alpha"][others] is None
+
+
+def test_what_rollups_return_is_bounded_with_what_formulas_return(
+    client, team, projects, monkeypatch, caplog
+):
+    # A rollup hands on what it reads once for every linked row, so "show original" over
+    # a formula's text multiplied it by the number of links, outside the formulas' limit.
+    p = projects
+    w = "w" * 60
+    wide = formula(client, team, team.tasks, "Wide", f'prop("Name") + "{w}"')
+    every = rollup_of(client, team, p.projects, "Every", p.reverse["id"], wide, "show_original")
+    last = rollup_of(client, team, p.projects, "Last", p.reverse["id"], wide, "max")
+    count = rollup_of(client, team, p.projects, "Count", p.reverse["id"], p.points, "count_values")
+    got = by_title(client, team, p.projects, p.p_title)
+    assert got["Alpha"][every] == ["one" + w, "two" + w] and got["Beta"][every] == ["three" + w]
+    assert (got["Alpha"][last], got["Alpha"][count]) == ("two" + w, 2)
+
+    # The formula's three texts, and Alpha's list of two of them.
+    monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 63 + 63 + 65 + 2 * (ITEM_SIZE + 63))
+    got = by_title(client, team, p.projects, p.p_title)
+    assert got["Alpha"][every] == ["one" + w, "two" + w] and got["Beta"][every] is None
+    assert (got["Alpha"][last], got["Alpha"][count]) == (None, 2)  # numbers are not text
+    assert caplog.text.count("computed more than one read may (size") == 1
+
+    # One value is not computed from more values than a read could return.
+    monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 2 * ITEM_SIZE - 1)
+    got = by_title(client, team, p.projects, p.p_title)
+    assert (got["Alpha"][count], got["Beta"][count]) == (None, 1)
+
+
+def test_rollups_of_rollups_cannot_multiply_without_end(client, team, monkeypatch):
+    # Two databases linked both ways, and rollups that each show the one before: every
+    # level is as many times larger as a row has links (ten rows a side reached 40 MB
+    # at the sixth level, with nothing but one-letter titles).
+    a, b = team.tasks, team.new_database("B")
+    resp = client.post(
+        db_url(team, a, "/properties"),
+        json={
+            "name": "To B",
+            "type": "relation",
+            "config": {"database_id": b},
+            "two_way": True,
+            "reverse_name": "To A",
+        },
+        headers=team.owner.headers,
+    )
+    to_b, to_a = resp.get_json()["property"]["id"], resp.get_json()["reverse_property"]["id"]
+    b_title = next(x["id"] for x in schema(client, team, b)["properties"] if x["type"] == "title")
+    b_rows = [add_row(client, team, b, {b_title: "x"})["id"] for _ in range(3)]
+    for _ in range(3):
+        add_row(client, team, a, {to_b: b_rows})
+    r1 = rollup_of(client, team, a, "R1", to_b, b_title, "show_original")
+    r2 = rollup_of(client, team, b, "R2", to_a, r1, "show_original")
+    r3 = rollup_of(client, team, a, "R3", to_b, r2, "show_original")
+    r4 = rollup_of(client, team, b, "R4", to_a, r3, "show_original")
+    got = rows(client, team, b)
+    assert [len(r["values"][r2]) for r in got] == [9, 9, 9]
+    assert [len(r["values"][r4]) for r in got] == [81, 81, 81]
+
+    # Each value is "x" and a list item; R1 to R3 for three rows, and one row of R4.
+    one = 1 + ITEM_SIZE
+    monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 3 * (3 + 9 + 27) * one + 81 * one)
+    got = rows(client, team, b)
+    assert [len(r["values"][r2]) for r in got] == [9, 9, 9]
+    assert [r["values"][r4] and len(r["values"][r4]) for r in got] == [81, None, None]
+
+
+def test_text_other_than_ascii_is_counted_as_the_response_sends_it(client, team):
+    # 20 million emoji are 240 MB of JSON: a limit in characters is twelve times too kind.
+    for text in ("plain", "smörgås", "😀" * 5, "a😀å", ""):
+        assert computed_size(text) == len(json.dumps(text)) - 2, text  # less the quotes
+    assert computed_size(["å", 2, None, "x"]) == 4 * ITEM_SIZE + 6 + 1
+    assert computed_size([{"start": "2026-01-01", "end": None}]) == 3 * ITEM_SIZE + 10
+
+    # Five rows of 86 960 emoji each, shown by six rows that link to all five: 31 MB.
+    source = team.new_database("Source")
+    linked = [add_row(client, team, source)["id"] for _ in range(5)]
+    relation = add_property(
+        client, team, team.tasks, name="Rel", type="relation", config={"database_id": source}
+    )
+    for _ in range(6):
+        add_row(client, team, team.tasks, {relation["id"]: linked})
+    emoji = f'replace(replace("{"😀" * 100}", "", "{"😀" * 40}"), "", "{"😀" * 20}")'
+    big = formula(client, team, source, "Big", emoji)
+    every = rollup_of(client, team, team.tasks, "All", relation["id"], big, "show_original")
+    resp = client.get(db_url(team, team.tasks, "/rows"), headers=team.viewer.headers)
+    assert resp.status_code == 200 and len(resp.data) < MAX_COMPUTED
+    shown = [r["values"][every] for r in resp.get_json()["rows"]]
+    assert [v and len(v) for v in shown] == [5, 5, None, None, None, None]
 
 
 def test_properties_that_depend_on_each_other_come_back_empty(client, team, projects):

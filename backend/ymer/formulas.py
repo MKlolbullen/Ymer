@@ -17,11 +17,13 @@ so a formula over a blank row stays blank instead of failing. A list of one valu
 lookup through a relation) counts as that value.
 
 A formula runs for every row each time its database is read, so one evaluation has to
-stay cheap whatever the formula says. Text a formula builds can be at most ``MAX_TEXT``
-characters and one evaluation handles at most ``MAX_WORK`` characters of text and lists
-in all; past either limit the result is empty, like a division by zero. What all the
-formulas of one read may return together is bounded where they are run
-(:class:`ymer.databases.Engine`).
+stay cheap whatever the formula says, and so do all the evaluations of a read together.
+Text a formula builds can be at most ``MAX_TEXT`` characters. Work is counted
+(:class:`Work`): ``STEP`` for each step of the formula, and the size of every text and
+list it reads or makes. One evaluation may do ``MAX_WORK``, and the evaluations of one
+read share a budget kept by the caller (:class:`ymer.databases.Engine`, which also
+bounds what they return together). Past a limit the result is empty, like a division by
+zero.
 """
 
 import math
@@ -35,10 +37,16 @@ MAX_LENGTH = 2000
 MAX_DEPTH = 60
 # Ten times the longest text a property stores, so joining a few long texts still works.
 MAX_TEXT = 100_000
-# Counted in characters; a list item counts as LIST_ITEM of them. Hundreds of times what
-# a formula over ordinary rows handles, and at the very worst tens of milliseconds.
-MAX_WORK = 2_000_000
-LIST_ITEM = 8
+# Work is counted in characters of text. A step of the formula (a value, a property, an
+# operator, a function) counts as STEP of them and so does an item of a list, on top of
+# its own text: about what each costs to handle, so that a unit of work is some ten
+# nanoseconds whatever it is spent on.
+# MAX_WORK is for one evaluation: five times the steps of the longest formula, a list
+# of several thousand values, fifty times the longest text a property stores. At the
+# very worst that is a few milliseconds.
+MAX_WORK = 500_000
+STEP = 50
+LIST_ITEM = STEP
 
 
 class FormulaError(ValueError):
@@ -46,7 +54,7 @@ class FormulaError(ValueError):
 
 
 class _TooExpensive(ArithmeticError):
-    """This evaluation went over MAX_TEXT or MAX_WORK; its result is empty."""
+    """This evaluation went over MAX_TEXT or its budget of work; its result is empty."""
 
 
 # --- tokens ---------------------------------------------------------------------------
@@ -516,6 +524,11 @@ def _numbers(args: list) -> list[float]:
     return out
 
 
+def _average(*args: Any) -> Any:
+    numbers = _numbers(list(args))
+    return sum(numbers) / len(numbers) if numbers else None
+
+
 def _date_between(a: Any, b: Any, unit: Any = "days") -> Any:
     first, second = _as_date(a), _as_date(b)
     if first is None or second is None:
@@ -574,11 +587,21 @@ def _length(value: Any) -> int:
     return len(to_text(value))
 
 
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+
+
 def _to_number(value: Any) -> Any:
-    if isinstance(_scalar(value), str):
-        match = re.search(r"-?\d+(?:[.,]\d+)?", _scalar(value))
-        return float(match.group(0).replace(",", ".")) if match else None
-    return _num(value)
+    text = _scalar(value)
+    if not isinstance(text, str):
+        return _num(value)
+    # The first number in the text, with the minus sign right before it if it has one.
+    # Searching for "-?\d+" finds the same but tries every "-" on its way, which over
+    # a long text of them is several times the work that the text was counted for.
+    match = _NUMBER.search(text)
+    if match is None:
+        return None
+    number = float(match.group(0).replace(",", "."))
+    return -number if text[match.start() - 1 : match.start()] == "-" else number
 
 
 def _date_part(part: str) -> Callable[[Any], Any]:
@@ -628,11 +651,7 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
     "min": (lambda *a: min(_numbers(list(a)), default=None), 1, None),
     "max": (lambda *a: max(_numbers(list(a)), default=None), 1, None),
     "sum": (lambda *a: sum(_numbers(list(a))), 1, None),
-    "average": (
-        lambda *a: (sum(_numbers(list(a))) / len(_numbers(list(a)))) if _numbers(list(a)) else None,
-        1,
-        None,
-    ),
+    "average": (_average, 1, None),
     "concat": (_concat, 1, None),
     "join": (_join, 1, 2),
     "length": (_length, 1, 1),
@@ -661,8 +680,9 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
 
 
 def size(value: Any) -> int:
-    """What a value counts for against the limits: its characters, and LIST_ITEM for
-    each item of a list. Numbers, dates and true/false count for nothing."""
+    """What a value counts for as work: its characters, and LIST_ITEM for each item of
+    a list. A number, a date or true/false on its own counts for nothing more than the
+    step that made it."""
     if isinstance(value, str):
         return len(value)
     if isinstance(value, list):
@@ -673,16 +693,18 @@ def size(value: Any) -> int:
 _SIZED = (str, list)
 
 
-class _Budget:
-    """What one evaluation may still handle. Every text and list a step reads from the
-    row or produces is counted, because a step's work is in proportion to what goes into
-    it and comes out of it. Numbers and the formula's own text are not: the length of
-    the formula bounds them."""
+class Work:
+    """Work that may still be done: by one evaluation, or by everything one read
+    computes, which then passes its own to each :func:`evaluate`.
+
+    Each step of a formula is counted, and every text and list a step reads (from the
+    row, or written in the formula) or produces, because a step's work is in proportion
+    to what goes into it and comes out of it."""
 
     __slots__ = ("left",)
 
-    def __init__(self) -> None:
-        self.left = MAX_WORK
+    def __init__(self, left: int = MAX_WORK) -> None:
+        self.left = left
 
     def spend(self, value: Any) -> None:
         self.left -= size(value)
@@ -690,10 +712,16 @@ class _Budget:
             raise _TooExpensive
 
 
-def _eval(node: Node, lookup: Callable[[str], Any], budget: _Budget) -> Any:
+def _eval(node: Node, lookup: Callable[[str], Any], budget: Work) -> Any:
+    budget.left -= STEP
+    if budget.left < 0:
+        raise _TooExpensive
     kind = node[0]
     if kind == "lit":
-        return node[1]
+        value = node[1]
+        if isinstance(value, str):
+            budget.left -= len(value)
+        return value
     if kind == "prop":
         value = lookup(node[1])
         if isinstance(value, _SIZED):
@@ -735,17 +763,24 @@ def _eval(node: Node, lookup: Callable[[str], Any], budget: _Budget) -> Any:
     return value
 
 
-def evaluate(node: Node, lookup: Callable[[str], Any]) -> Any:
+def evaluate(node: Node, lookup: Callable[[str], Any], shared: Work | None = None) -> Any:
     """Run a compiled formula; ``lookup(name)`` gives a property's plain value.
 
     Returns a number, text, true/false, a date string, a list, or None (empty, or the
     formula could not be computed for this row, such as a division by zero or a result
-    that costs too much to build)."""
+    that costs too much to build).
+
+    ``shared`` is what the evaluations of one read may still do together: this one takes
+    its work from it, and is empty once nothing is left."""
+    allowed = MAX_WORK if shared is None else min(MAX_WORK, shared.left)
+    budget = Work(allowed)
     try:
-        result = _eval(node, lookup, _Budget())
+        result = tidy(_eval(node, lookup, budget))
     except (ArithmeticError, ValueError, TypeError, RecursionError, MemoryError):
-        return None
-    return tidy(result)
+        result = None
+    if shared is not None:
+        shared.left -= allowed - budget.left
+    return result
 
 
 def tidy(value: Any) -> Any:

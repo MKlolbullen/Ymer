@@ -7,7 +7,8 @@ the HTTP layer (``ymer.api.databases``) applies:
 - :class:`Engine` computes columns for one user: stored values, relations, rollups and
   formulas, across databases. Computed properties can build on each other (a rollup of
   a formula of a lookup), so columns are computed on demand and remembered for the
-  request; a loop of properties that depend on each other comes back empty.
+  request; a loop of properties that depend on each other comes back empty. What one
+  read may compute in all is bounded (``MAX_READ_WORK``, ``MAX_COMPUTED``).
 - :class:`RowReader` loads one database's rows with every value filled in (relations
   into a database the user cannot see come back without titles, and rollups over it
   come back empty).
@@ -23,6 +24,7 @@ type (including rollups, which are computed) on one code path; it is fine for th
 thousand rows a team database holds and can move into SQL when it needs to.
 """
 
+import logging
 import math
 import re
 import uuid
@@ -34,7 +36,15 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ymer.formulas import FormulaError, compile_formula, evaluate, references
+from ymer.formulas import (
+    LIST_ITEM,
+    STEP,
+    FormulaError,
+    Work,
+    compile_formula,
+    evaluate,
+    references,
+)
 from ymer.formulas import size as formula_size
 from ymer.models import (
     DatabaseProperty,
@@ -50,6 +60,8 @@ from ymer.models import (
     WorkspaceMember,
 )
 from ymer.permissions import WorkspaceScope
+
+log = logging.getLogger(__name__)
 
 T = PropertyType
 
@@ -103,11 +115,21 @@ FILTER_OPS = {
 MAX_TEXT = 10_000
 MAX_TITLE = 2_000
 MAX_FILES = 50
-# Characters of text the formulas of one read may return in all (ymer.formulas.size).
-# One formula can build 100 000 from nothing, for every row and every formula property,
-# and a read returns every row: without this a small database could answer in gigabytes.
-# A response anywhere near this size is already of no use to anyone.
-MAX_FORMULA_TEXT = 20_000_000
+# What one read may compute. Every read computes the whole database, and computed
+# properties build on each other: one formula can make 100 000 characters from nothing,
+# for every row, and a rollup hands on what it reads once for every linked row, so that
+# rollups of rollups multiply. Without a bound on the read as a whole a small database
+# could keep a worker busy for minutes or answer in gigabytes. Past a limit the computed
+# values still to come are empty, and a warning is logged.
+#
+# The work of formulas and rollups together, as formulas count it (ymer.formulas.Work):
+# some ten nanoseconds a unit, so a few seconds at the very worst. An ordinary formula
+# over ten thousand rows takes about two percent of it, a rollup over as many links less.
+MAX_READ_WORK = 200_000_000
+# The text and lists that formulas and rollups return, in about the bytes they take in
+# the response (computed_size). A response near this size is of no use to anyone.
+MAX_COMPUTED = 20_000_000
+ITEM_SIZE = 8  # what an item of a list takes besides its text
 FILE_LINK = re.compile(r"^(https?|s3|gs|minio|ftp|sftp)://\S+$", re.IGNORECASE)
 
 
@@ -597,7 +619,9 @@ class Engine:
         self._visible: dict[uuid.UUID, bool] = {}
         self._users: dict[str, str] = {}
         self._members: dict[str, str] | None = None
-        self._formula_text = 0
+        self._work = Work(MAX_READ_WORK)
+        self._computed = 0
+        self._warned: set[str] = set()
 
     # schema and rows
 
@@ -741,6 +765,44 @@ class Engine:
             self._plain[prop.id] = out
         return out
 
+    # what one read may compute
+
+    def _spent(self, prop: DatabaseProperty) -> bool:
+        """True once this read has done the work it may (MAX_READ_WORK)."""
+        if self._work.left > 0:
+            return False
+        self._warn("work", prop)
+        return True
+
+    def _full(self, prop: DatabaseProperty) -> bool:
+        """True once this read has computed the text and lists it may (MAX_COMPUTED)."""
+        if self._computed <= MAX_COMPUTED:
+            return False
+        self._warn("size", prop)
+        return True
+
+    def _kept(self, prop: DatabaseProperty, value: Any) -> Any:
+        """A computed value, counted; a text or a list past MAX_COMPUTED is empty."""
+        if not isinstance(value, str | list):
+            return value
+        # A list is at least this large: no need to measure one that cannot fit.
+        least = ITEM_SIZE * len(value) if isinstance(value, list) else len(value)
+        if self._computed + least <= MAX_COMPUTED:
+            least = computed_size(value)
+        self._computed += least
+        return None if self._full(prop) else value
+
+    def _warn(self, limit: str, prop: DatabaseProperty) -> None:
+        if limit not in self._warned:
+            self._warned.add(limit)
+            log.warning(
+                "Reading database %s computed more than one read may (%s, at property %s): "
+                "the formula and rollup values after that are empty.",
+                prop.database_id,
+                limit,
+                prop.id,
+            )
+
     # rollups
 
     def _rollup(self, prop: DatabaseProperty) -> dict[uuid.UUID, Any]:
@@ -785,24 +847,42 @@ class Engine:
         weights_of = self.plain_column(weight) if weight is not None else {}
         options = [o["name"] for o in target.config.get("options", [])]
 
-        out = {}
+        # Work is counted as formulas count it: a step for each row a relation leads
+        # to, and a list item for each value read from it. A row that the work runs out
+        # on is empty, and so is every row after it.
+        out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
+            if self._spent(prop) or (function == "show_original" and self._full(prop)):
+                break
             reached = [row.id]
             for links, conditions in checks:
+                found = [other for here in reached for other in links.get(here, [])]
+                self._work.left -= STEP * len(found)
                 reached = [
                     other
-                    for here in reached
-                    for other in links.get(here, [])
+                    for other in found
                     if all(cond(row.id, other) for cond in conditions)  # type: ignore[misc]
                 ]
             values: list[Any] = []
             pairs: list[tuple[Any, Any]] = []
             for other in reached:
                 flat = _flatten(values_of.get(other))
+                self._work.left -= LIST_ITEM * len(flat)
+                if ITEM_SIZE * (len(values) + len(flat)) > MAX_COMPUTED:
+                    # Two relations can lead to the same rows many times over, each
+                    # time with all their values: more than a read could return.
+                    self._warn("size", prop)
+                    break
+                if self._work.left <= 0:
+                    break
                 values.extend(flat)
                 if weight is not None:
                     pairs.append((_one(values_of.get(other)), _one(weights_of.get(other))))
-            out[row.id] = rollup(function, values, len(reached), pairs=pairs, options=options)
+            else:
+                if self._work.left > 0:
+                    out[row.id] = self._kept(
+                        prop, rollup(function, values, len(reached), pairs=pairs, options=options)
+                    )
         return out
 
     def _condition(self, here_db: uuid.UUID, there_db: uuid.UUID | None, flt: Any):
@@ -822,11 +902,18 @@ class Engine:
             own = self.column(mine)
 
             def compare(this_id: uuid.UUID, other: uuid.UUID) -> bool:
+                if self._work.left <= 0:
+                    return False  # the row being computed comes out empty (_rollup)
                 wanted = _comparable(own.get(this_id))
                 if wanted in (None, []):
                     # Nothing to compare with: only "is not" style filters pass.
                     return op in {"not_equals", "not_contains", "not_in"}
-                return _matches(prop, column.get(other), op, wanted)
+                # Each of this row's values is compared with the related row's, for
+                # every pair of rows: work, when either is a long text or list.
+                theirs = column.get(other)
+                times = len(wanted) if isinstance(wanted, list) else 1
+                self._work.left -= formula_size(wanted) + times * formula_size(theirs)
+                return _matches(prop, theirs, op, wanted)
 
             return compare
         cache: dict[uuid.UUID, bool] = {}
@@ -853,15 +940,12 @@ class Engine:
         for name in references(tree):
             ref = by_name.get(name) or by_lower.get(name.lower())
             columns[name] = self.plain_column(ref) if ref is not None else {}
-        out = {}
+        out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
-            value = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid))
-            if isinstance(value, str | list):
-                # Past MAX_FORMULA_TEXT for this read, text results are empty.
-                self._formula_text += formula_size(value)
-                if self._formula_text > MAX_FORMULA_TEXT:
-                    value = None
-            out[row.id] = value
+            if self._spent(prop):
+                break
+            value = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid), self._work)
+            out[row.id] = self._kept(prop, value)
         return out
 
 
@@ -899,12 +983,36 @@ def plain_value(prop: DatabaseProperty, value: Any, names: dict[str, str] | None
     return value
 
 
+def computed_size(value: Any) -> int:
+    """About the bytes a computed value takes in a response.
+
+    Characters are not bytes: anything but ASCII is written as ``\\uXXXX``, six bytes
+    for a letter like "å" and twelve for an emoji, so text is counted as it is sent."""
+    if isinstance(value, str):
+        if value.isascii():
+            return len(value)
+        plain = len(value.encode("ascii", "ignore"))
+        escaped = len(value.encode("utf-16-le", "surrogatepass")) // 2 - plain
+        return plain + 6 * escaped
+    if isinstance(value, list):
+        return ITEM_SIZE * len(value) + sum(map(computed_size, value))
+    if isinstance(value, dict):  # a date range
+        return ITEM_SIZE * len(value) + sum(map(computed_size, value.values()))
+    return 0
+
+
 def _flatten(value: Any) -> list[Any]:
     if value is None or value == "":
         return []
-    if isinstance(value, list):
-        return [v for item in value for v in _flatten(item)]
-    return [value]
+    if not isinstance(value, list):
+        return [value]
+    out: list[Any] = []
+    for item in value:  # a loop, not a call for each item: rollups read long lists
+        if isinstance(item, list):
+            out.extend(_flatten(item))
+        elif item is not None and item != "":
+            out.append(item)
+    return out
 
 
 def _one(value: Any) -> Any:
