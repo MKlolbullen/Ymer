@@ -52,7 +52,8 @@ These commands are in the Linux `ymerctl`; on Windows use WSL for them.
 ## Update
 
 Download the newer bundle, copy your `ymer.env` into it, then run
-`ymerctl update`. It takes a backup first; migrations run on start.
+`ymerctl update`. It takes a backup first, also when the old bundle is stopped;
+migrations run on start. On Windows, `ymerctl.ps1 update` takes no backup.
 
 ## Remove
 
