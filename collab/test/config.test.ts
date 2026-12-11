@@ -32,3 +32,23 @@ test("a duration that is not a number stops the start and names the setting", ()
     assert.throws(() => loadConfig({ [name]: "-5" }), new RegExp(name), name);
   }
 });
+
+test("a wait too short to work stops the start; only the access re-check can be turned off with 0", () => {
+  // 0 is not "off" for these: a failing save would be repeated without pause, and no
+  // client could answer a re-check in time.
+  for (const [name, least] of [
+    ["YMER_COLLAB_SAVE_RETRY_MS", 100],
+    ["YMER_COLLAB_SAVE_RETRY_MAX_MS", 100],
+    ["YMER_COLLAB_REAUTH_TIMEOUT_MS", 1000],
+    ["YMER_COLLAB_REAUTH_MS", 1000],
+  ] as const) {
+    const message = new RegExp(`${name} must be at least ${least} milliseconds`);
+    assert.throws(() => loadConfig({ [name]: String(least - 1) }), message, name);
+    if (name !== "YMER_COLLAB_REAUTH_MS") assert.throws(() => loadConfig({ [name]: "0" }), message, name);
+    assert.doesNotThrow(() => loadConfig({ [name]: String(least) }), name);
+  }
+  assert.equal(loadConfig({ YMER_COLLAB_REAUTH_MS: "0" }).reauthInterval, 0);
+  assert.throws(() => loadConfig({ YMER_COLLAB_REAUTH_MS: "5" }), /or 0 to turn it off/);
+  // Giving up at once is a valid way to stop.
+  assert.equal(loadConfig({ YMER_COLLAB_SHUTDOWN_GRACE_MS: "0" }).shutdownGrace, 0);
+});
