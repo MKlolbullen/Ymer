@@ -52,3 +52,20 @@ test("a wait too short to work stops the start; only the access re-check can be 
   // Giving up at once is a valid way to stop.
   assert.equal(loadConfig({ YMER_COLLAB_SHUTDOWN_GRACE_MS: "0" }).shutdownGrace, 0);
 });
+
+test("a wait longer than a timer can hold stops the start", () => {
+  // Node turns a timer delay above 2147483647 ms (about 24.8 days) into 1 ms: a save
+  // retry that long would repeat a failing save every millisecond, and a shutdown wait
+  // that long would give up at once.
+  for (const name of [
+    "YMER_COLLAB_SAVE_RETRY_MS",
+    "YMER_COLLAB_SAVE_RETRY_MAX_MS",
+    "YMER_COLLAB_REAUTH_MS",
+    "YMER_COLLAB_REAUTH_TIMEOUT_MS",
+    "YMER_COLLAB_SHUTDOWN_GRACE_MS",
+  ]) {
+    assert.throws(() => loadConfig({ [name]: "2147483648" }), new RegExp(`${name} must be at most 2147483647 milliseconds`), name);
+    assert.throws(() => loadConfig({ [name]: "1e12" }), new RegExp(name), name);
+    assert.doesNotThrow(() => loadConfig({ [name]: "2147483647" }), name);
+  }
+});

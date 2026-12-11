@@ -24,6 +24,9 @@ export type Config = {
   version: string;
 };
 
+/** The longest delay a Node timer holds (about 24.8 days). A longer one fires after 1 ms. */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 /**
  * A wait in milliseconds. A typo such as "1m" must stop the start: as NaN it would make
  * a timer fire every millisecond. Empty means the default (Compose passes unset as "").
@@ -31,6 +34,7 @@ export type Config = {
  * `least` is the shortest wait that still works. Below it the start stops as well: with
  * a save retry of 0 a failing save is repeated without pause, and with a re-check
  * timeout of 0 no client can answer in time. `zeroIsOff` lets 0 through where it means "off".
+ * A wait above MAX_TIMER_MS stops the start too: as a timer it would be no wait at all.
  */
 function milliseconds(
   env: NodeJS.ProcessEnv,
@@ -46,6 +50,7 @@ function milliseconds(
     const off = zeroIsOff ? " (or 0 to turn it off)" : "";
     throw new Error(`${name} must be at least ${least} milliseconds${off}, not "${raw}".`);
   }
+  if (value > MAX_TIMER_MS) throw new Error(`${name} must be at most ${MAX_TIMER_MS} milliseconds, not "${raw}".`);
   return value;
 }
 
