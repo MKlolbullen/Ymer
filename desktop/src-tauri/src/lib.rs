@@ -4,6 +4,8 @@
 //!   picks. The bundled page (desktop/src/index.html) asks for the server address and
 //!   remembers it; later launches go straight to the server. Server > Change Server
 //!   goes back to that page. The server's pages get no access to Tauri commands.
+//!   Links that open a new tab or window (attachments, file cells, previews) go to
+//!   the user's web browser.
 //! - Phones (iOS, Android): the app bundles Ymer's web app and runs a local relay
 //!   (the `ymer-relay` crate) that serves it and forwards /api, /collab and
 //!   /ymer-files to the chosen server, so the app starts and edits offline.
@@ -11,7 +13,8 @@
 #[cfg(desktop)]
 mod desktop {
     use tauri::menu::{Menu, MenuItem, Submenu};
-    use tauri::{Manager, Url};
+    use tauri::webview::NewWindowResponse;
+    use tauri::{Manager, Runtime, Url, WebviewWindowBuilder};
 
     /// Where Tauri serves the bundled page on each platform.
     fn picker_url() -> Url {
@@ -23,8 +26,42 @@ mod desktop {
         Url::parse(&format!("{base}index.html?change=1")).expect("valid URL")
     }
 
+    /// The app has one window. Without a handler the web view drops links with
+    /// target="_blank" and window.open (Linux, macOS) or opens a bare popup
+    /// (Windows), so attachments could not be opened at all. Web addresses go to the
+    /// default browser; anything else (blob:, data:, file:, other schemes) is refused.
+    fn open_in_browser<R: Runtime>(url: Url) -> NewWindowResponse<R> {
+        if matches!(url.scheme(), "http" | "https") {
+            // The launcher can take a moment; keep it off the window's event loop.
+            std::thread::spawn(move || {
+                if let Err(e) = open::that_detached(url.as_str()) {
+                    eprintln!("Could not open {url} in the browser: {e}");
+                }
+            });
+        }
+        NewWindowResponse::Deny
+    }
+
+    /// The main window is built here rather than from tauri.conf.json ("create":
+    /// false there) because only a window built in code can handle new-window requests.
+    fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+        let config = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .ok_or("tauri.conf.json has no main window")?
+            .clone();
+        WebviewWindowBuilder::from_config(app.handle(), &config)?
+            .on_new_window(|url, _features| open_in_browser(url))
+            .build()?;
+        Ok(())
+    }
+
     pub fn run() {
         tauri::Builder::default()
+            .setup(setup)
             .menu(|app| {
                 let menu = Menu::default(app)?;
                 let change = MenuItem::with_id(app, "change-server", "Change Server…", true, None::<&str>)?;

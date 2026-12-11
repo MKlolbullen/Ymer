@@ -656,7 +656,7 @@ jobs:
         if: matrix.name == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb xdotool
       - name: Build
         working-directory: desktop
         shell: bash
@@ -715,6 +715,9 @@ jobs:
             for f in dist/*; do mv "$f" "dist/Ymer-Desktop-${f#*_}"; done
           fi
           ls -l dist
+      - name: Links that open a new tab reach the browser
+        if: matrix.name == 'Linux'
+        run: desktop/scripts/new-window-smoke.sh desktop/src-tauri/target/release/ymer-desktop
       # Each installer must really install and open its window, on a machine that
       # has only what the installer itself brings or asks for.
       - name: Install and start the Linux packages

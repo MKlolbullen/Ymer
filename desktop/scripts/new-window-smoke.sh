@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Checks that the Linux desktop client hands links that open a new tab to the
+# user's browser.
+#
+#   desktop/scripts/new-window-smoke.sh <ymer-desktop binary>
+#
+# Attachments, database file cells and Factory previews open with target="_blank"
+# or window.open. Without a new-window handler the web view drops those clicks and
+# the file cannot be opened at all. This starts the built app on a virtual display
+# with a stand-in browser (xdg-open) first on PATH, connects it to a test page,
+# clicks a target="_blank" link and a window.open button, and expects both
+# addresses in the stand-in browser, and a blob: window.open refused.
+# Needs python3, Xvfb and xdotool.
+set -euo pipefail
+
+app=$(readlink -f -- "${1:?usage: new-window-smoke.sh <ymer-desktop binary>}")
+work=$(mktemp -d)
+pids=()
+cleanup() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  # WebKit's helper processes may still be writing the profile for a moment.
+  sleep 1
+  rm -rf "$work" 2>/dev/null || true
+}
+trap cleanup EXIT
+fail() {
+  echo "new-window-smoke: FAILED: $*" >&2
+  echo "--- server log"; cat "$work/requests.log" 2>/dev/null || true
+  echo "--- browser log"; cat "$work/browser.log" 2>/dev/null || true
+  echo "--- app log"; tail -n 40 "$work/app.log" 2>/dev/null || true
+  exit 1
+}
+wait_for() { # <seconds> <command...>
+  local seconds=$1; shift
+  for _ in $(seq 1 "$((seconds * 5))"); do "$@" && return 0; sleep 0.2; done
+  return 1
+}
+
+# The test page: one full-window link or button, chosen by the file "mode".
+cat >"$work/server.py" <<'EOF'
+import http.server, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+FULL = "position:fixed;inset:0;font:40px sans-serif"
+PAGES = {
+    "blank": f'<a href="/opened-blank?a=1&b=2" target="_blank" rel="noopener noreferrer" style="{FULL}">open in a new tab</a>',
+    "winopen": f'<button style="{FULL}" onclick="window.open(\'/opened-winopen\', \'_blank\', \'noopener,noreferrer\')">window.open</button>',
+    "blob": f'<button style="{FULL}" onclick="fetch(\'/clicked-blob\'); window.open(URL.createObjectURL(new Blob([\'x\'])), \'_blank\')">blob</button>',
+}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        with open(work / "requests.log", "a") as log:
+            log.write(f"{self.path} {self.headers.get('User-Agent', '')[:40]}\n")
+        mode = (work / "mode").read_text().strip()
+        body = f"<!doctype html><meta charset=utf-8><title>test</title><body>{PAGES[mode]}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+(work / "port").write_text(str(server.server_address[1]))
+server.serve_forever()
+EOF
+echo blank >"$work/mode"
+: >"$work/requests.log"
+: >"$work/browser.log"
+python3 "$work/server.py" "$work" &
+pids+=($!)
+wait_for 10 test -s "$work/port" || fail "the test server did not start"
+port=$(cat "$work/port")
+
+# The stand-in browser only records what the app asked it to open.
+mkdir -p "$work/bin"
+cat >"$work/bin/xdg-open" <<EOF
+#!/bin/sh
+echo "\$*" >>"$work/browser.log"
+EOF
+chmod +x "$work/bin/xdg-open"
+
+Xvfb :97 -screen 0 1400x900x24 -nolisten tcp >"$work/xvfb.log" 2>&1 &
+pids+=($!)
+export DISPLAY=:97
+wait_for 10 xdotool getdisplaygeometry >/dev/null 2>&1 || fail "the virtual display did not start"
+
+# A fresh profile: the app starts at its server picker.
+export HOME="$work/home" XDG_RUNTIME_DIR="$work/run" PATH="$work/bin:$PATH"
+export WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+start_app() {
+  (cd "$work" && exec "$app" >>"$work/app.log" 2>&1) &
+  app_pid=$!
+  pids+=("$app_pid")
+  wait_for 60 xdotool search --onlyvisible --name '^Ymer$' >/dev/null 2>&1 || fail "no Ymer window appeared"
+  window=$(xdotool search --onlyvisible --name '^Ymer$' | head -n1)
+  sleep 3
+}
+stop_app() {
+  kill "$app_pid" 2>/dev/null || true
+  wait "$app_pid" 2>/dev/null || true
+}
+# Clicks the middle of the window, below the menu bar.
+click_page() {
+  eval "$(xdotool getwindowgeometry --shell "$window")"
+  xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT / 2))" click 1
+}
+app_windows() { xdotool search --onlyvisible --pid "$app_pid" 2>/dev/null | wc -l; }
+page_loads() { grep -c '^/ ' "$work/requests.log" 2>/dev/null || echo 0; }
+
+start_app
+eval "$(xdotool getwindowgeometry --shell "$window")"
+xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT / 2))"
+xdotool windowfocus --sync "$window" 2>/dev/null || true
+xdotool type --delay 20 "http://127.0.0.1:$port"
+xdotool key Return
+wait_for 20 grep -q '^/ ' "$work/requests.log" || fail "the app did not open the test server from its picker"
+sleep 2
+windows_at_start=$(app_windows)
+
+click_page
+wait_for 15 grep -qx "http://127.0.0.1:$port/opened-blank?a=1&b=2" "$work/browser.log" ||
+  fail 'a target="_blank" link did not reach the browser'
+echo 'new-window-smoke: target="_blank" opened in the browser'
+
+for mode in winopen blob; do
+  echo "$mode" >"$work/mode"
+  loads=$(page_loads)
+  xdotool key ctrl+r
+  wait_for 20 test "$(page_loads)" -gt "$loads" || fail "the page did not reload"
+  sleep 2
+  click_page
+done
+wait_for 15 grep -qx "http://127.0.0.1:$port/opened-winopen" "$work/browser.log" ||
+  fail "window.open did not reach the browser"
+echo "new-window-smoke: window.open opened in the browser"
+wait_for 10 grep -q '^/clicked-blob ' "$work/requests.log" || fail "the blob button was not clicked"
+sleep 2
+if grep -qv '^http' "$work/browser.log"; then fail "something other than a web address reached the browser"; fi
+[[ "$(app_windows)" -le "$windows_at_start" ]] || fail "the app opened another window"
+echo "new-window-smoke: blob: window refused"
+
+grep -q '^/opened' "$work/requests.log" && fail "a new-tab address was loaded inside the app"
+stop_app
+echo "new-window-smoke: OK"
