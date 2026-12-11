@@ -72,10 +72,10 @@ function validSecret(value: unknown, expected: string): boolean {
 type Unsaved = { failures: number; timer: NodeJS.Timeout | null; again: () => unknown };
 
 /**
- * When a connection last proved its access, since when it owes us a fresh token, and
- * whether Flask is being asked about the one it sent.
+ * When a connection must next prove its access, since when it owes us a fresh token,
+ * and whether Flask is being asked about the one it sent.
  */
-type AccessCheck = { since: number; asked: number | null; verifying: boolean };
+type AccessCheck = { due: number; asked: number | null; verifying: boolean };
 
 export type CollabServer = Server<Context> & {
   /**
@@ -128,11 +128,31 @@ export function createServer(config: Config, backend = new Backend(config.backen
   // Flask is asked who may connect only when a connection opens, and the token it checks
   // lives two minutes. So every open connection is asked for a fresh token now and then
   // (the provider answers on its own) and Flask checks that one. A connection that lost
-  // access, lost write access, or does not answer is closed; the client then reconnects
-  // and is refused or gets its new role. While Flask is down nothing can be checked (a
-  // client cannot even get a token), so then connections are kept and asked again later.
+  // access, lost write access, or whose access could not be checked is closed; the client
+  // then reconnects and is refused or gets its new role. The one exception: while Flask
+  // itself is down nothing can be checked (a client cannot even get a token), so then
+  // connections are kept and asked again later.
   const checks = new WeakMap<Connection, AccessCheck>();
   let sweeper: NodeJS.Timeout | null = null;
+  let probe: Promise<boolean> | null = null;
+
+  /**
+   * The next check of a connection: within one interval, each at its own moment. After a
+   * restart every client reconnects within seconds; without the spread all of them would
+   * ask the API for a token, and this service would ask Flask, in the same second of
+   * every minute from then on.
+   */
+  function nextCheck(): AccessCheck {
+    return { due: Date.now() + config.reauthInterval * (0.7 + 0.3 * Math.random()), asked: null, verifying: false };
+  }
+
+  /** Whether Flask answers right now. Callers at the same moment share one request. */
+  function flaskAnswers(): Promise<boolean> {
+    probe ??= backend.answers().finally(() => {
+      probe = null;
+    });
+    return probe;
+  }
 
   function drop(connection: Connection, event: { code: number; reason: string }): void {
     checks.delete(connection);
@@ -150,25 +170,31 @@ export function createServer(config: Config, backend = new Backend(config.backen
         if (!check || check.verifying) continue;
         if (check.asked !== null) {
           if (now - check.asked >= config.reauthTimeout) silent.push(connection);
-        } else if (now - check.since >= config.reauthInterval) {
+        } else if (now >= check.due) {
           check.asked = now;
           connection.requestToken();
         }
       }
     }
-    if (silent.length > 0) void settleSilent(silent);
+    if (silent.length > 0) void settleUnchecked(silent);
   }
 
-  /** Connections that did not answer in time: close them, unless the reason is that Flask is down. */
-  async function settleSilent(connections: Connection[]): Promise<void> {
-    const waiting = connections.map((connection) => checks.get(connection)).filter((check) => check !== undefined);
-    for (const check of waiting) check.verifying = true;
-    const flaskAnswers = await backend.answers();
+  /**
+   * Connections whose access could not be checked: the client did not answer in time, or
+   * Flask did not give a yes or a no for its token. That is not a pass. If Flask answers
+   * at all, the connection is closed and has to prove itself by connecting again; only
+   * when Flask itself is down is it kept and asked again.
+   */
+  async function settleUnchecked(connections: Connection[]): Promise<void> {
     for (const connection of connections) {
       const check = checks.get(connection);
-      if (!check) continue;
-      if (flaskAnswers) drop(connection, UNAUTHORIZED);
-      else checks.set(connection, { since: Date.now(), asked: null, verifying: false });
+      if (check) check.verifying = true;
+    }
+    const answers = await flaskAnswers();
+    for (const connection of connections) {
+      if (!checks.has(connection)) continue;
+      if (answers) drop(connection, UNAUTHORIZED);
+      else checks.set(connection, nextCheck());
     }
   }
 
@@ -229,7 +255,8 @@ export function createServer(config: Config, backend = new Backend(config.backen
 
     async onListen({ instance }) {
       if (config.reauthInterval <= 0) return;
-      const every = Math.max(25, Math.min(config.reauthInterval, config.reauthTimeout, 10_000) / 2);
+      // Often enough that connections due at different moments are asked at different moments.
+      const every = Math.min(1000, Math.max(25, Math.min(config.reauthInterval, config.reauthTimeout) / 20));
       sweeper = setInterval(() => sweep(instance), every);
       sweeper.unref();
     },
@@ -255,7 +282,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
     },
 
     async connected({ connection, documentName }) {
-      checks.set(connection, { since: Date.now(), asked: null, verifying: false });
+      checks.set(connection, nextCheck());
       if (unsaved.has(documentName)) connection.sendStateless(SAVE_FAILED);
     },
 
@@ -265,21 +292,19 @@ export function createServer(config: Config, backend = new Backend(config.backen
       // this service flood Flask with permission checks.
       const check = checks.get(connection);
       if (!check || check.asked === null || check.verifying) return;
-      const passed = { since: Date.now(), asked: null, verifying: false };
       let auth;
       check.verifying = true;
       try {
-        auth = await backend.authorize(token, documentName);
+        // Asked once: the next round is the retry, and a slow Flask is not asked more.
+        auth = await backend.authorize(token, documentName, { retry: false });
       } catch (error) {
         if (error instanceof AccessDenied) {
           counters.authRevoked += 1;
           drop(connection, FORBIDDEN);
           return;
         }
-        // Flask could not be asked. That is not a refusal: keep the connection and ask
-        // again at the next round.
         counters.authErrors += 1;
-        if (checks.has(connection)) checks.set(connection, passed);
+        await settleUnchecked([connection]);
         return;
       }
       const readOnly = EVENTS_ROOM.test(documentName) || auth.read_only;
@@ -291,7 +316,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
         drop(connection, RESET);
         return;
       }
-      if (checks.has(connection)) checks.set(connection, passed);
+      if (checks.has(connection)) checks.set(connection, nextCheck());
     },
 
     async beforeUnloadDocument({ documentName }) {

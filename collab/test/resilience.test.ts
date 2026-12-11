@@ -12,7 +12,7 @@ import { after, afterEach, before, beforeEach, test } from "node:test";
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import * as Y from "yjs";
 
-import { Backend } from "../src/backend.ts";
+import { Backend, MAX_TOKEN_LENGTH } from "../src/backend.ts";
 import type { Config } from "../src/config.ts";
 import { createServer } from "../src/server.ts";
 
@@ -30,6 +30,13 @@ const flask = {
   /** Answer this many /authorize calls with a 500 first. */
   authorizeFailures: 0,
   authorizeCalls: 0,
+  /** When each /authorize call arrived, and the longest token any of them carried. */
+  authorizeTimes: [] as number[],
+  longestToken: 0,
+  /** Flask is not running: every request is cut off without an answer. */
+  down: false,
+  /** Requests for a document cut off that way (the service's "does Flask answer" probe). */
+  cutOff: 0,
   getStatus: 200,
   putStatus: 204,
   /** Every PUT: the HTTP status it got and the text of the stored document. */
@@ -58,7 +65,10 @@ before(async () => {
     const url = req.url ?? "";
     if (url === "/internal/collab/authorize") {
       flask.authorizeCalls += 1;
+      flask.authorizeTimes.push(Date.now());
+      if (flask.down) return req.socket.destroy();
       const { token } = JSON.parse((await body(req)).toString());
+      flask.longestToken = Math.max(flask.longestToken, token.length);
       if (flask.authorizeFailures > 0) {
         flask.authorizeFailures -= 1;
         return res.writeHead(500).end();
@@ -70,6 +80,10 @@ before(async () => {
       return res.end(
         JSON.stringify({ user: { id: user.id, display_name: user.display_name }, role: user.role, read_only: user.read_only }),
       );
+    }
+    if (flask.down) {
+      flask.cutOff += 1;
+      return req.socket.destroy();
     }
     const match = url.match(/^\/internal\/collab\/documents\/(.+)$/);
     if (match) {
@@ -101,6 +115,10 @@ beforeEach(() => {
   flask.authorizeStatus = 200;
   flask.authorizeFailures = 0;
   flask.authorizeCalls = 0;
+  flask.authorizeTimes = [];
+  flask.longestToken = 0;
+  flask.down = false;
+  flask.cutOff = 0;
   flask.getStatus = 200;
   flask.putStatus = 204;
   flask.puts = [];
@@ -391,6 +409,26 @@ test("one failed permission check is retried by the server without the client no
   alice.provider.destroy();
 });
 
+test("an answer that says 'not now' is retryable; one that rejects the request is a refusal", async () => {
+  const { ws } = await start();
+  for (const status of [408, 429, 502, 503]) {
+    flask.authorizeStatus = status;
+    flask.authorizeCalls = 0;
+    const alice = await connect(ws, "alice-token");
+    assert.deepEqual(alice.failures, ["backend-unavailable"], String(status));
+    assert.equal(flask.authorizeCalls, 3, `${status} is retried`);
+    alice.provider.destroy();
+  }
+  for (const status of [400, 401, 403, 404, 413, 422]) {
+    flask.authorizeStatus = status;
+    flask.authorizeCalls = 0;
+    const alice = await connect(ws, "alice-token");
+    assert.deepEqual(alice.failures, ["permission-denied"], String(status));
+    assert.equal(flask.authorizeCalls, 1, `${status} is not retried`);
+    alice.provider.destroy();
+  }
+});
+
 test("a real refusal is still a refusal", async () => {
   const { ws, http: base } = await start();
   const stranger = await connect(ws, "nobody");
@@ -451,14 +489,122 @@ test("re-checks keep a connection whose access is unchanged, also when Flask can
   const alice = await connect(ws, "alice-token");
   const calls = flask.authorizeCalls;
   await until(() => flask.authorizeCalls >= calls + 2, "two re-checks");
-  flask.authorizeStatus = 500;
+  flask.down = true;
+  const outage = flask.authorizeTimes.length;
+  const began = Date.now();
   await sleep(400);
-  flask.authorizeStatus = 200;
+  // Flask comes back between two rounds: right after the service saw that it is down.
+  const seen = flask.cutOff;
+  await until(() => flask.cutOff > seen, "a round to end");
+  flask.down = false;
+  // One request per round while Flask is down: the next round is the retry. A round
+  // starts at least 0.7 x 80 ms after the one before. (The Backend in these tests would
+  // repeat a failed request after 10 and 20 ms, three requests a round.)
+  const during = flask.authorizeTimes.length - outage;
+  assert.ok(during >= 2, "the re-check goes on during the outage");
+  assert.ok(during <= Math.ceil((Date.now() - began) / 56) + 1, `${during} requests in ${Date.now() - began} ms`);
   await sleep(200);
   assert.deepEqual(alice.failures, []);
   assert.deepEqual(alice.statuses.filter((s) => s === "disconnected"), []);
   assert.equal(server.hocuspocus.getConnectionsCount(), 1);
   alice.provider.destroy();
+});
+
+test("a removed user is kept only as long as Flask is down", async () => {
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  const alice = await connect(ws, "alice-token");
+  flask.down = true;
+  flask.users.delete("alice-token");
+  await sleep(400);
+  assert.equal(server.hocuspocus.getConnectionsCount(), 1, "nothing can be checked while Flask is down");
+  flask.down = false;
+  await until(() => alice.failures.includes("permission-denied"), "alice to be refused once Flask answers");
+  assert.equal(server.hocuspocus.getConnectionsCount(), 0);
+  alice.provider.destroy();
+});
+
+for (const status of [400, 413, 422]) {
+  test(`a re-check that Flask answers with ${status} ends the connection`, async () => {
+    // A removed user must not stay by making Flask reject the check itself (an
+    // oversized token is answered 413): any answer that is not a yes is a no.
+    const { server, ws, http: base } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+    const alice = await connect(ws, "alice-token");
+    const bob = await connect(ws, "bob-token");
+    flask.authorizeStatus = status;
+    await until(() => alice.failures.includes("permission-denied"), "alice to be refused");
+    await until(() => bob.failures.includes("permission-denied"), "bob to be refused");
+    assert.equal(server.hocuspocus.getConnectionsCount(), 0);
+    assert.equal(await gauge(base, "ymer_collab_auth_revoked_total"), 2);
+
+    alice.doc.getText("t").insert(0, "after the refused check");
+    await sleep(300);
+    assert.equal(bob.doc.getText("t").toString(), "");
+    assert.deepEqual(flask.puts, []);
+    alice.provider.destroy();
+    bob.provider.destroy();
+  });
+}
+
+test("a re-check that Flask fails on while it answers otherwise is not a pass", async () => {
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  const alice = await connect(ws, "alice-token");
+  const bob = await connect(ws, "bob-token");
+  flask.authorizeStatus = 500;
+  // The connections are closed; reconnecting is not possible either while the check
+  // fails, and that is reported as an outage, not as lost access.
+  await until(() => alice.failures.includes("backend-unavailable"), "alice to be asked to try again later");
+  assert.ok(alice.statuses.includes("disconnected"), "the unchecked connection was closed");
+  await until(() => server.hocuspocus.getConnectionsCount() === 0, "both connections to be closed");
+  alice.doc.getText("t").insert(0, "typed while nothing could be checked");
+  await sleep(300);
+  assert.equal(bob.doc.getText("t").toString(), "");
+  assert.deepEqual(alice.failures.filter((reason) => reason === "permission-denied"), []);
+  alice.provider.destroy();
+  bob.provider.destroy();
+});
+
+test("an oversized token is refused without asking Flask, on connect and on a re-check", async () => {
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  // JSON turns each control character into six, so a few megabytes of them would be
+  // more than Flask accepts in one request.
+  const huge = "\u0001".repeat(MAX_TOKEN_LENGTH + 1);
+  const stranger = await connect(ws, huge);
+  assert.deepEqual(stranger.failures, ["permission-denied"]);
+  assert.equal(flask.authorizeCalls, 0);
+  stranger.provider.destroy();
+
+  let token = "alice-token";
+  const alice = await connect(ws, async () => token);
+  assert.deepEqual(alice.failures, []);
+  flask.users.delete("alice-token");
+  token = huge;
+  await until(() => alice.failures.includes("permission-denied"), "alice to be refused");
+  assert.equal(server.hocuspocus.getConnectionsCount(), 0);
+  assert.ok(flask.longestToken <= MAX_TOKEN_LENGTH, `a token of ${flask.longestToken} characters reached Flask`);
+  alice.provider.destroy();
+});
+
+test("an oversized document name is refused without asking Flask", async () => {
+  const { ws } = await start();
+  const stranger = await connect(ws, "alice-token", "\u0001".repeat(5000));
+  assert.deepEqual(stranger.failures, ["permission-denied"]);
+  assert.equal(flask.authorizeCalls, 0);
+  stranger.provider.destroy();
+});
+
+test("connections that arrived together are not all re-checked at the same moment", async () => {
+  const { ws } = await start({ reauthInterval: 800, reauthTimeout: 800 });
+  const all = await Promise.all(Array.from({ length: 16 }, () => connect(ws, "alice-token")));
+  const connected = flask.authorizeTimes.length;
+  assert.equal(connected, 16);
+  await until(() => flask.authorizeTimes.length >= 32, "every connection to be re-checked once");
+  const round = flask.authorizeTimes.slice(connected, 32);
+  const spread = Math.max(...round) - Math.min(...round);
+  // Each is due somewhere in the last 240 ms of the interval. All sixteen landing
+  // within 80 ms of each other by chance: about once in a million runs.
+  assert.ok(spread >= 80, `all re-checks came within ${spread} ms`);
+  assert.ok(Math.max(...round) - flask.authorizeTimes[0]! < 800 + 300, "nobody waits longer than the interval");
+  for (const client of all) client.provider.destroy();
 });
 
 test("a token for another user does not pass a re-check", async () => {

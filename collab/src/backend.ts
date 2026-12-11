@@ -10,7 +10,10 @@ export type Authorization = {
   read_only: boolean;
 };
 
-/** Raised when Flask refuses a connection (bad token, no access, not a document). */
+/**
+ * Raised when Flask refuses a connection: bad token, no access, not a document, or a
+ * request it will not accept at all (malformed, too large).
+ */
 export class AccessDenied extends Error {
   readonly status: number;
   constructor(status: number) {
@@ -21,6 +24,24 @@ export class AccessDenied extends Error {
 
 /** Raised when Flask no longer has the page a document belongs to, so it can never be saved. */
 export class DocumentGone extends Error {}
+
+/**
+ * Whether an HTTP status says "not now" (Flask or something in front of it is failing,
+ * slow or busy) and not "no". Any other status that is not a success is an answer about
+ * the request itself. Taking those for an outage would let a client that makes Flask
+ * reject its request (an oversized token is answered 413) pass as "could not be checked".
+ */
+function transient(status: number): boolean {
+  return status >= 500 || status === 408 || status === 429;
+}
+
+/**
+ * Longest token and document name passed on to Flask. Real tokens are a few hundred
+ * characters and names a UUID with a short prefix. Both come from the client, before it
+ * has proved anything, so anything longer is refused here.
+ */
+export const MAX_TOKEN_LENGTH = 4096;
+export const MAX_NAME_LENGTH = 128;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -64,20 +85,25 @@ export class Backend {
     return attempt();
   }
 
-  authorize(token: string, documentName: string): Promise<Authorization> {
-    return this.retrying(async () => {
+  /**
+   * Who a token belongs to and what they may do with a document. Throws AccessDenied
+   * when Flask says no, and any other error when Flask could not be asked.
+   * `retry: false` asks once: for checks that are repeated anyway.
+   */
+  async authorize(token: string, documentName: string, { retry = true } = {}): Promise<Authorization> {
+    if (token.length > MAX_TOKEN_LENGTH || documentName.length > MAX_NAME_LENGTH) throw new AccessDenied(401);
+    const attempt = async () => {
       const response = await fetch(this.url("/authorize"), {
         method: "POST",
         headers: this.headers({ "Content-Type": "application/json" }),
         body: JSON.stringify({ token, document: documentName }),
         signal: AbortSignal.timeout(READ_TIMEOUT_MS),
       });
-      if (response.status === 401 || response.status === 403 || response.status === 404) {
-        throw new AccessDenied(response.status);
-      }
-      if (!response.ok) throw new Error(`authorize failed: ${response.status}`);
-      return (await response.json()) as Authorization;
-    });
+      if (response.ok) return (await response.json()) as Authorization;
+      if (transient(response.status)) throw new Error(`authorize failed: ${response.status}`);
+      throw new AccessDenied(response.status);
+    };
+    return retry ? this.retrying(attempt) : attempt();
   }
 
   /**
