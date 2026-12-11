@@ -4,7 +4,7 @@ import { Database } from "@hocuspocus/extension-database";
 import { Logger } from "@hocuspocus/extension-logger";
 import { Server, type Connection, type Hocuspocus } from "@hocuspocus/server";
 
-import { AccessDenied, Backend, DocumentGone } from "./backend.ts";
+import { AccessDenied, Backend, DocumentGone, StoreRejected } from "./backend.ts";
 import type { Config } from "./config.ts";
 import { newCounters, renderMetrics } from "./metrics.ts";
 
@@ -68,8 +68,11 @@ function validSecret(value: unknown, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** A document whose last save failed: how often, and how to try again. */
-type Unsaved = { failures: number; timer: NodeJS.Timeout | null; again: () => unknown };
+/**
+ * A document whose last save failed: how often, how to try again, and whether Flask
+ * refused the document itself, in which case no retry is waiting.
+ */
+type Unsaved = { failures: number; timer: NodeJS.Timeout | null; again: () => unknown; refused: boolean };
 
 /**
  * When a connection must next prove its access, since when it owes us a fresh token,
@@ -96,10 +99,10 @@ export function createServer(config: Config, backend = new Backend(config.backen
   const unsaved = new Map<string, Unsaved>();
   let stopped = false;
 
-  function saveFailed(instance: Hocuspocus, documentName: string, again: () => unknown): void {
+  function saveFailed(instance: Hocuspocus, documentName: string, error: unknown, again: () => unknown): void {
     let entry = unsaved.get(documentName);
     if (!entry) {
-      entry = { failures: 0, timer: null, again };
+      entry = { failures: 0, timer: null, again, refused: false };
       unsaved.set(documentName, entry);
       instance.documents.get(documentName)?.broadcastStateless(SAVE_FAILED);
     }
@@ -107,6 +110,20 @@ export function createServer(config: Config, backend = new Backend(config.backen
     entry.failures += 1;
     entry.again = again;
     entry.timer = null;
+    if (error instanceof StoreRejected) {
+      // Flask said no to the document as it is, and would say so again. No timer: the
+      // next attempt is the save Hocuspocus runs when the document changes, or the one
+      // at shutdown. The document stays in memory and counts as unsaved meanwhile.
+      if (!entry.refused) {
+        console.error(
+          `ymer-collab: Flask refuses to store document ${documentName} (HTTP ${error.status}). ` +
+            "It is kept in memory and tried again when it changes or the service stops.",
+        );
+      }
+      entry.refused = true;
+      return;
+    }
+    entry.refused = false;
     if (stopped) return;
     const delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax);
     entry.timer = setTimeout(() => {
@@ -242,7 +259,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
             } else {
               // The retry runs the whole store hook again, so it sends the document as it
               // is then, including edits made in the meantime.
-              saveFailed(instance, documentName, () => {
+              saveFailed(instance, documentName, error, () => {
                 if (instance.documents.get(documentName) === document) return instance.storeDocumentHooks(document, payload, true);
               });
             }

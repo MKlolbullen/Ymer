@@ -305,6 +305,55 @@ test("a page that Flask says is gone is dropped instead of being retried for eve
   assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
 });
 
+for (const status of [400, 401, 413]) {
+  test(`a save Flask refuses with ${status} is not repeated on a timer, and the document is kept`, async () => {
+    const { server, ws, http: base } = await start({ saveRetry: 20, saveRetryMax: 40 });
+    const errors: string[] = [];
+    const logged = console.error;
+    console.error = (...args: unknown[]) => void errors.push(args.join(" "));
+    try {
+      const alice = await connect(ws, "alice-token");
+      flask.putStatus = status;
+      alice.doc.getText("t").insert(0, "one");
+      await until(() => flask.puts.length > 0, "the refused save");
+      await until(() => alice.notices.includes('{"type":"save-failed"}'), "the notice");
+      await sleep(250);
+      assert.equal(flask.puts.length, 1, "the same bytes are not sent again");
+
+      // A change is a reason to try again, and so is the last client leaving.
+      alice.doc.getText("t").insert(3, " two");
+      await until(() => flask.puts.length === 2, "the save after a change");
+      alice.provider.destroy();
+      await until(() => server.hocuspocus.getConnectionsCount() === 0, "the client to leave");
+      await sleep(250);
+      assert.ok(flask.puts.length <= 3, `${flask.puts.length} saves`);
+      assert.equal(server.hocuspocus.getDocumentsCount(), 1, "the unsaved document must stay loaded");
+      assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 1);
+      const refusals = errors.filter((line) => line.includes("refuses to store"));
+      assert.equal(refusals.length, 1, "said once, not on every attempt");
+      assert.match(refusals[0]!, new RegExp(`${DOC} \\(HTTP ${status}\\)`));
+
+      // Stopping tries once more, which works if the cause is gone by then.
+      flask.putStatus = 204;
+      assert.deepEqual(await server.shutdown(1000), []);
+      assert.equal(textOf(flask.stored.get(DOC)!), "one two");
+    } finally {
+      console.error = logged;
+    }
+  });
+}
+
+test("a save Flask is too busy for is still repeated", async () => {
+  const { ws } = await start();
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 429;
+  alice.doc.getText("t").insert(0, "x");
+  await until(() => flask.puts.length >= 3, "the save to be retried");
+  flask.putStatus = 204;
+  await until(() => flask.stored.has(DOC), "the save");
+  alice.provider.destroy();
+});
+
 test("a page found to be gone only after its last editor left is unloaded too", async () => {
   // The save runs when the last client leaves; nobody is left whose leaving would unload it.
   const { server, ws } = await start({ debounce: 5000, maxDebounce: 10_000 });

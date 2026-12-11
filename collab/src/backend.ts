@@ -26,6 +26,18 @@ export class AccessDenied extends Error {
 export class DocumentGone extends Error {}
 
 /**
+ * Raised when Flask refuses to store a document as it is (too large, malformed, the
+ * service's secret not accepted). Sending the same bytes again gets the same answer.
+ */
+export class StoreRejected extends Error {
+  readonly status: number;
+  constructor(documentName: string, status: number) {
+    super(`store ${documentName} was refused: ${status}`);
+    this.status = status;
+  }
+}
+
+/**
  * Whether an HTTP status says "not now" (Flask or something in front of it is failing,
  * slow or busy) and not "no". Any other status that is not a success is an answer about
  * the request itself. Taking those for an outage would let a client that makes Flask
@@ -148,7 +160,9 @@ export class Backend {
       body: state as Uint8Array<ArrayBuffer>,
       signal: AbortSignal.timeout(STORE_TIMEOUT_MS),
     });
+    if (response.ok) return;
     if (response.status === 404) throw new DocumentGone(`store ${documentName} failed: the page no longer exists`);
-    if (!response.ok) throw new Error(`store ${documentName} failed: ${response.status}`);
+    if (transient(response.status)) throw new Error(`store ${documentName} failed: ${response.status}`);
+    throw new StoreRejected(documentName, response.status);
   }
 }
