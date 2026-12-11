@@ -329,7 +329,7 @@ function TeamPaymentRow({
             window.confirm(
               `Stop waiting for this payment? It was ${p.status === "refunded" ? "refunded" : "stopped"}, so the customer cannot pay it. ${
                 p.gate === "approve" ? "Approving the brief, the download and going live" : "The download and going live"
-              } no longer wait for it.`,
+              } no longer wait for it. With automatic deploys on, a release the customer already accepted goes live once nothing else is waited for.`,
             ) && onWaive()
           }
         >

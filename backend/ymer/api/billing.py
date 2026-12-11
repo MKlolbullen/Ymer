@@ -18,7 +18,8 @@ For one factory that came in through the customer portal, under
                                              subscription at the end of its period (owners)
 - ``POST /payments/<id>/waive``             stop waiting for a request the customer can
                                              no longer pay: one refunded in full, or a
-                                             subscription that ended (owners)
+                                             subscription that ended (owners). Deploys a
+                                             release accepted meanwhile, as a payment does
 
 Public, with no Ymer account:
 
@@ -294,7 +295,7 @@ def waive_payment(workspace_id: uuid.UUID, page_id: uuid.UUID, request_id: uuid.
         raise Conflict("Only the workspace's owners stop waiting for a payment.")
     row = _team_request(customer, request_id)
     try:
-        gate = service.waive_gate(db_session, row)
+        gate = service.waive_gate(db_session, row, _settings())
     except BillingError as exc:
         raise _billing_error(exc) from exc
     audit.record(
@@ -306,6 +307,7 @@ def waive_payment(workspace_id: uuid.UUID, page_id: uuid.UUID, request_id: uuid.
     )
     payments = _team_payments(customer)
     db_session.commit()
+    _start_deploys()
     return _no_cache({"payments": payments, "outcome": "waived"})
 
 
@@ -390,7 +392,8 @@ def webhook(provider: str):
 
 
 def _start_deploys() -> None:
-    """Deploys that a payment let through (``service._resume_delivery``), after commit."""
+    """Deploys that a payment, or letting one go, let through
+    (``service._resume_delivery``), after commit."""
     from ymer.api.factory_deploy import start_deploy
 
     for deployment_id in db_session.info.pop(service.DEPLOYS_KEY, []):

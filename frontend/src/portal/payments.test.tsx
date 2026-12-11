@@ -133,7 +133,8 @@ describe("payments", () => {
       expect(buttons).toHaveLength(1);
       fireEvent.click(buttons[0]!);
       await waitFor(() => expect(screen.queryByRole("button", { name: "Stop waiting for it" })).toBeNull());
-      expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/refunded.*The download and going live no longer wait/));
+      // The owner is told what it sets off: an accepted release may go live by this.
+      expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/refunded.*The download and going live no longer wait.*already accepted goes live/));
       const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
       expect(posts).toHaveLength(1);
       expect(String(posts[0]![0])).toMatch(/\/workspaces\/w1\/factories\/p1\/customer\/payments\/11111111-1111-1111-1111-111111111111\/waive$/);

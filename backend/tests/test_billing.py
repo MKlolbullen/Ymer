@@ -1226,6 +1226,72 @@ def test_the_team_stops_waiting_for_a_subscription_that_ended(client, shop):
     assert db_session.get(PaymentRequest, made["id"]).status == "canceled"
 
 
+def _accepted_after_a_refund(app, client, shop):
+    """A customer whose deposit (held for delivery) was paid and refunded, and who then
+    accepted a release on a target that deploys on acceptance. Answers the deposit."""
+    set_settings(app, billing_provider="fake", factory_deploy_url="http://*.app.test")
+    _brief_ready(client, shop)
+    h = shop.editor.headers
+    client.post(f"{shop.factory}/approve", headers=h)
+    client.post(f"{shop.factory}/architecture", json={"stack": "static-web"}, headers=h)
+    client.post(f"{shop.factory}/approve-plan", headers=h)
+    client.post(f"{shop.factory}/runs", headers=h)
+    work_once(app)
+    client.post(f"{shop.factory}/releases", json={}, headers=h)
+    target = {"kind": "hosted", "name": "harbour", "auto_on_accept": True}
+    assert client.put(f"{shop.factory}/deploy/target", json=target, headers=h).status_code == 200
+    made = _ask(client, shop, gate="delivery")
+    url = client.post(f"{shop.portal}/payments/{made['id']}/checkout").get_json()["url"]
+    assert client.post(f"{url[len(BASE) :]}/pay").status_code == 302
+    payment = db_session.query(BillingPayment).one()
+    payment.status = "refunded"
+    payment.refunded_amount = payment.amount
+    db_session.get(PaymentRequest, made["id"]).status = "refunded"
+    db_session.commit()
+    # Accepted while the refunded deposit holds delivery back: nothing deploys.
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    assert db_session.query(FactoryDeployment).count() == 0
+    return made
+
+
+def test_letting_a_payment_go_deploys_the_release_the_customer_accepted(app, client, shop):
+    made = _accepted_after_a_refund(app, client, shop)
+    waive = f"{shop.payments}/{made['id']}/waive"
+    # Refused (not an owner): nothing is let go, so nothing deploys.
+    assert client.post(waive, headers=shop.editor.headers).status_code == 409
+    assert db_session.query(FactoryDeployment).count() == 0
+
+    # Nothing else holds delivery back, so the accepted release deploys, as it would
+    # have on a payment that cleared the way.
+    resp = client.post(waive, headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    db_session.expire_all()
+    (row,) = db_session.query(FactoryDeployment).all()
+    assert row.status == "queued" and row.customer_id is not None
+    (audited,) = db_session.query(AuditEvent).filter_by(action="factory.deploy").all()
+    assert audited.details["release"] == 1 and audited.details["by"] == "payment let go"
+    # The worker finds nothing in its way.
+    work_deploys_once(app)
+    db_session.expire_all()
+    assert db_session.query(FactoryDeployment).one().status == "live"
+
+
+def test_letting_a_payment_go_deploys_nothing_while_another_holds_delivery(app, client, shop):
+    made = _accepted_after_a_refund(app, client, shop)
+    final = _ask(client, shop, title="Final invoice", amount="3000", gate="delivery")
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200
+    assert db_session.query(FactoryDeployment).count() == 0
+    # The payment that clears the way deploys it, once.
+    url = client.post(f"{shop.portal}/payments/{final['id']}/checkout").get_json()["url"]
+    client.post(f"{url[len(BASE) :]}/pay")
+    db_session.expire_all()
+    (row,) = db_session.query(FactoryDeployment).all()
+    assert row.status == "queued"
+    (audited,) = db_session.query(AuditEvent).filter_by(action="factory.deploy").all()
+    assert audited.details["by"] == "payment"
+
+
 def test_a_gate_names_what_the_customer_can_still_pay_and_what_they_cannot(client, shop):
     first = _ask(client, shop, title="Deposit", gate="delivery")
     _refund_once(client, first, 1, _pay_once(client, first, 1))

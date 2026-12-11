@@ -75,14 +75,14 @@ nothing the customer does clears them, and a later payment with the same gate do
 either (it may be for another amount or purpose). The gate's message says so, and an
 owner lets the payment go with **Stop waiting for it** on the payment
 (`POST .../payments/<id>/waive`). The request keeps its status and its payments; it only
-stops holding its step back. Nothing is deployed by that alone: a release the customer
-accepted meanwhile is deployed by hand.
+stops holding its step back.
 
 A subscription counts as paid once its first payment arrives, not when the provider first
 reports it running. If the customer accepted a release while delivery waited, the payment
-that clears the way deploys it, when the team turned automatic deploys on. A deploy that
-was queued before a refund checks the payment again when it starts and just before it
-goes live; one stopped that way is deployed again by hand once paid.
+that clears the way deploys it, when the team turned automatic deploys on. An owner who
+stops waiting for the last payment delivery waited for starts the same deploy. A deploy
+that was queued before a refund checks the payment again when it starts and just before
+it goes live; one stopped that way is deployed again by hand once paid.
 
 ## Webhooks are applied once, in any order
 

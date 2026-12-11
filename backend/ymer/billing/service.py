@@ -256,7 +256,7 @@ def cancel_request(session: Session, request: PaymentRequest, settings: Settings
     raise BillingError("Only open requests and running subscriptions can be stopped.")
 
 
-def waive_gate(session: Session, request: PaymentRequest) -> str:
+def waive_gate(session: Session, request: PaymentRequest, settings: Settings) -> str:
     """Stop waiting for a request the customer can no longer pay (refunded in full, or a
     subscription that ended), so it no longer holds its step back. Answers the gate it
     held. The request keeps its status and its payments: only the gate goes."""
@@ -268,6 +268,10 @@ def waive_gate(session: Session, request: PaymentRequest) -> str:
         )
     gate = request.gate
     request.gate = PaymentGate.NONE.value
+    if not blockers(session, request.customer_id, "delivery"):
+        # It was the last thing delivery waited for (either gate holds delivery back):
+        # what a payment clearing the way would start, this starts too.
+        _resume_delivery(session, request, settings, by="payment let go")
     return gate
 
 
@@ -732,9 +736,12 @@ def summary(session: Session, workspace_id: uuid.UUID) -> dict:
 # --- after a payment clears the way -------------------------------------------------------------
 
 
-def _resume_delivery(session: Session, request: PaymentRequest, settings: Settings) -> None:
+def _resume_delivery(
+    session: Session, request: PaymentRequest, settings: Settings, *, by: str = "payment"
+) -> None:
     """The customer accepted a release while delivery waited for this payment: deploy it
-    now, as acceptance would have, when the team turned automatic deploys on."""
+    now, as acceptance would have, when the team turned automatic deploys on. ``by`` is
+    what cleared the way, for the audit log."""
     from ymer.factory import deploy
     from ymer.models import CustomerEvent, FactoryRelease
 
@@ -779,7 +786,7 @@ def _resume_delivery(session: Session, request: PaymentRequest, settings: Settin
         "factory.deploy",
         workspace_id=customer.workspace_id,
         target=("page", customer.factory_id),
-        details={"release": release.number, "kind": row.kind, "by": "payment"},
+        details={"release": release.number, "kind": row.kind, "by": by},
     )
     session.info.setdefault(DEPLOYS_KEY, []).append(row.id)
 
