@@ -513,7 +513,10 @@ def _round(x: Any, digits: Any = 0) -> Any:
         return 0.0
     # Round half away from zero, the way people (and spreadsheets) expect.
     factor = 10**d
-    return math.floor(abs(n) * factor + 0.5) / factor * (1 if n >= 0 else -1)
+    scaled = abs(n) * factor
+    if not math.isfinite(scaled):
+        return n  # too large to have digits there
+    return math.floor(scaled + 0.5) / factor * (1 if n >= 0 else -1)
 
 
 def _numbers(args: list) -> list[float]:
@@ -579,6 +582,15 @@ def _contains(haystack: Any, needle: Any) -> bool:
         want = to_text(needle).lower()
         return any(to_text(v).lower() == want for v in haystack)
     return to_text(needle).lower() in to_text(haystack).lower()
+
+
+def _cased(change: Callable[[str], str]) -> Callable[[Any], str]:
+    def get(value: Any) -> str:
+        text = change(to_text(value))
+        _fits(len(text))  # some letters become two or three ("ß" is "SS" in capitals)
+        return text
+
+    return get
 
 
 def _length(value: Any) -> int:
@@ -655,8 +667,8 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
     "concat": (_concat, 1, None),
     "join": (_join, 1, 2),
     "length": (_length, 1, 1),
-    "lower": (lambda a: to_text(a).lower(), 1, 1),
-    "upper": (lambda a: to_text(a).upper(), 1, 1),
+    "lower": (_cased(str.lower), 1, 1),
+    "upper": (_cased(str.upper), 1, 1),
     "contains": (_contains, 2, 2),
     "replace": (_replace, 3, 3),
     "format": (to_text, 1, 1),

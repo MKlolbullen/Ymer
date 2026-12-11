@@ -246,3 +246,18 @@ def test_one_evaluation_cannot_scan_a_long_text_over_and_over():
 )
 def test_tonumber_finds_the_first_number(text, expected):
     assert run('toNumber(prop("T"))', T=text) == expected
+
+
+def test_changing_case_cannot_grow_text_past_the_cap():
+    assert run('upper("straße")') == "STRASSE"
+    # "ß" is "SS" in capitals: twice the length.
+    assert run('upper(prop("T"))', T="ß" * (MAX_TEXT // 2)) == "S" * MAX_TEXT
+    assert run('upper(prop("T"))', T="ß" * (MAX_TEXT // 2 + 1)) is None
+    assert run('lower(prop("T"))', T="İ" * (MAX_TEXT // 2 + 1)) is None
+
+
+def test_rounding_to_the_last_digit_a_number_can_have():
+    assert run("round(2, 308)") == 2
+    assert run("round(1.5, 308)") == 1.5
+    assert run("round(1e300, 308)") == 1e300
+    assert run("round(2, 309)") == 2
