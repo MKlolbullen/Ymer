@@ -6,20 +6,23 @@
  * what the server lacks), and once the server has confirmed everything the page is
  * taken off the list. Runs one page at a time, on start-up and whenever the browser
  * comes back online.
+ *
+ * A page also leaves the list when the server refuses it (the user lost access). It
+ * stays on it when access could not be checked: the API was down, or the token could
+ * not be fetched. Those edits exist only on this device.
  */
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import { useEffect } from "react";
 import { IndexeddbPersistence } from "y-indexeddb";
 import * as Y from "yjs";
 
-import { collabToken } from "@/lib/api";
-import { collabUrl, openPages } from "@/editor/collab";
+import { collabUrl, DENIED, openPages, tokenSource } from "@/editor/collab";
 
 import { clearPending, docName, pendingPages } from "./store";
 
 const TIMEOUT_MS = 20_000;
 
-export type SyncResult = "synced" | "read-only" | "denied" | "timeout";
+export type SyncResult = "synced" | "read-only" | "denied" | "unavailable" | "timeout";
 
 /** Sync one page's local copy with the server, then disconnect. */
 export async function syncPage(userId: string, pageId: string): Promise<SyncResult> {
@@ -27,6 +30,7 @@ export async function syncPage(userId: string, pageId: string): Promise<SyncResu
   const persistence = new IndexeddbPersistence(docName(userId, pageId), doc);
   await persistence.whenSynced;
   let provider: HocuspocusProvider | null = null;
+  const token = tokenSource();
   try {
     return await new Promise<SyncResult>((resolve) => {
       const timer = setTimeout(() => resolve("timeout"), TIMEOUT_MS);
@@ -38,11 +42,11 @@ export async function syncPage(userId: string, pageId: string): Promise<SyncResu
         url: collabUrl(),
         name: pageId,
         document: doc,
-        token: collabToken,
+        token: token.get,
         onAuthenticated: ({ scope }) => {
           if (scope === "readonly") finish("read-only");
         },
-        onAuthenticationFailed: () => finish("denied"),
+        onAuthenticationFailed: ({ reason }) => finish(!token.failed && reason === DENIED ? "denied" : "unavailable"),
         onUnsyncedChanges: ({ number }) => {
           // Give the server a moment to answer our reply to its own sync step.
           if (number === 0 && provider?.isSynced) setTimeout(() => finish("synced"), 300);
@@ -66,7 +70,7 @@ export function syncPendingPages(userId: string): Promise<void> {
       const result = await syncPage(userId, pageId);
       // On "denied" the local copy stays (access may come back), but there is no point
       // retrying it on every start.
-      if (result !== "timeout") clearPending(userId, pageId);
+      if (result !== "timeout" && result !== "unavailable") clearPending(userId, pageId);
     }
   })().finally(() => {
     running = null;

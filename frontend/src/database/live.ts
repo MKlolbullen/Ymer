@@ -47,14 +47,11 @@ export function useWorkspaceDatabaseEvents(workspaceId: string, userId: string |
     // Refresh on tab focus even if the socket missed a change while suspended.
     const focus = () => { if (document.visibilityState === "visible") refresh(); };
     document.addEventListener("visibilitychange", focus);
-    // Reauthenticate periodically so removed workspace members do not retain this channel.
-    const reauth = setInterval(() => {
-      provider.disconnect();
-      void provider.connect();
-    }, 60_000);
+    // Removed workspace members do not keep this channel: the collab service asks every
+    // open connection for a fresh token about once a minute and closes it when the API
+    // refuses.
     return () => {
       active = false;
-      clearInterval(reauth);
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", focus);
       provider.destroy();
