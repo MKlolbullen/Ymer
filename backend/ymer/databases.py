@@ -7,8 +7,9 @@ the HTTP layer (``ymer.api.databases``) applies:
 - :class:`Engine` computes columns for one user: stored values, relations, rollups and
   formulas, across databases. Computed properties can build on each other (a rollup of
   a formula of a lookup), so columns are computed on demand and remembered for the
-  request; a loop of properties that depend on each other comes back empty. What one
-  read may compute in all is bounded (``MAX_READ_WORK``, ``MAX_COMPUTED``).
+  request; a loop of properties that depend on each other comes back empty, and a long
+  chain of them is computed from its far end. What one read may compute in all is
+  bounded (``MAX_READ_WORK``, ``MAX_COMPUTED``).
 - :class:`RowReader` loads one database's rows with every value filled in (relations
   into a database the user cannot see come back without titles, and rollups over it
   come back empty).
@@ -133,6 +134,9 @@ MAX_READ_WORK = 200_000_000
 # the response (computed_size). A response near this size is of no use to anyone.
 MAX_COMPUTED = 20_000_000
 ITEM_SIZE = 8  # what an item of a list takes besides its text or its digits
+# How many computed properties are computed inside one another (Engine.column): each
+# takes five calls, and Python allows a thousand in all.
+MAX_NESTED = 40
 # A filter compares with text, a number, {"this": property} or a list of those. JSON can
 # nest thousands deep, which no filter means and which cannot be compared or written out.
 FILTER_VALUE_LEVELS = 4
@@ -141,6 +145,14 @@ FILE_LINK = re.compile(r"^(https?|s3|gs|minio|ftp|sftp)://\S+$", re.IGNORECASE)
 
 class InvalidValue(ValueError):
     """A value or config the client sent does not fit the property."""
+
+
+class _TooDeep(Exception):
+    """Computing ``prop`` would be MAX_NESTED properties inside one another."""
+
+    def __init__(self, prop: "DatabaseProperty"):
+        super().__init__(prop.id)
+        self.prop = prop
 
 
 # --- creating a database --------------------------------------------------------------
@@ -622,6 +634,7 @@ class Engine:
         self._columns: dict[uuid.UUID, dict[uuid.UUID, Any]] = {}
         self._plain: dict[uuid.UUID, dict[uuid.UUID, Any]] = {}
         self._active: set[uuid.UUID] = set()
+        self._waiting: set[uuid.UUID] = set()
         self._visible: dict[uuid.UUID, bool] = {}
         self._users: dict[str, str] = {}
         self._members: dict[str, str] | None = None
@@ -714,8 +727,33 @@ class Engine:
         """Row id -> value as the API returns it, for every row of the property's database."""
         if prop.id in self._columns:
             return self._columns[prop.id]
-        if prop.id in self._active:
+        if prop.id in self._active or prop.id in self._waiting:
             return {}  # a loop of computed properties: the inner reference is empty
+        if self._active:
+            if len(self._active) >= MAX_NESTED:
+                raise _TooDeep(prop)
+            return self._worked_out(prop)
+        # Asked for from outside. A property is computed inside the one that builds on
+        # it, and a chain of hundreds of them is deeper than Python calls can go. So a
+        # chain is taken MAX_NESTED at a time: the property it stopped at is computed
+        # first, on its own, and then the one that was waiting for it is tried again.
+        # Nothing is lost by stopping, because a property asks for all the columns it
+        # reads before it computes anything.
+        waiting = [prop]
+        try:
+            while waiting:
+                self._waiting.add(waiting[-1].id)
+                try:
+                    self._worked_out(waiting[-1])
+                except _TooDeep as stopped:
+                    waiting.append(stopped.prop)
+                else:
+                    self._waiting.discard(waiting.pop().id)
+        finally:
+            self._waiting.clear()
+        return self._columns[prop.id]
+
+    def _worked_out(self, prop: DatabaseProperty) -> dict[uuid.UUID, Any]:
         self._active.add(prop.id)
         try:
             values = self._compute(prop)
@@ -768,7 +806,7 @@ class Engine:
         out = {}
         for row_id, value in self.column(prop).items():
             out[row_id] = plain_value(prop, value, names)
-        if prop.id not in self._active:
+        if prop.id in self._columns:  # not the empty stand-in for one still being computed
             self._plain[prop.id] = out
         return out
 

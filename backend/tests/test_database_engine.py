@@ -4,6 +4,7 @@ people by name, through the HTTP API. The full blueprints are in test_blueprints
 
 import json
 import time
+import uuid
 
 import pytest
 
@@ -18,6 +19,7 @@ from tests.test_databases import (  # noqa: F401
 )
 from ymer.databases import ITEM_SIZE, MAX_COMPUTED, ROLLUP_FUNCTIONS, computed_size, rollup
 from ymer.formulas import LIST_ITEM, STEP
+from ymer.models import DatabaseProperty, Page, PropertyType
 
 pytestmark = pytest.mark.db
 
@@ -491,6 +493,53 @@ def test_properties_that_depend_on_each_other_come_back_empty(client, team, proj
     assert resp.status_code == 200
     one = by_title(client, team, team.tasks, p.t_title)["one"]
     assert one[a["id"]] is None or one[b["id"]] is None  # no endless loop, no error
+
+
+def chain_of_formulas(db, team, length):
+    """F0 = 1 and every next one the one before plus 1, listed last one first."""
+    tasks = db.get(Page, uuid.UUID(team.tasks))
+    made = [
+        DatabaseProperty(
+            workspace_id=tasks.workspace_id,
+            database_id=tasks.id,
+            name=f"F{i}",
+            type=PropertyType.FORMULA,
+            config={"expression": f'prop("F{i - 1}") + 1' if i else "1"},
+            position=-i,
+        )
+        for i in range(length)
+    ]
+    db.add_all(made)
+    db.commit()
+    return [str(prop.id) for prop in made]
+
+
+def test_a_long_chain_of_formulas_is_computed_from_its_far_end(client, team, db):
+    # A property is computed when the first one that builds on it asks for it, and
+    # that one when its own is asked for: 240 formulas that each add to the one before,
+    # read last one first, went deeper than Python calls can, and every read of the
+    # database was a server error until someone deleted a property.
+    add_row(client, team, team.tasks)
+    chain = chain_of_formulas(db, team, 400)
+    (row,) = rows(client, team, team.tasks, who=team.viewer)
+    assert [row["values"][prop] for prop in chain] == list(range(1, 401))
+
+
+def test_a_long_loop_of_formulas_comes_back_empty(client, team, db, monkeypatch):
+    # A loop longer than the chain that is computed in one go still ends.
+    monkeypatch.setattr("ymer.databases.MAX_NESTED", 4)
+    add_row(client, team, team.tasks)
+    chain = chain_of_formulas(db, team, 30)
+    db.get(DatabaseProperty, uuid.UUID(chain[0])).config = {"expression": 'prop("F29") + 1'}
+    db.commit()
+    (row,) = rows(client, team, team.tasks, who=team.viewer)
+    assert {row["values"][prop] for prop in chain} == {None}
+
+    # Without the loop the chain is right, however few are taken at a time.
+    db.get(DatabaseProperty, uuid.UUID(chain[0])).config = {"expression": "1"}
+    db.commit()
+    (row,) = rows(client, team, team.tasks, who=team.viewer)
+    assert [row["values"][prop] for prop in chain] == list(range(1, 31))
 
 
 def test_rollups_filter_follow_two_relations_and_build_on_formulas(client, team, projects):
