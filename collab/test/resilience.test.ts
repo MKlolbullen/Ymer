@@ -39,6 +39,10 @@ const flask = {
   cutOff: 0,
   getStatus: 200,
   putStatus: 204,
+  /** A status for the PUT of one document, in place of `putStatus`. */
+  putStatusFor: new Map<string, number>(),
+  /** Milliseconds Flask takes to answer a PUT. */
+  putDelay: 0,
   /** Every PUT: the HTTP status it got and the text of the stored document. */
   puts: [] as { doc: string; status: number; text: string; userId: string | undefined; at: number }[],
   stored: new Map<string, Uint8Array>(),
@@ -90,9 +94,10 @@ before(async () => {
       const name = decodeURIComponent(match[1]!);
       if (req.method === "PUT") {
         const state = new Uint8Array(await body(req));
-        const status = flask.putStatus;
+        const status = flask.putStatusFor.get(name) ?? flask.putStatus;
         const userId = req.headers["x-ymer-user-id"] as string | undefined;
         flask.puts.push({ doc: name, status, text: textOf(state), userId, at: Date.now() });
+        if (flask.putDelay > 0) await sleep(flask.putDelay);
         if (status === 204) flask.stored.set(name, state);
         return res.writeHead(status).end();
       }
@@ -122,6 +127,8 @@ beforeEach(() => {
   flask.cutOff = 0;
   flask.getStatus = 200;
   flask.putStatus = 204;
+  flask.putStatusFor.clear();
+  flask.putDelay = 0;
   flask.puts = [];
   flask.stored.clear();
 });
@@ -417,6 +424,53 @@ test("shutdown gives up after its grace period when a save keeps failing", async
   assert.deepEqual(unsaved, [DOC]);
   assert.ok(Date.now() - started < 2000, "shutdown must not hang");
   alice.provider.destroy();
+});
+
+test("shutdown does not sit out its grace period for a document Flask refuses", async () => {
+  const OTHER = "6f1c8a40-0000-4000-8000-00000000000c";
+  const { server, ws } = await start({ debounce: 20, saveRetry: 20, saveRetryMax: 100 });
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    const alice = await connect(ws, "alice-token");
+    flask.putStatusFor.set(DOC, 413);
+    alice.doc.getText("t").insert(0, "too large for Flask");
+    await until(() => flask.puts.length === 1, "the refused save");
+    // A second document, changed just now: the stop has to save it first.
+    const bob = await connect(ws, "bob-token", OTHER);
+    bob.doc.getText("t").insert(0, "saved on the way out");
+    await until(() => !bob.provider.hasUnsyncedChanges, "the edit to reach the server");
+
+    const started = Date.now();
+    const unsaved = await server.shutdown(5000);
+    assert.deepEqual(unsaved, [DOC]);
+    assert.ok(Date.now() - started < 2000, `shutdown took ${Date.now() - started} ms`);
+    assert.equal(textOf(flask.stored.get(OTHER)!), "saved on the way out");
+    // One more attempt at the stop, as promised, and no more.
+    assert.equal(flask.puts.filter((put) => put.doc === DOC).length, 2);
+  } finally {
+    console.error = logged;
+  }
+});
+
+test("a save still on its way when the stop begins does not count as the attempt at the stop", async () => {
+  const { server, ws } = await start({ saveRetry: 20, saveRetryMax: 100 });
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    const alice = await connect(ws, "alice-token");
+    flask.putStatus = 413;
+    flask.putDelay = 300;
+    alice.doc.getText("t").insert(0, "too large for Flask");
+    await until(() => flask.puts.length === 1, "the save to reach Flask");
+
+    const started = Date.now();
+    assert.deepEqual(await server.shutdown(5000), [DOC]);
+    assert.ok(Date.now() - started < 2000, `shutdown took ${Date.now() - started} ms`);
+    assert.equal(flask.puts.length, 2);
+  } finally {
+    console.error = logged;
+  }
 });
 
 test("shutdown saves what it can and reports nothing left", async () => {

@@ -83,6 +83,8 @@ type Unsaved = {
   again: () => unknown;
   /** Flask refused the document itself, so it is tried again only now and then. */
   refused: boolean;
+  /** Flask refused it in an attempt made while stopping: a stop has nothing to wait for. */
+  final: boolean;
 };
 
 /**
@@ -93,8 +95,9 @@ type AccessCheck = { due: number; asked: number | null; verifying: boolean };
 
 export type CollabServer = Server<Context> & {
   /**
-   * Stop the server. Unsaved documents are tried again until `graceMs` is over; then it
-   * gives up and returns their names (empty when everything was saved).
+   * Stop the server. Unsaved documents are tried again until `graceMs` is over, or until
+   * the only ones left are documents Flask refuses; then it gives up and returns their
+   * names (empty when everything was saved).
    */
   shutdown(graceMs?: number): Promise<string[]>;
 };
@@ -108,12 +111,18 @@ export function createServer(config: Config, backend = new Backend(config.backen
   // repeated here, and the document kept in memory until one succeeds; otherwise the
   // edit exists nowhere but in that client's browser.
   const unsaved = new Map<string, Unsaved>();
+  /** A stop has begun. */
+  let stopping = false;
+  /** Its wait is over: nothing is tried any more. */
   let stopped = false;
+  /** While stopping: ends the wait when only documents Flask refuses are left. */
+  let onlyRefusedLeft: (() => void) | null = null;
 
-  function saveFailed(instance: Hocuspocus, documentName: string, error: unknown, again: () => unknown): void {
+  /** `closing`: the attempt began after the stop did, so it carried every last edit. */
+  function saveFailed(instance: Hocuspocus, documentName: string, error: unknown, again: () => unknown, closing: boolean): void {
     let entry = unsaved.get(documentName);
     if (!entry) {
-      entry = { failures: 0, timer: null, again, refused: false };
+      entry = { failures: 0, timer: null, again, refused: false, final: false };
       unsaved.set(documentName, entry);
       instance.documents.get(documentName)?.broadcastStateless(SAVE_FAILED);
     }
@@ -121,6 +130,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
     entry.failures += 1;
     entry.again = again;
     entry.timer = null;
+    entry.final = false;
     let delay: number;
     if (error instanceof StoreRejected) {
       // Flask said no to the document as it is, and would say so again right away. It
@@ -134,15 +144,39 @@ export function createServer(config: Config, backend = new Backend(config.backen
         );
       }
       entry.refused = true;
+      if (stopping) {
+        // The stop tries every document once more. An attempt that began before the
+        // stop is not that one: an edit may have come in behind it.
+        if (!closing && !stopped) return void again();
+        entry.final = true;
+        stopWaitingForRefused(instance);
+        return;
+      }
     } else {
       entry.refused = false;
+      if (stopped) return;
       delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax);
     }
-    if (stopped) return;
     entry.timer = setTimeout(() => {
       entry.timer = null;
       void again();
     }, delay);
+  }
+
+  /**
+   * While stopping: if every document still loaded is one Flask refused in this stop,
+   * end the wait. Trying the same bytes again for the rest of the grace period would
+   * get the same answer.
+   */
+  function stopWaitingForRefused(instance: Hocuspocus): void {
+    if (!onlyRefusedLeft) return;
+    let refused = 0;
+    for (const name of instance.documents.keys()) {
+      if (EVENTS_ROOM.test(name)) continue;
+      if (!unsaved.get(name)?.final) return;
+      refused += 1;
+    }
+    if (refused > 0) onlyRefusedLeft();
   }
 
   /** The document is saved, or can never be: stop retrying and let it unload. */
@@ -260,6 +294,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
           const { documentName, document, instance, lastContext } = payload;
           if (EVENTS_ROOM.test(documentName)) return;
           counters.stores += 1;
+          const closing = stopping;
           try {
             await backend.storeDocument(documentName, state, lastContext?.user?.id);
           } catch (error) {
@@ -272,9 +307,10 @@ export function createServer(config: Config, backend = new Backend(config.backen
             } else {
               // The retry runs the whole store hook again, so it sends the document as it
               // is then, including edits made in the meantime.
-              saveFailed(instance, documentName, error, () => {
+              const again = () => {
                 if (instance.documents.get(documentName) === document) return instance.storeDocumentHooks(document, payload, true);
-              });
+              };
+              saveFailed(instance, documentName, error, again, closing);
             }
             throw error;
           }
@@ -354,10 +390,11 @@ export function createServer(config: Config, backend = new Backend(config.backen
       if (unsaved.has(documentName)) throw null;
     },
 
-    async afterUnloadDocument({ documentName }) {
+    async afterUnloadDocument({ documentName, instance }) {
       const entry = unsaved.get(documentName);
       if (entry?.timer) clearTimeout(entry.timer);
       unsaved.delete(documentName);
+      stopWaitingForRefused(instance);
     },
 
     async onStateless({ payload, document, connection, documentName }) {
@@ -404,9 +441,13 @@ export function createServer(config: Config, backend = new Backend(config.backen
 
   async function shutdown(graceMs = config.shutdownGrace): Promise<string[]> {
     stopSweeping();
+    stopping = true;
     let timer: NodeJS.Timeout | undefined;
     const grace = new Promise<boolean>((resolve) => {
       timer = setTimeout(() => resolve(false), graceMs);
+    });
+    const refused = new Promise<boolean>((resolve) => {
+      onlyRefusedLeft = () => resolve(false);
     });
     // destroy() closes the connections, saves what is waiting to be saved and resolves
     // once every document is unloaded, which an unsaved one never is.
@@ -416,10 +457,12 @@ export function createServer(config: Config, backend = new Backend(config.backen
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = null;
       entry.failures = 0;
+      entry.final = false;
       void entry.again();
     }
-    const finished = await Promise.race([destroyed, grace]);
+    const finished = await Promise.race([destroyed, grace, refused]);
     clearTimeout(timer);
+    onlyRefusedLeft = null;
     if (finished) return [];
     stopped = true;
     for (const entry of unsaved.values()) if (entry.timer) clearTimeout(entry.timer);
