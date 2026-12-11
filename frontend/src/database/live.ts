@@ -3,8 +3,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import * as Y from "yjs";
 
-import { collabUrl } from "@/editor/collab";
-import { collabToken } from "@/lib/api";
+import { collabUrl, tokenSource } from "@/editor/collab";
 
 export function invalidateWorkspaceDatabases(qc: QueryClient, workspaceId: string): void {
   // Relations, rollups and embedded charts may depend on any database in this workspace.
@@ -34,14 +33,17 @@ export function useWorkspaceDatabaseEvents(workspaceId: string, userId: string |
         if (active) invalidateWorkspaceDatabases(qc, workspaceId);
       }, 100);
     };
+    const token = tokenSource();
     const provider = new HocuspocusProvider({
       url: collabUrl(),
       name: "workspace-events:" + workspaceId,
       document: doc,
-      token: collabToken,
+      token: token.get,
       onAuthenticated: () => { if (active) { setConnected(true); refresh(); } },
       onStatus: ({ status }) => { if (active && status !== "connected") setConnected(false); },
-      onAuthenticationFailed: () => { if (active) setConnected(false); },
+      // The service asks an open connection for a fresh token now and then. Failing to
+      // fetch one says nothing about access: the connection stays as it is.
+      onAuthenticationFailed: () => { if (active && !token.failed) setConnected(false); },
       onStateless: ({ payload }) => { if (isDatabaseNotice(payload)) refresh(); },
     });
     // Refresh on tab focus even if the socket missed a change while suspended.
