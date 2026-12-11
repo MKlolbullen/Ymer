@@ -10,6 +10,8 @@ import {
   budgetShare,
   canBuild,
   candidateSources,
+  endReasonText,
+  heartbeatAge,
   mergeEvents,
   newAnswers,
   openChanges,
@@ -17,6 +19,7 @@ import {
   plannedChanges,
   readyForReview,
   releaseBlocked,
+  retryText,
   runActive,
   runProgress,
   stepStates,
@@ -24,6 +27,7 @@ import {
   type ChangeRequest,
   type CiRun,
   type Factory,
+  type FactoryRun,
   type RunEvent,
 } from "./api";
 
@@ -168,9 +172,30 @@ describe("build log", () => {
 
   it("knows which builds are still going", () => {
     const run = (status: string) => ({ status }) as Parameters<typeof runActive>[0];
-    expect(["queued", "running", "stopping"].every((s) => runActive(run(s)))).toBe(true);
+    expect(["queued", "retry_wait", "running", "stopping"].every((s) => runActive(run(s)))).toBe(true);
     expect(["passed", "failed", "stopped"].some((s) => runActive(run(s)))).toBe(false);
     expect(runActive(null)).toBe(false);
+  });
+});
+
+describe("durable runs", () => {
+  const run = (extra: Partial<FactoryRun>) => ({ status: "running", ...extra }) as FactoryRun;
+  const now = new Date("2026-12-11T12:00:00Z");
+
+  it("explains why a build ended", () => {
+    expect(endReasonText(run({ status: "failed", end_reason: "out_of_time" }))).toBe("Ran out of time");
+    expect(endReasonText(run({}))).toBeNull();
+  });
+
+  it("counts down to a retry", () => {
+    const waiting = run({ status: "retry_wait", attempt: 2, retry_class: "provider", retry_at: "2026-12-11T12:00:30Z" });
+    expect(retryText(waiting, now)).toMatch(/^Attempt 2 starts in 30 s: /);
+    expect(retryText(run({}), now)).toBeNull();
+  });
+
+  it("shows how long ago the worker reported in, only while it runs", () => {
+    expect(heartbeatAge(run({ heartbeat_at: "2026-12-11T11:59:50Z" }), now)).toBe(10);
+    expect(heartbeatAge(run({ status: "passed", heartbeat_at: "2026-12-11T11:59:50Z" }), now)).toBeNull();
   });
 });
 

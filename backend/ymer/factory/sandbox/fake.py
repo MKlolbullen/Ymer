@@ -11,8 +11,9 @@ and lint, build and smoke pass when every Python file parses.
 
 import ast
 import re
+import threading
 
-from ymer.factory.sandbox import ExecResult
+from ymer.factory.sandbox import CANCELLED, ExecResult
 
 JS_TEST = re.compile(r"\btest\s*\(|\bit\s*\(")
 CI_STEP = re.compile(r"^sh \.ymer-ci/(\w+)\.sh$")
@@ -24,7 +25,17 @@ CS_TEST = re.compile(r"\[(?:Fact|Theory)\b")
 class FakeSandbox:
     name = "fake"
 
-    def run(self, files: dict[str, str], command: str, *, image: str, timeout: int) -> ExecResult:
+    def run(
+        self,
+        files: dict[str, str],
+        command: str,
+        *,
+        image: str,
+        timeout: int,
+        cancel: threading.Event | None = None,
+    ) -> ExecResult:
+        if cancel is not None and cancel.is_set():
+            return CANCELLED
         lines = [f"$ {command}", "(demo sandbox: nothing was run; files were only checked)"]
         step = CI_STEP.match(command.strip())
         if step and step.group(1) != "test":

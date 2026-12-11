@@ -191,6 +191,30 @@ class Settings(BaseSettings):
     # A worker that commits nothing for this long (a stuck thread in a live process)
     # stops renewing its lease. Keep it above the longest command plus a model call.
     factory_stall_seconds: int = Field(default=1200, ge=30)
+    # Durable runs (ymer/factory/states.py). A build that ends on a passing problem (its
+    # worker stopped responding, the model provider was overloaded, the sandbox failed)
+    # is retried after factory_retry_base_seconds, doubled for each retry before it, at
+    # most factory_retry_max_seconds (still at most factory_run_retries times in a row).
+    factory_retry_base_seconds: int = Field(default=30, ge=0)
+    factory_retry_max_seconds: int = Field(default=900, ge=0)
+    # The longest a build may run, wall clock, from when it started (0: no limit). The
+    # run is cancelled when it is reached, sandbox command and all.
+    factory_max_run_seconds: int = Field(default=7200, ge=0)
+    # Per sandbox command: most processes, and most disk the working files may grow to
+    # (MB; the command fails when it is passed), and the size of its /tmp (MB).
+    factory_pids: int = Field(default=256, ge=16)
+    factory_disk_mb: int = Field(default=1024, ge=16)
+    factory_tmp_mb: int = Field(default=256, ge=16)
+    # The Docker daemon the build sandbox uses (factory_sandbox="docker"), for example
+    # "ssh://builder@10.0.0.5" or "tcp://builder:2376" with TLS: a dedicated host, so the
+    # Ymer server and worker need no Docker socket of their own. Empty: the docker CLI's
+    # default (DOCKER_HOST, else the local socket). factory_docker_tls_dir holds the
+    # client certificates for tcp:// (ca.pem, cert.pem, key.pem).
+    factory_docker_host: str | None = None
+    factory_docker_tls_dir: str | None = None
+    # How long a finished build's log details are kept, in days (0: forever). The lines
+    # saying how it started and ended are always kept.
+    factory_event_retention_days: int = Field(default=90, ge=0)
     # Parallel builds (ymer/factory/scheduler.py): how many independent tasks of one build
     # run at the same time (1 builds one task at a time, as before), how many may run at
     # once across a workspace's builds (each build may always run one), and how many times

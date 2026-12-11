@@ -25,7 +25,11 @@ was left of the workspace's monthly budget when it started), or someone pressing
 ``FactoryRunEvent``, so the page can follow along while the run works.
 """
 
+import hashlib
+import json
 import logging
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
@@ -34,11 +38,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, scoped_session
 from werkzeug.exceptions import HTTPException
 
-from ymer.ai.providers import AiError, ChatProvider
+from ymer.ai.providers import AiError, AiTransient, ChatProvider
 from ymer.config import Settings
 from ymer.databases import properties_of
 from ymer.factory.agent import (  # noqa: F401 - start_session: the scheduler calls it here
@@ -47,8 +51,10 @@ from ymer.factory.agent import (  # noqa: F401 - start_session: the scheduler ca
     ToolResult,
     start_session,
 )
+from ymer.factory.events import add_event
 from ymer.factory.lease import (
     DEFAULT_LEASE_SECONDS,
+    Heartbeat,
     LeaseLost,
     executing_here,
     held_here,
@@ -59,8 +65,10 @@ from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.plan import PlanError, freeze, freeze_run
 from ymer.factory.runtime.protocol import Outcome
 from ymer.factory.runtime.run_tools import RunTools
-from ymer.factory.sandbox import Sandbox, SandboxError, clip
+from ymer.factory.sandbox import Sandbox, SandboxError, clip, run_in
 from ymer.factory.sandbox.docker import safe_path
+from ymer.factory.side_effects import ReconcileRequired
+from ymer.factory.states import EndReason, RetryClass, is_terminal, move
 from ymer.lineage import record_passed_run
 from ymer.models import (
     ChangeStatus,
@@ -70,7 +78,6 @@ from ymer.models import (
     FactoryFile,
     FactoryProject,
     FactoryRun,
-    FactoryRunEvent,
     FactoryStage,
     PropertyType,
     RunStatus,
@@ -240,10 +247,19 @@ def queue_run(
 def claim_next_run(
     session: Session, lease_seconds: int = DEFAULT_LEASE_SECONDS
 ) -> uuid.UUID | None:
-    """Take the oldest queued run, with a lease on it (safe with several workers)."""
+    """Take the oldest queued run, or retry whose backoff has passed (database time),
+    with a lease on it (safe with several workers)."""
     run = session.scalars(
         select(FactoryRun)
-        .where(FactoryRun.status == RunStatus.QUEUED.value)
+        .where(
+            or_(
+                FactoryRun.status == RunStatus.QUEUED.value,
+                and_(
+                    FactoryRun.status == RunStatus.RETRY_WAIT.value,
+                    FactoryRun.retry_at <= func.clock_timestamp(),
+                ),
+            )
+        )
         .order_by(FactoryRun.created_at)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -251,7 +267,10 @@ def claim_next_run(
     if run is None:
         session.rollback()
         return None
-    run.status = RunStatus.RUNNING.value
+    if run.status == RunStatus.RETRY_WAIT.value:
+        move(run, RunStatus.QUEUED)  # each step along the contract (the trigger checks it)
+        session.flush()
+    move(run, RunStatus.RUNNING)
     run.started_at = now()
     take_lease(run, lease_seconds)
     session.commit()
@@ -266,9 +285,18 @@ class RunStopped(Exception):
 
 
 class RunFailed(Exception):
-    def __init__(self, message: str, outcome: Outcome = Outcome.ERROR) -> None:
+    def __init__(
+        self,
+        message: str,
+        outcome: Outcome = Outcome.ERROR,
+        reason: EndReason | None = None,
+    ) -> None:
         super().__init__(message)
         self.outcome = outcome
+        self.reason = reason or {
+            Outcome.OUT_OF_STEPS: EndReason.OUT_OF_STEPS,
+            Outcome.OUT_OF_BUDGET: EndReason.OUT_OF_TOKENS,
+        }.get(outcome, EndReason.ERROR)
 
 
 class TaskCancelled(Exception):
@@ -296,6 +324,13 @@ class Budgets:
     command_timeout: int
     # The token cap is what was left of the workspace's monthly budget, not the run's own.
     workspace_capped: bool = False
+    # Wall clock: the run must end by this time.monotonic() (None: no limit), and how
+    # long it was given in all (for the message).
+    deadline: float | None = None
+    max_seconds: int = 0
+
+    def out_of_time(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
 
 
 Guard = Callable[[], AbstractContextManager[Any]]
@@ -349,12 +384,26 @@ class Workbench:
         # What this workbench's agent used (one task attempt's share of the run's).
         self.steps = 0
         self.tokens = 0
+        # Set when the run is cancelled (a stop, the time limit, another task ending the
+        # run): a sandbox command running then is killed (ymer.factory.sandbox.run_in).
+        self.cancel: threading.Event | None = None
+        # The plan task and attempt this workbench builds, for its log lines.
+        self.task_key: int | None = None
+        self.attempt_id: uuid.UUID | None = None
 
     def _event(self, kind: str, title: str, detail: str | None = None) -> None:
         if self.label:
             title = f"{self.label} · {title}"
         with self.guard():
-            log_event(self.session, self.run, kind, title, detail)
+            log_event(
+                self.session,
+                self.run,
+                kind,
+                title,
+                detail,
+                task_key=self.task_key,
+                attempt_id=self.attempt_id,
+            )
 
     def _save(self, path: str, content: str) -> None:
         self.files[path] = content
@@ -390,14 +439,26 @@ class Workbench:
         return added
 
     def _exec(self, command: str, files: dict[str, str] | None = None) -> tuple[bool, str]:
-        result = self.sandbox.run(
+        timeout = self.budgets.command_timeout
+        if self.budgets.deadline is not None:
+            # Never past the run's own time limit.
+            timeout = max(1, min(timeout, int(self.budgets.deadline - time.monotonic()) + 1))
+        result = run_in(
+            self.sandbox,
             dict(self.files if files is None else files),
             command,
             image=self.stack.image,
-            timeout=self.budgets.command_timeout,
+            timeout=timeout,
+            cancel=self.cancel,
         )
         self.simulated = self.simulated or result.simulated
-        status = "timed out" if result.timed_out else f"exit code {result.exit_code}"
+        status = (
+            "cancelled"
+            if result.cancelled
+            else "timed out"
+            if result.timed_out
+            else f"exit code {result.exit_code}"
+        )
         return result.ok, f"({status})\n{clip(result.output)}"
 
     def call(self, call: ToolCall) -> ToolResult:
@@ -472,23 +533,50 @@ class Workbench:
 
 
 def log_event(
-    session: Session, run: FactoryRun, kind: str, title: str, detail: str | None = None
+    session: Session,
+    run: FactoryRun,
+    kind: str,
+    title: str,
+    detail: str | None = None,
+    *,
+    task_key: int | None = None,
+    attempt_id: uuid.UUID | None = None,
 ) -> None:
-    seq = (
-        session.scalar(
-            select(func.max(FactoryRunEvent.seq)).where(FactoryRunEvent.run_id == run.id)
-        )
-        or 0
-    )
-    session.add(
-        FactoryRunEvent(run_id=run.id, seq=seq + 1, kind=kind, title=title[:500], detail=detail)
-    )
+    """Add a line to the run's log and commit (``ymer.factory.events``)."""
+    add_event(session, run.id, kind, title, detail, task_key=task_key, attempt_id=attempt_id)
     session.commit()
 
 
 def _stop_requested(session: Session, run: FactoryRun) -> bool:
     status = session.scalar(select(FactoryRun.status).where(FactoryRun.id == run.id))
     return status == RunStatus.STOPPING.value
+
+
+def check_limits(session: Session, run: FactoryRun, budgets: Budgets) -> None:
+    """Raise when the whole run must end now: a stop (:class:`RunStopped`), or a run
+    budget used up (:class:`RunFailed`: steps, tokens, wall time)."""
+    if _stop_requested(session, run):
+        raise RunStopped
+    if run.steps >= budgets.max_steps:
+        raise RunFailed(f"The build used its {budgets.max_steps} steps.", Outcome.OUT_OF_STEPS)
+    if run.tokens >= budgets.max_tokens:
+        if budgets.workspace_capped:
+            raise RunFailed(
+                "The workspace's monthly Factory budget ran out "
+                f"({budgets.max_tokens:,} tokens were left when this build started).",
+                Outcome.OUT_OF_BUDGET,
+            )
+        raise RunFailed(
+            f"The build used its budget of {budgets.max_tokens:,} tokens.",
+            Outcome.OUT_OF_BUDGET,
+        )
+    if budgets.out_of_time():
+        raise RunFailed(
+            f"The build ran out of time ({budgets.max_seconds // 60} minutes; "
+            "YMER_FACTORY_MAX_RUN_SECONDS).",
+            Outcome.OUT_OF_BUDGET,
+            EndReason.OUT_OF_TIME,
+        )
 
 
 def run_context(ctx: dict, stack: Pack | None = None) -> str:
@@ -601,27 +689,17 @@ def work_on_task(
     run_tool = call_tool or (toolbox.call if toolbox is not None else bench.call)
     guard = guard or nullcontext
     nudged = False
-    for _ in range(budgets.task_steps):
+
+    def ended() -> None:
+        # The run's own limits first: a task that sees the run cancelled by a stop or the
+        # time limit reports that, not just that it was cancelled.
+        with guard():
+            check_limits(session, run, budgets)
         if cancelled is not None and cancelled():
             raise TaskCancelled
-        with guard():
-            if _stop_requested(session, run):
-                raise RunStopped
-            if run.steps >= budgets.max_steps:
-                raise RunFailed(
-                    f"The build used its {budgets.max_steps} steps.", Outcome.OUT_OF_STEPS
-                )
-            if run.tokens >= budgets.max_tokens:
-                if budgets.workspace_capped:
-                    raise RunFailed(
-                        "The workspace's monthly Factory budget ran out "
-                        f"({budgets.max_tokens:,} tokens were left when this build started).",
-                        Outcome.OUT_OF_BUDGET,
-                    )
-                raise RunFailed(
-                    f"The build used its budget of {budgets.max_tokens:,} tokens.",
-                    Outcome.OUT_OF_BUDGET,
-                )
+
+    for _ in range(budgets.task_steps):
+        ended()
         turn = agent.step()
         with guard():
             run.steps += 1
@@ -642,6 +720,8 @@ def work_on_task(
             continue
         results, finished = [], None
         for call in turn.calls:
+            if cancelled is not None and cancelled():
+                ended()  # cancelled while the model answered: run none of the rest
             if call.name == "finish_task" and not call.error:
                 if call.input["outcome"] == "done" and not bench.tests_passed:
                     results.append(
@@ -713,7 +793,8 @@ def _claim_and_execute_run(
         if run is None:
             session.rollback()
             return False
-        run.status, run.started_at = RunStatus.RUNNING.value, now()
+        move(run, RunStatus.RUNNING)
+        run.started_at = now()
         take_lease(run, settings.factory_lease_seconds)
         session.commit()
         session.refresh(run)
@@ -732,8 +813,8 @@ def _claim_and_execute_run(
             token,
             seconds=settings.factory_lease_seconds,
             stall_seconds=settings.factory_stall_seconds,
-        ):
-            _execute_run(session, run, chat=chat, sandbox=sandbox, settings=settings)
+        ) as beat:
+            _execute_run(session, run, chat=chat, sandbox=sandbox, settings=settings, beat=beat)
     except LeaseLost:
         session.rollback()
         log.warning("Factory run %s lost its lease; another worker or recovery took over", run_id)
@@ -793,21 +874,34 @@ def run_chat(
     return chat
 
 
-def _execute_run(
-    session: Session,
-    run: FactoryRun,
-    *,
-    chat: ChatProvider | None,
-    sandbox: Sandbox | None,
-    settings: Settings,
-) -> None:
-    if isinstance(session, scoped_session):
-        # The session itself, not the thread-local proxy: the scheduler's task threads
-        # share it (behind a lock), and with it the lease fence.
-        session = session()
-    run_id = run.id
+def input_digest(run: FactoryRun) -> str:
+    """sha256 of what a run works from: its frozen context (stack pin, brief,
+    architecture, tasks, model, pinned skills and connectors) and its plan."""
+    ctx = {
+        k: v
+        for k, v in (run.context or {}).items()
+        if k not in ("agent_usage", "root_run", "max_tokens")
+    }
+    body = json.dumps(
+        {"context": ctx, "plan": str(run.plan_id) if run.plan_id else None},
+        sort_keys=True,
+        default=str,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _budgets(run: FactoryRun, settings: Settings) -> Budgets:
     cap = run.context.get("max_tokens")
-    budgets = Budgets(
+    max_seconds = int(getattr(settings, "factory_max_run_seconds", 0) or 0)
+    deadline = None
+    if max_seconds > 0:
+        started = run.started_at or now()
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        left = max_seconds - (now() - started).total_seconds()
+        deadline = time.monotonic() + max(0.0, left)
+    return Budgets(
         max_steps=settings.factory_max_steps,
         task_steps=settings.factory_task_steps,
         max_tokens=min(settings.factory_max_tokens, cap)
@@ -815,12 +909,82 @@ def _execute_run(
         else (settings.factory_max_tokens),
         command_timeout=settings.factory_command_timeout,
         workspace_capped=cap is not None and cap < settings.factory_max_tokens,
+        deadline=deadline,
+        max_seconds=max_seconds,
     )
+
+
+def _resume_note(session: Session, run: FactoryRun, files: dict[str, str]) -> None:
+    """For a retry: say where it picks up, from the last checkpoint of the run it retries."""
+    from ymer.factory.merge import tree_digest
+
+    parent = session.get(FactoryRun, run.retry_of_id) if run.retry_of_id else None
+    if parent is None:
+        return
+    point = parent.checkpoint or {}
+    why = {
+        RetryClass.LOST_WORKER.value: "its worker stopped responding",
+        RetryClass.PROVIDER.value: "the model provider failed",
+        RetryClass.SANDBOX.value: "the sandbox failed",
+    }.get(run.retry_class or "", "it ended early")
+    lines = [f"Attempt {run.attempt}: the last build ended because {why}."]
+    if point:
+        same = point.get("files") == tree_digest(files)
+        lines.append(
+            f"Its last checkpoint had {len(point.get('tasks') or [])} task(s) done "
+            f"(log line {point.get('event_seq')}); the app's files "
+            + ("are unchanged since then." if same else "changed after it.")
+        )
+    else:
+        lines.append("It had no checkpoint: no task of it was merged.")
+    lines.append("Tasks marked Done are kept; the build picks up from the next one.")
+    log_event(session, run, "retry", "Resuming an earlier build", " ".join(lines))
+
+
+def _classify(exc: BaseException) -> tuple[EndReason, RetryClass | None]:
+    """Why a run ended on ``exc``, and whether that is worth retrying by itself."""
+    if isinstance(exc, AiTransient):
+        return EndReason.PROVIDER, RetryClass.PROVIDER
+    if isinstance(exc, AiError):
+        return EndReason.PROVIDER, None
+    if isinstance(exc, SandboxError):
+        return EndReason.SANDBOX, RetryClass.SANDBOX
+    return EndReason.ERROR, None
+
+
+def _execute_run(
+    session: Session,
+    run: FactoryRun,
+    *,
+    chat: ChatProvider | None,
+    sandbox: Sandbox | None,
+    settings: Settings,
+    beat: Heartbeat | None = None,
+) -> None:
+    from ymer.factory.recovery import queue_retry
+
+    if isinstance(session, scoped_session):
+        # The session itself, not the thread-local proxy: the scheduler's task threads
+        # share it (behind a lock), and with it the lease fence.
+        session = session()
+    run_id = run.id
+    budgets = _budgets(run, settings)
+    cancel = threading.Event()
+    if beat is not None:
+        # The heartbeat sees a stop or the time limit between commits, and cancels what
+        # is running (the sandbox command is killed; the agent stops at its next step).
+        beat.watch(cancel, stop_statuses=(RunStatus.STOPPING.value,), deadline=budgets.deadline)
     project = session.get(FactoryProject, run.factory_id)
     scheduler = None
     run_tools: RunTools | None = None
     final, summary, error = RunStatus.FAILED, None, None
+    reason: EndReason = EndReason.ERROR
+    retry_class: RetryClass | None = None
     try:
+        run.input_digest = input_digest(run)
+        if not run.context.get("root_run"):
+            run.context = {**run.context, "root_run": str(run_id)}
+        session.commit()
         chat = run_chat(session, run, chat, settings)
         if sandbox is None:
             raise RunFailed("Builds are turned off on this server (YMER_FACTORY_SANDBOX=off).")
@@ -836,6 +1000,9 @@ def _execute_run(
 
         bench = Workbench(session, run, sandbox, budgets)
         bench.workspace_tools = settings.factory_workspace_proposals
+        bench.cancel = cancel
+        if run.retry_of_id is not None:
+            _resume_note(session, run, bench.files)
         scheduler = Scheduler(session, run, project, bench, plan.id, settings)
         run_tools = RunTools(
             session,
@@ -843,6 +1010,7 @@ def _execute_run(
             scheduler.dispatch,
             settings,
             lambda kind, title, detail: scheduler.log(kind, title, detail),
+            current_task=scheduler.current_task,
         )
         context = run_context(run.context, bench.stack)
         extra = run_tools.context_text()
@@ -856,6 +1024,7 @@ def _execute_run(
                 "Added the design system",
                 "Starter design tokens and base styles: " + ", ".join(added),
             )
+        limit = f" Time limit: {budgets.max_seconds // 60} minutes." if budgets.max_seconds else ""
         log_event(
             session,
             run,
@@ -864,10 +1033,11 @@ def _execute_run(
             f"Sandbox: {sandbox.name}. Model: {chat.model} ({chat.name}). "
             + run_tools.summary()
             + " "
-            + scheduler.describe(),
+            + scheduler.describe()
+            + limit,
         )
         scheduler.execute(chat, run_tools.toolbox, context)
-        final = RunStatus.PASSED
+        final, reason = RunStatus.PASSED, EndReason.PASSED
         summary = f"Built {run.tasks_done} task(s); the tests pass."
         if bench.simulated or scheduler.simulated:
             summary += " (Demo sandbox: the tests were checked, not run.)"
@@ -876,14 +1046,20 @@ def _execute_run(
             run_tools.close()
         raise
     except RunStopped:
-        final, summary = RunStatus.STOPPED, "Stopped by a person."
+        final, summary, reason = RunStatus.STOPPED, "Stopped by a person.", EndReason.STOPPED
+    except ReconcileRequired as exc:
+        error, reason = str(exc), EndReason.RECONCILE
     except RunFailed as exc:
-        error = str(exc)
+        error, reason = str(exc), exc.reason
+        if scheduler is not None and scheduler.blocked and reason is EndReason.ERROR:
+            reason = EndReason.BLOCKED
     except (AiError, SandboxError, PackError) as exc:
         error = str(exc)
+        reason, retry_class = _classify(exc)
     except Exception:
         log.exception("Factory run %s crashed", run_id)
         error = "The build crashed. The server log has the details."
+    cancel.set()  # nothing of this run may still be running in a sandbox
     used = None
     if run_tools is not None:
         run_tools.close()
@@ -891,12 +1067,23 @@ def _execute_run(
         used = {"skills": run_tools.skills_used, "connector_calls": run_tools.connector_calls}
     session.rollback()
     run = session.get(FactoryRun, run_id)
+    if is_terminal(run.status):
+        # Ended by someone else meanwhile (a forced stop took the lease): write nothing.
+        raise LeaseLost(f"factory_runs {run_id} already ended ({run.status})")
     if scheduler is not None:
         # Tasks left In progress by a stop, crash or budget go back to To do, and their
-        # attempts are marked stopped.
+        # attempts are marked stopped. The run ends only after this clean-up.
         scheduler.settle()
-    run.status = final.value
+    if run.status == RunStatus.STOPPING.value and final is RunStatus.FAILED and retry_class:
+        retry_class = None  # someone asked it to stop: never start it again by itself
+    retry = None
+    if final is RunStatus.FAILED and retry_class is not None:
+        retry = queue_retry(session, run, settings, retry_class)
+        if retry is not None:
+            error = f"{error} It will be tried again automatically."
+    move(run, final)
     run.summary, run.error = summary, error
+    run.end_reason = reason.value
     run.finished_at = now()
     if used is not None:
         run.context = {**run.context, "agent_usage": used}

@@ -13,7 +13,10 @@ Routes, under ``/api/workspaces/<ws>/factories/<factory page id>``:
 - ``POST   /runs``                 start a build of the approved plan
 - ``GET    /runs``                 recent builds
 - ``GET    /runs/<id>?after=<seq>`` one build and its log (events after ``seq``)
-- ``POST   /runs/<id>/stop``       stop a build after its current step
+- ``POST   /runs/<id>/stop``       stop a build: a waiting one at once, a running one as
+                                  soon as the worker sees it (its sandbox command is killed)
+- ``GET    /side-effects``         outside changes builds asked connectors to make
+- ``POST   /side-effects/<id>``    {made}: a person checked an unanswered change by hand
 - ``GET    /files``                the files the builds wrote
 - ``GET    /files/content?path=``  one file's text
 
@@ -83,12 +86,16 @@ from ymer.factory.build import IN_PROGRESS, TO_DO, queue_run, read_tasks, set_ta
 from ymer.factory.changes import MAX_SEEN_CHARS, change_json, changes_of, text_hash
 from ymer.factory.ci import checks_json
 from ymer.factory.document import document_state
+from ymer.factory.events import add_event
 from ymer.factory.lease import give_up_lease
 from ymer.factory.packs import PackError, get_pack
 from ymer.factory.plan import PlanError, run_view
 from ymer.factory.releases import delivery_json
 from ymer.factory.runner import recover, sandbox_for, start_inline
+from ymer.factory.side_effects import effect_json, root_run_id
+from ymer.factory.side_effects import resolve as resolve_effect
 from ymer.factory.stacks import STACKS, stacks_json
+from ymer.factory.states import EndReason, move
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
     DatabaseProperty,
@@ -101,6 +108,7 @@ from ymer.models import (
     FactoryQuestion,
     FactoryRun,
     FactoryRunEvent,
+    FactorySideEffect,
     FactorySource,
     FactoryStage,
     Page,
@@ -108,6 +116,7 @@ from ymer.models import (
     QuestionStatus,
     Role,
     RunStatus,
+    SideEffectStatus,
     User,
     ViewType,
 )
@@ -857,6 +866,21 @@ def run_json(run: FactoryRun) -> dict:
         "attempt": run.attempt,
         "retry_of": str(run.retry_of_id) if run.retry_of_id else None,
         "heartbeat_at": _iso(run.heartbeat_at),
+        # Durability (ymer/factory/states.py): why it ended, why it was retried and when
+        # a waiting retry starts, its last checkpoint, and the limits it ran under.
+        "end_reason": run.end_reason,
+        "retry_class": run.retry_class,
+        "retry_at": _iso(run.retry_at),
+        "checkpoint": run.checkpoint,
+        "limits": {
+            "max_seconds": settings_for(current_app).factory_max_run_seconds or None,
+            "max_tokens": min(
+                settings_for(current_app).factory_max_tokens,
+                run.context.get("max_tokens") or settings_for(current_app).factory_max_tokens,
+            ),
+            "max_steps": settings_for(current_app).factory_max_steps,
+        },
+        "last_event": run.event_seq,
         "agent": run_agent_json(run),
     }
 
@@ -1010,7 +1034,17 @@ def get_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
         select(FactoryRunEvent)
         .where(FactoryRunEvent.run_id == run.id, FactoryRunEvent.seq > after)
         .order_by(FactoryRunEvent.seq)
-        .limit(MAX_EVENTS)
+        .limit(MAX_EVENTS + 1)
+    ).all()
+    more = len(events) > MAX_EVENTS
+    events = events[:MAX_EVENTS]
+    effects = db_session.scalars(
+        select(FactorySideEffect)
+        .where(
+            FactorySideEffect.root_run_id == root_run_id(run),
+            FactorySideEffect.status == SideEffectStatus.PENDING.value,
+        )
+        .order_by(FactorySideEffect.created_at)
     ).all()
     return jsonify(
         run=run_json(run),
@@ -1021,11 +1055,17 @@ def get_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
                 "title": e.title,
                 "detail": e.detail,
                 "at": _iso(e.created_at),
+                "task_key": e.task_key,
+                "attempt_id": str(e.attempt_id) if e.attempt_id else None,
             }
             for e in events
         ],
+        # Replay: more lines wait after these; ask again with after=<last seq>.
+        has_more=more,
         stage=project.stage,
         plan=run_view(db_session, run),
+        # Outside changes an attempt sent without hearing back (ymer/factory/side_effects.py).
+        unresolved_changes=[effect_json(e) for e in effects],
     )
 
 
@@ -1039,17 +1079,26 @@ def stop_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
     run = db_session.scalars(
         select(FactoryRun).where(FactoryRun.id == _run(project, run_id).id).with_for_update()
     ).one()
-    if run.status == RunStatus.QUEUED.value:
-        run.status = RunStatus.STOPPED.value
-        run.summary = "Stopped before it started."
+    if run.status in (RunStatus.QUEUED.value, RunStatus.RETRY_WAIT.value):
+        waiting = run.status == RunStatus.RETRY_WAIT.value
+        move(run, RunStatus.STOPPED)
+        run.summary = (
+            "Stopped while it waited to be tried again."
+            if waiting
+            else "Stopped before it started."
+        )
+        run.end_reason = EndReason.STOPPED.value
         run.finished_at = datetime.now(UTC)
+        add_event(db_session, run.id, "finish", "Build stopped", run.summary)
     elif run.status == RunStatus.STOPPING.value:
         # Asked twice: the worker is gone or stuck, so mark the run stopped now, and take
         # its lease so a stuck worker that wakes up cannot write over it.
         give_up_lease(run)
-        run.status = RunStatus.STOPPED.value
+        move(run, RunStatus.STOPPED)
         run.summary = "Stopped by a person (the build did not answer)."
+        run.end_reason = EndReason.STOPPED.value
         run.finished_at = datetime.now(UTC)
+        add_event(db_session, run.id, "finish", "Build stopped", run.summary)
         # The fenced worker cannot put its task back any more, so do it here (one build
         # at a time, so what is In progress was this build's).
         if project.tasks_page_id is not None:
@@ -1057,9 +1106,66 @@ def stop_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
                 if task["status"] == IN_PROGRESS:
                     set_task_status(db_session, project.tasks_page_id, task["row_id"], TO_DO)
     elif run.status == RunStatus.RUNNING.value:
-        run.status = RunStatus.STOPPING.value
+        move(run, RunStatus.STOPPING)
     db_session.commit()
     return jsonify(run=run_json(run))
+
+
+class SideEffectBody(BaseModel):
+    made: bool
+
+
+@factory_bp.get("/side-effects")
+@login_required
+def list_side_effects(workspace_id: uuid.UUID, page_id: uuid.UUID):
+    """Outside changes builds of this factory asked for (newest first)."""
+    scope = scope_for(workspace_id)
+    _page, project = _factory(scope, page_id, Role.VIEWER)
+    rows = db_session.scalars(
+        select(FactorySideEffect)
+        .where(FactorySideEffect.factory_id == project.page_id)
+        .order_by(FactorySideEffect.created_at.desc())
+        .limit(100)
+    ).all()
+    return jsonify(side_effects=[effect_json(e) for e in rows])
+
+
+@factory_bp.post("/side-effects/<uuid:effect_id>")
+@login_required
+def resolve_side_effect(workspace_id: uuid.UUID, page_id: uuid.UUID, effect_id: uuid.UUID):
+    """A person checked the outside service: the change left unanswered was made, or not."""
+    scope = scope_for(workspace_id)
+    page, project = _factory(scope, page_id, Role.EDITOR)
+    body = SideEffectBody.model_validate(request.get_json(silent=True) or {})
+    effect = db_session.scalars(
+        select(FactorySideEffect)
+        .where(
+            FactorySideEffect.id == effect_id,
+            FactorySideEffect.factory_id == project.page_id,
+        )
+        .with_for_update()
+    ).first()
+    if effect is None:
+        raise NotFound("No such change.")
+    if effect.status != SideEffectStatus.PENDING.value:
+        raise Conflict("That change is not waiting to be checked.")
+    if _active_run(project) is not None:
+        raise Conflict("Wait until the build has ended.")
+    resolve_effect(effect, made=body.made, user_id=current_user().id)
+    audit.record(
+        "factory.side_effect.resolve",
+        actor=current_user(),
+        workspace_id=workspace_id,
+        target=("page", page.id),
+        details={
+            "side_effect_id": str(effect.id),
+            "connector": effect.connector,
+            "tool": effect.tool,
+            "made": body.made,
+        },
+    )
+    db_session.commit()
+    return jsonify(side_effect=effect_json(effect))
 
 
 @factory_bp.get("/files")

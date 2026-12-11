@@ -15,7 +15,12 @@ from ymer.app import settings_for
 from ymer.factory.apps import AppHost, build_apphost
 from ymer.factory.build import claim_next_run, execute_run
 from ymer.factory.ci import after_build, claim_ci, claim_next_ci, execute_ci
-from ymer.factory.recovery import Recovered, orphaned_queued, recover_stale
+from ymer.factory.recovery import (
+    Recovered,
+    orphaned_queued,
+    recover_stale,
+    release_due_retries,
+)
 from ymer.factory.sandbox import Sandbox, build_sandbox
 
 log = logging.getLogger(__name__)
@@ -49,6 +54,12 @@ def recover(app: Flask, factory_id: uuid.UUID | None = None) -> Recovered:
     except Exception:  # noqa: BLE001 - recovery must never break a request or a worker
         log.exception("Recovering stale Factory runs failed")
         return Recovered()
+    try:
+        # Build retries wait out their backoff in retry_wait; queue those that are due.
+        due = release_due_retries(factory_id)
+    except Exception:  # noqa: BLE001
+        log.exception("Queueing Factory build retries failed")
+        due = []
     if not settings.factory_run_inline:
         return found  # the workers pick up the retries
     try:
@@ -56,7 +67,7 @@ def recover(app: Flask, factory_id: uuid.UUID | None = None) -> Recovered:
     except Exception:  # noqa: BLE001
         log.exception("Looking for queued Factory runs without a thread failed")
         builds, checks = [], []
-    for run_id in dict.fromkeys([*found.build_retries, *builds]):
+    for run_id in dict.fromkeys([*due, *builds]):
         start_inline(app, run_id)
     for ci_id in dict.fromkeys([*found.check_retries, *checks]):
         start_checks_inline(app, ci_id)
@@ -68,6 +79,7 @@ def _claim_run(session, run_id: uuid.UUID, lease_seconds: int) -> bool:
 
     from ymer.factory.build import now
     from ymer.factory.lease import take_lease
+    from ymer.factory.states import move
     from ymer.models import FactoryRun, RunStatus
 
     run = session.scalars(
@@ -78,7 +90,8 @@ def _claim_run(session, run_id: uuid.UUID, lease_seconds: int) -> bool:
     if run is None:
         session.rollback()
         return False
-    run.status, run.started_at = RunStatus.RUNNING.value, now()
+    move(run, RunStatus.RUNNING)
+    run.started_at = now()
     take_lease(run, lease_seconds)
     session.commit()
     return True
@@ -231,11 +244,39 @@ def work_previews_once(app: Flask) -> bool:
     return True
 
 
+_last_prune = 0.0
+PRUNE_SECONDS = 3600
+
+
+def prune_events(app: Flask, *, force: bool = False) -> int:
+    """Delete old finished builds' log details (YMER_FACTORY_EVENT_RETENTION_DAYS), at
+    most every PRUNE_SECONDS unless ``force``."""
+    global _last_prune
+    import time
+
+    from ymer.db import db_session
+    from ymer.factory.events import prune
+
+    if not force and time.monotonic() - _last_prune < PRUNE_SECONDS:
+        return 0
+    _last_prune = time.monotonic()
+    with app.app_context():
+        try:
+            return prune(db_session, settings_for(app).factory_event_retention_days)
+        except Exception:  # noqa: BLE001 - pruning must never stop the worker
+            log.exception("Pruning old Factory log lines failed")
+            db_session.rollback()
+            return 0
+        finally:
+            db_session.remove()
+
+
 def work_once(app: Flask) -> bool:
     """Recover runs whose worker stopped responding, then claim and execute the next
     queued build, else the next queued checks. False when both queues were empty."""
     from ymer.db import db_session
 
+    prune_events(app)
     with app.app_context():
         recover(app)
         try:

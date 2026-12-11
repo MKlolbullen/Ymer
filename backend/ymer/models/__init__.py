@@ -38,12 +38,14 @@ from ymer.models.factory import (
     FactoryRelease,
     FactoryRun,
     FactoryRunEvent,
+    FactorySideEffect,
     FactorySource,
     FactoryStage,
     FactoryTaskAttempt,
     PreviewStatus,
     QuestionStatus,
     RunStatus,
+    SideEffectStatus,
 )
 from ymer.models.file import File
 from ymer.models.lineage import LineageEdge
@@ -106,6 +108,7 @@ __all__ = [
     "FactoryRelease",
     "FactoryRun",
     "FactoryRunEvent",
+    "FactorySideEffect",
     "FactorySource",
     "FactoryStage",
     "FactoryTaskAttempt",
@@ -124,6 +127,7 @@ __all__ = [
     "QuestionStatus",
     "Role",
     "RunStatus",
+    "SideEffectStatus",
     "User",
     "Workspace",
     "ViewType",

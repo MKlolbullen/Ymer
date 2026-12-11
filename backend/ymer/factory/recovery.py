@@ -8,7 +8,11 @@ A build or check run stays ``running`` only while its worker holds a live lease 
    (all of it in one transaction per run);
 2. puts the task the build was working on back to To do;
 3. queues the run again as a new attempt, at most ``factory_run_retries`` times in a row,
-   so the project carries on by itself instead of staying blocked.
+   so the project carries on by itself instead of staying blocked. The retry waits in
+   ``retry_wait`` for a backoff (``YMER_FACTORY_RETRY_BASE_SECONDS``, doubled per retry,
+   at most ``YMER_FACTORY_RETRY_MAX_SECONDS``); :func:`release_due_retries` queues it
+   when its time comes. Builds that end on a model-provider or sandbox failure are
+   retried the same way (:func:`queue_retry`, called by the build itself).
 
 The worker loop calls it on every poll, and the Factory API calls it for one factory on
 every request, so recovery also happens where builds run inline in the web process.
@@ -25,7 +29,9 @@ from sqlalchemy.orm import Session
 
 from ymer.config import Settings
 from ymer.db import SessionLocal
+from ymer.factory.events import add_event
 from ymer.factory.lease import expired, give_up_lease
+from ymer.factory.states import EndReason, RetryClass, backoff, move
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
     CiStatus,
@@ -33,7 +39,6 @@ from ymer.models import (
     FactoryCiRun,
     FactoryProject,
     FactoryRun,
-    FactoryRunEvent,
     FactoryStage,
     RunStatus,
 )
@@ -146,28 +151,91 @@ def _lock_stale(session: Session, model, row_id: uuid.UUID, statuses, seconds: i
 
 def _add_event(session: Session, run: FactoryRun, kind: str, title: str, detail: str | None):
     """A log line, in the caller's transaction (log_event commits on its own)."""
-    seq = session.scalar(
-        select(func.max(FactoryRunEvent.seq)).where(FactoryRunEvent.run_id == run.id)
-    )
-    session.add(
-        FactoryRunEvent(
-            run_id=run.id, seq=(seq or 0) + 1, kind=kind, title=title[:500], detail=detail
-        )
-    )
+    add_event(session, run.id, kind, title, detail)
 
 
-def _active_build(session: Session, factory_id: uuid.UUID) -> bool:
-    return (
-        session.scalar(
-            select(FactoryRun.id)
-            .where(
-                FactoryRun.factory_id == factory_id,
-                FactoryRun.status.in_(ACTIVE_RUN_STATUSES),
-            )
-            .limit(1)
-        )
-        is not None
+def _active_build(session: Session, factory_id: uuid.UUID, but: uuid.UUID | None = None) -> bool:
+    query = select(FactoryRun.id).where(
+        FactoryRun.factory_id == factory_id,
+        FactoryRun.status.in_(ACTIVE_RUN_STATUSES),
     )
+    if but is not None:
+        query = query.where(FactoryRun.id != but)
+    return session.scalar(query.limit(1)) is not None
+
+
+def queue_retry(
+    session: Session,
+    run: FactoryRun,
+    settings: Settings,
+    retry_class: RetryClass,
+    tasks: list[dict] | None = None,
+) -> FactoryRun | None:
+    """Add a retry of ``run`` (which is ending, in this transaction) that waits in
+    ``retry_wait`` for its backoff, or None when it may not be retried: too many
+    retries in a row, a factory that cannot build now, or another build of it active.
+    ``tasks`` are the Tasks database as they are now (read here when not given)."""
+    from ymer.factory.build import DONE, read_tasks
+
+    if run.attempt > settings.factory_run_retries:
+        return None
+    project = session.get(FactoryProject, run.factory_id)
+    if project is None or project.stage not in BUILDABLE:
+        return None
+    if tasks is None:
+        tasks = read_tasks(session, project.tasks_page_id) if project.tasks_page_id else []
+    if not tasks or _active_build(session, run.factory_id, but=run.id):
+        return None
+    context = {**run.context, "tasks": tasks}
+    context.setdefault("root_run", str(run.id))
+    context.pop("agent_usage", None)
+    if context.get("max_tokens") is not None:
+        context["max_tokens"] = max(0, int(context["max_tokens"]) - run.tokens)
+    attempt = run.attempt + 1
+    wait = backoff(attempt, settings.factory_retry_base_seconds, settings.factory_retry_max_seconds)
+    retry = FactoryRun(
+        factory_id=run.factory_id,
+        status=RunStatus.RETRY_WAIT.value,
+        started_by_id=run.started_by_id,
+        context=context,
+        tasks_total=len(tasks),
+        tasks_done=sum(t["status"] == DONE for t in tasks),
+        attempt=attempt,
+        retry_of_id=run.id,
+        retry_class=retry_class.value,
+        retry_at=func.clock_timestamp() + wait,
+    )
+    session.add(retry)
+    session.flush()
+    return retry
+
+
+def release_due_retries(factory_id: uuid.UUID | None = None) -> list[uuid.UUID]:
+    """Queue every retry (of one factory, or all) whose backoff has passed (database
+    time). Returns their ids. Each is moved in its own short transaction."""
+    released: list[uuid.UUID] = []
+    with SessionLocal() as session:
+        due = select(FactoryRun.id).where(
+            FactoryRun.status == RunStatus.RETRY_WAIT.value,
+            FactoryRun.retry_at <= func.clock_timestamp(),
+        )
+        if factory_id is not None:
+            due = due.where(FactoryRun.factory_id == factory_id)
+        ids = list(session.scalars(due))
+        session.rollback()
+        for run_id in ids:
+            run = session.scalars(
+                select(FactoryRun)
+                .where(FactoryRun.id == run_id, FactoryRun.status == RunStatus.RETRY_WAIT.value)
+                .with_for_update(skip_locked=True)
+            ).first()
+            if run is None:
+                session.rollback()
+                continue
+            move(run, RunStatus.QUEUED)  # a worker (or an inline thread) claims it now
+            session.commit()
+            released.append(run_id)
+    return released
 
 
 def _recover_build(
@@ -182,14 +250,7 @@ def _recover_build(
         session.rollback()
         return False
     give_up_lease(run)  # from the commit below on, the old worker is fenced out
-    run.finished_at = _now()
-    if run.status == RunStatus.STOPPING.value:
-        run.status = RunStatus.STOPPED.value
-        run.summary = "Stopped by a person (the build had stopped responding)."
-    else:
-        run.status = RunStatus.FAILED.value
-        run.error = LOST_BUILD
-    session.flush()
+    stopping = run.status == RunStatus.STOPPING.value
 
     project = session.get(FactoryProject, run.factory_id)
     tasks: list[dict] = []
@@ -202,30 +263,20 @@ def _recover_build(
                 task["status"] = TO_DO
 
     retry = None
-    if (
-        run.status == RunStatus.FAILED.value
-        and run.attempt <= settings.factory_run_retries
-        and project is not None
-        and project.stage in BUILDABLE
-        and tasks
-        and not _active_build(session, run.factory_id)
-    ):
-        context = {**run.context, "tasks": tasks}
-        if context.get("max_tokens") is not None:
-            context["max_tokens"] = max(0, int(context["max_tokens"]) - run.tokens)
-        retry = FactoryRun(
-            factory_id=run.factory_id,
-            status=RunStatus.QUEUED.value,
-            started_by_id=run.started_by_id,
-            context=context,
-            tasks_total=len(tasks),
-            tasks_done=sum(t["status"] == "Done" for t in tasks),
-            attempt=run.attempt + 1,
-            retry_of_id=run.id,
-        )
-        session.add(retry)
-        session.flush()
-        run.error = f"{LOST_BUILD} It was started again automatically."
+    if not stopping:
+        retry = queue_retry(session, run, settings, RetryClass.LOST_WORKER, tasks)
+    # Everything the run ends with is set at once: a finished run cannot change after.
+    run.finished_at = _now()
+    if stopping:
+        move(run, RunStatus.STOPPED)
+        run.summary = "Stopped by a person (the build had stopped responding)."
+        run.end_reason = EndReason.STOPPED.value
+    else:
+        move(run, RunStatus.FAILED)
+        run.error = LOST_BUILD
+        if retry is not None:
+            run.error = f"{LOST_BUILD} It will be started again automatically."
+        run.end_reason = EndReason.LOST_WORKER.value
     if run.status == RunStatus.STOPPED.value:
         _add_event(session, run, "finish", "Build stopped", run.summary)
     else:

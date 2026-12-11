@@ -623,8 +623,10 @@ stage after a passing build is `built`.
   carries the findings. With `YMER_FACTORY_REVIEW` on, a release needs both roles to have
   approved exactly its files. Details, settings and rollback:
   [Parallel builds, review roles and scaling](docs/engineering/parallel-builds.md).
-- **Stopping and budgets**: `POST /runs/<id>/stop` stops a queued run at once and a
-  running one after its current step. A blocked task (or one that used
+- **Stopping and budgets**: `POST /runs/<id>/stop` stops a queued or waiting run at once.
+  A running one moves to `stopping`; within 5 seconds its sandbox command is killed and it
+  stops after the current step. `YMER_FACTORY_MAX_RUN_SECONDS` limits a build's wall-clock
+  time. A blocked task (or one that used
   `YMER_FACTORY_TASK_STEPS` steps, or a clash) stops only the tasks that need it; the
   others carry on and the run fails at the end. Reaching `YMER_FACTORY_MAX_STEPS` or
   `YMER_FACTORY_MAX_TOKENS`, or a stop, ends the whole run. Tasks left In progress go back
@@ -647,8 +649,18 @@ stage after a passing build is `built`.
   process still loses the run. Stopping a run twice also takes its lease away.
   Upgrading: stop old workers before migrating; runs they left running are recovered
   5 minutes after the migration.
+- **Durable runs** (roadmap 02): the run states and their moves are enforced by the
+  database; retries of a lost worker, a provider outage or a sandbox failure wait in
+  `retry_wait` with exponential backoff and resume from the last merged task; connector
+  calls that change something are recorded so a retry never repeats them, and one left
+  unanswered asks a person to check it; log lines are numbered, redacted and append-only,
+  and pruned after `YMER_FACTORY_EVENT_RETENTION_DAYS`. `flask --app wsgi
+  factory-sandbox-check` checks the sandbox boundary. See
+  [Durable builds](docs/engineering/durable-runs.md).
 - **Routes**: `POST /runs` (editor; needs an approved plan, one run at a time), `GET
-  /runs`, `GET /runs/<id>?after=<seq>` (the log after a line), `POST /runs/<id>/stop`,
+  /runs`, `GET /runs/<id>?after=<seq>` (the log after a line, with `has_more`), `POST
+  /runs/<id>/stop`, `GET /side-effects`, `POST /side-effects/<id>` (editor: `{"made":
+  true|false}` for an unanswered outside change),
   `GET /files`, `GET /files/content?path=` (viewer). `POST /reopen` on a built factory
   reopens the plan; the files stay.
 - **Settings**:
@@ -660,6 +672,11 @@ stage after a passing build is `built`.
   | `YMER_FACTORY_LEASE_SECONDS` | `90` | How long a build or check survives without a heartbeat before it is recovered |
   | `YMER_FACTORY_RUN_RETRIES` | `1` | How many times a recovered build or check is queued again by itself |
   | `YMER_FACTORY_STALL_SECONDS` | `1200` | A worker that commits nothing for this long stops renewing its lease (a stuck thread) |
+  | `YMER_FACTORY_RETRY_BASE_SECONDS` / `_MAX_SECONDS` | `30` / `900` | Backoff before a retry, doubling per attempt |
+  | `YMER_FACTORY_MAX_RUN_SECONDS` | `7200` | Wall-clock limit per build (0: none) |
+  | `YMER_FACTORY_PIDS` / `_DISK_MB` / `_TMP_MB` | `256` / `1024` / `256` | Docker sandbox processes, work directory and file size, `/tmp` size |
+  | `YMER_FACTORY_DOCKER_HOST` / `_TLS_DIR` | unset | Run build containers on another Docker host |
+  | `YMER_FACTORY_EVENT_RETENTION_DAYS` | `90` | Days to keep full logs of finished builds (0: forever) |
   | `YMER_FACTORY_DOCKER_BIN` | `docker` | The Docker command |
   | `YMER_FACTORY_MEMORY` / `YMER_FACTORY_CPUS` | `1g` / `1` | Container limits (Docker and Modal) |
   | `YMER_FACTORY_MODAL_APP` | `ymer-factory` | Modal app the sandboxes are grouped under |
@@ -682,8 +699,6 @@ Assumptions for F3, open to change:
   workers on a machine meant for it, or use the Modal sandbox instead.
 - The flask-react stack builds and tests the backend; the front end is built when the
   app is delivered (F4), since installing npm packages needs network.
-- A worker that dies mid-run leaves that run marked running; there is no automatic
-  recovery yet. Pressing Stop twice marks it stopped without waiting for the worker.
 - Builds start from the tasks as they were when the build started; edits to the Tasks
   database during a build apply to the next one.
 

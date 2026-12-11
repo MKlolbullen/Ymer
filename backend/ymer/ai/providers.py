@@ -32,6 +32,12 @@ class AiRefused(AiError):
     """The model declined the request."""
 
 
+class AiTransient(AiError):
+    """A failure worth trying again later: rate limits, an overloaded or unreachable
+    provider. Factory builds that end on one are retried with backoff
+    (``ymer.factory.states``); everything else treats it as any other ``AiError``."""
+
+
 @dataclass
 class ChatRequest:
     """One model call.
@@ -129,12 +135,15 @@ class AnthropicProvider:
         except errors.AuthenticationError as exc:
             raise AiError("The AI provider rejected the API key.") from exc
         except errors.RateLimitError as exc:
-            raise AiError("The AI provider is rate limiting requests. Try again shortly.") from exc
+            raise AiTransient(
+                "The AI provider is rate limiting requests. Try again shortly."
+            ) from exc
         except errors.APIStatusError as exc:
             log.warning("Claude request failed: %s", exc.status_code)
-            raise AiError(f"The AI provider answered with an error ({exc.status_code}).") from exc
+            error = AiTransient if exc.status_code in RETRY_STATUS else AiError
+            raise error(f"The AI provider answered with an error ({exc.status_code}).") from exc
         except errors.APIConnectionError as exc:
-            raise AiError("Could not reach the AI provider.") from exc
+            raise AiTransient("Could not reach the AI provider.") from exc
         if message.stop_reason == "refusal":
             raise AiRefused("The model declined this request.")
         text = "".join(block.text for block in message.content if block.type == "text")
@@ -185,13 +194,14 @@ def _post_json(url: str, body: dict, api_key: str | None, timeout: float, retrie
             if exc.code in (401, 403):
                 raise AiError("The AI provider rejected the API key.") from exc
             if exc.code == 429:
-                raise AiError("The AI provider is rate limiting requests.") from exc
-            raise AiError(f"The AI provider answered with an error ({exc.code}).") from exc
+                raise AiTransient("The AI provider is rate limiting requests.") from exc
+            error = AiTransient if exc.code in RETRY_STATUS else AiError
+            raise error(f"The AI provider answered with an error ({exc.code}).") from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             if attempt < retries:
                 time.sleep(min(2**attempt, 8))
                 continue
-            raise AiError("Could not reach the AI provider.") from exc
+            raise AiTransient("Could not reach the AI provider.") from exc
         except json.JSONDecodeError as exc:
             raise AiError("The AI provider sent an answer Ymer could not read.") from exc
     raise AssertionError("unreachable")

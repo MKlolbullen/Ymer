@@ -9,7 +9,25 @@ import type { CustomerSummary } from "@/portal/api";
 
 export type FactoryStage = "sources" | "brief" | "approved" | "architecture" | "planned" | "built" | "released";
 
-export type RunStatus = "queued" | "running" | "stopping" | "passed" | "failed" | "stopped";
+/** The run state contract (backend ymer/factory/states.py). retry_wait: a retry waiting out its backoff. */
+export type RunStatus = "queued" | "retry_wait" | "running" | "stopping" | "passed" | "failed" | "stopped";
+
+/** Why a build ended. */
+export type EndReason =
+  | "passed"
+  | "stopped"
+  | "blocked"
+  | "out_of_steps"
+  | "out_of_tokens"
+  | "out_of_time"
+  | "lost_worker"
+  | "provider"
+  | "sandbox"
+  | "reconcile"
+  | "error";
+
+/** Why a retry was started by itself. */
+export type RetryClass = "lost_worker" | "provider" | "sandbox";
 
 export type FactoryRun = {
   id: string;
@@ -30,6 +48,28 @@ export type FactoryRun = {
   provider?: string | null;
   /** Skills and connectors the build was given, and what it used. Missing on older servers. */
   agent?: RunAgent;
+  attempt?: number;
+  retry_of?: string | null;
+  heartbeat_at?: string | null;
+  /** Durability fields; missing on older servers. */
+  end_reason?: EndReason | null;
+  retry_class?: RetryClass | null;
+  retry_at?: string | null;
+  checkpoint?: { tasks: number[]; files: string; event_seq: number | null; at: string } | null;
+  limits?: { max_seconds: number | null; max_tokens: number; max_steps: number };
+  last_event?: number;
+};
+
+/** An outside change (a connector tool that writes) a build asked for. */
+export type SideEffect = {
+  id: string;
+  run_id: string | null;
+  task_key: number | null;
+  connector: string;
+  tool: string;
+  status: "pending" | "done" | "failed" | "confirmed" | "not_done";
+  created_at: string | null;
+  finished_at: string | null;
 };
 
 export type RunAgent = {
@@ -64,6 +104,9 @@ export type RunEvent = {
   title: string;
   detail: string | null;
   at: string;
+  /** The plan task and attempt the line is about (missing on older servers). */
+  task_key?: number | null;
+  attempt_id?: string | null;
 };
 
 export type FactoryFile = { path: string; size: number; updated_at: string };
@@ -451,7 +494,50 @@ export function tokens(n: number): string {
 }
 
 export const runActive = (run: FactoryRun | null | undefined) =>
-  !!run && (run.status === "queued" || run.status === "running" || run.status === "stopping");
+  !!run &&
+  (run.status === "queued" || run.status === "retry_wait" || run.status === "running" || run.status === "stopping");
+
+const END_REASONS: Record<EndReason, string> = {
+  passed: "Passed",
+  stopped: "Stopped by a person",
+  blocked: "A task could not be finished",
+  out_of_steps: "Ran out of steps",
+  out_of_tokens: "Ran out of tokens",
+  out_of_time: "Ran out of time",
+  lost_worker: "Its worker stopped responding",
+  provider: "The AI provider failed",
+  sandbox: "The sandbox failed",
+  reconcile: "An outside change needs checking",
+  error: "Something went wrong",
+};
+
+const RETRY_REASONS: Record<RetryClass, string> = {
+  lost_worker: "the last attempt's worker stopped responding",
+  provider: "the AI provider was busy or unreachable",
+  sandbox: "the sandbox failed",
+};
+
+/** Plain words for why a build ended (null while it runs, or on older servers). */
+export function endReasonText(run: FactoryRun | null | undefined): string | null {
+  return run?.end_reason ? END_REASONS[run.end_reason] ?? run.end_reason : null;
+}
+
+/** "Trying again at 14:05 because ..." for a retry waiting out its backoff. */
+export function retryText(run: FactoryRun | null | undefined, now: Date = new Date()): string | null {
+  if (!run || run.status !== "retry_wait") return null;
+  const why = run.retry_class ? RETRY_REASONS[run.retry_class] : "the last attempt ended early";
+  if (!run.retry_at) return `Waiting to try again: ${why}.`;
+  const at = new Date(run.retry_at);
+  const seconds = Math.max(0, Math.round((at.getTime() - now.getTime()) / 1000));
+  const when = seconds < 60 ? `in ${seconds} s` : `at ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  return `Attempt ${run.attempt ?? 2} starts ${when}: ${why}.`;
+}
+
+/** Seconds since the worker last reported in (null when not running or unknown). */
+export function heartbeatAge(run: FactoryRun | null | undefined, now: Date = new Date()): number | null {
+  if (!run?.heartbeat_at || (run.status !== "running" && run.status !== "stopping")) return null;
+  return Math.max(0, Math.round((now.getTime() - new Date(run.heartbeat_at).getTime()) / 1000));
+}
 
 const POLL_MS = 1500;
 
@@ -627,6 +713,14 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
           queryKey: factoryKey(workspaceId, pageId),
         }),
     }),
+    resolveSideEffect: useMutation({
+      mutationFn: ({ id, made }: { id: string; made: boolean }) =>
+        api<{ side_effect: SideEffect }>(`${url}/side-effects/${id}`, { method: "POST", json: { made } }),
+      onSuccess: () =>
+        void qc.invalidateQueries({
+          queryKey: factoryKey(workspaceId, pageId),
+        }),
+    }),
   };
 }
 
@@ -659,6 +753,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
   const [run, setRun] = useState<FactoryRun | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [plan, setPlan] = useState<RunPlan | null>(null);
+  const [unresolved, setUnresolved] = useState<SideEffect[]>([]);
   const lastSeq = useRef(0);
   const [disconnected, setDisconnected] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -667,6 +762,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     setRun(null);
     setEvents([]);
     setPlan(null);
+    setUnresolved([]);
     setDisconnected(false);
     lastSeq.current = 0;
     if (!runId) return;
@@ -674,20 +770,26 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const r = await api<{ run: FactoryRun; events: RunEvent[]; plan?: RunPlan | null }>(
-          `${base(workspaceId, pageId)}/runs/${runId}?after=${lastSeq.current}`,
-        );
+        const r = await api<{
+          run: FactoryRun;
+          events: RunEvent[];
+          plan?: RunPlan | null;
+          has_more?: boolean;
+          unresolved_changes?: SideEffect[];
+        }>(`${base(workspaceId, pageId)}/runs/${runId}?after=${lastSeq.current}`);
         if (stopped) return;
         setDisconnected(false);
         setRun(r.run);
         setPlan(r.plan ?? null);
+        setUnresolved(r.unresolved_changes ?? []);
         const latest = r.events.at(-1);
         if (latest) {
           lastSeq.current = latest.seq;
           setEvents((prev) => mergeEvents(prev, r.events));
         }
         if (runActive(r.run) || r.events.length) {
-          timer = setTimeout(poll, runActive(r.run) ? POLL_MS : 0);
+          // Lines missed while disconnected come back in order, a page at a time.
+          timer = setTimeout(poll, r.has_more || !runActive(r.run) ? 0 : POLL_MS);
         } else {
           void qc.invalidateQueries({
             queryKey: factoryKey(workspaceId, pageId),
@@ -716,6 +818,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     run: mine ? run : null,
     events: mine ? events : [],
     plan: mine ? plan : null,
+    unresolved: mine ? unresolved : [],
     disconnected,
     retry: () => setAttempt((n) => n + 1),
   };

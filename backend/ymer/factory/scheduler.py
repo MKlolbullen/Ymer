@@ -60,6 +60,7 @@ from ymer.factory.lease import LeaseLost
 from ymer.factory.merge import diff, merge, tree_digest
 from ymer.factory.plan import Dag, load
 from ymer.factory.runtime.protocol import ToolCall, ToolResult
+from ymer.factory.side_effects import ReconcileRequired
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
     AttemptStatus,
@@ -113,7 +114,10 @@ class Scheduler:
         self.plan_id = plan_id
         self.settings = settings
         self.lock = threading.RLock()
-        self.cancel = threading.Event()
+        # Shared with the run's heartbeat (a stop, the time limit) and every attempt's
+        # workbench, so setting it also kills the sandbox commands running then.
+        self.cancel = bench.cancel if bench.cancel is not None else threading.Event()
+        bench.cancel = self.cancel
         self.local = threading.local()
         self.parallel = max(1, int(getattr(settings, "factory_parallel_tasks", 1)))
         self.workspace_parallel = max(
@@ -142,7 +146,20 @@ class Scheduler:
         if bench is not None and bench.label:
             title = f"{bench.label} · {title}"
         with self.lock:
-            log_event(self.session, self.run, kind, title, detail)
+            log_event(
+                self.session,
+                self.run,
+                kind,
+                title,
+                detail,
+                task_key=bench.task_key if bench is not None else None,
+                attempt_id=bench.attempt_id if bench is not None else None,
+            )
+
+    def current_task(self) -> int | None:
+        """The plan task the calling thread builds (None outside a task)."""
+        bench = getattr(self.local, "bench", None)
+        return bench.task_key if bench is not None else None
 
     def dispatch(self, call: ToolCall) -> ToolResult:
         """The built-in tools' handler: the workbench of the task this thread builds."""
@@ -200,6 +217,11 @@ class Scheduler:
                             if not isinstance(exc, TaskCancelled):
                                 self.errors.append(exc)
                         self._end_attempt(attempt, AttemptStatus.STOPPED)
+        if self.cancel.is_set() and not self.errors:
+            # Cancelled from outside (a stop, the time limit) while every task was between
+            # steps: say why the run ends.
+            with self.lock:
+                build_mod.check_limits(self.session, self.run, self.bench.budgets)
         self._raise_first_error()
         if self.blocked:
             raise RunFailed(self._blocked_message())
@@ -210,7 +232,7 @@ class Scheduler:
         if not self.errors:
             return
         # A lost lease wins: nothing more may be written. Then a stop, then the rest.
-        for kind in (LeaseLost, RunStopped):
+        for kind in (LeaseLost, RunStopped, ReconcileRequired):
             for exc in self.errors:
                 if isinstance(exc, kind):
                     raise exc
@@ -307,8 +329,19 @@ class Scheduler:
                 stack=self.bench.stack,
             )
             bench.workspace_tools = self.bench.workspace_tools
+            bench.cancel = self.cancel
+            bench.task_key, bench.attempt_id = key, row.id
+            self.session.flush()  # the attempt exists before its log lines point at it
             title = task["title"] if number == 1 else f"{task['title']} (try {number})"
-            log_event(self.session, self.run, "task", title, task.get("detail") or None)
+            log_event(
+                self.session,
+                self.run,
+                "task",
+                title,
+                task.get("detail") or None,
+                task_key=key,
+                attempt_id=row.id,
+            )
             if carried:
                 log_event(
                     self.session,
@@ -317,6 +350,8 @@ class Scheduler:
                     f"{_short(task['title'])} · Picked up {len(carried)} file(s) from an "
                     "unfinished earlier try",
                     "\n".join(sorted(carried)),
+                    task_key=key,
+                    attempt_id=row.id,
                 )
             return Attempt(key=key, number=number, row=row, base=base, bench=bench)
 
@@ -509,6 +544,7 @@ class Scheduler:
                 result=tree_digest(attempt.bench.files),
                 commit=False,
             )
+            ids = {"task_key": attempt.key, "attempt_id": attempt.row.id}
             if merged.changed:
                 log_event(
                     self.session,
@@ -516,8 +552,24 @@ class Scheduler:
                     "file",
                     f"Merged {len(merged.changed)} file(s) from {_short(task['title'])}",
                     "\n".join(sorted(merged.changed)),
+                    **ids,
                 )
-            log_event(self.session, self.run, "done", f"Done: {task['title']}", end.summary)
+            log_event(self.session, self.run, "done", f"Done: {task['title']}", end.summary, **ids)
+            self._checkpoint()
+
+    def _checkpoint(self) -> None:
+        """Record how far the run got (after a task is merged and saved): which plan
+        tasks are done, the digest of the app's files, and the last log line. A retry
+        starts from here (``build._resume_note``), and the files say whether anything
+        changed since."""
+        seq = self.session.scalar(select(FactoryRun.event_seq).where(FactoryRun.id == self.run.id))
+        self.run.checkpoint = {
+            "tasks": sorted(self.done),
+            "files": tree_digest(self.bench.files),
+            "event_seq": seq,
+            "at": now().isoformat(),
+        }
+        self.session.commit()
 
     def log_plain(self, kind: str, title: str, detail: str | None = None) -> None:
         with self.lock:
@@ -545,7 +597,15 @@ class Scheduler:
             detail = summary if status is AttemptStatus.BLOCKED else reason
             if waiting:
                 detail += "\n\nNot started, because they need it: " + "; ".join(waiting)
-            log_event(self.session, self.run, "blocked", f"Blocked: {task['title']}", detail)
+            log_event(
+                self.session,
+                self.run,
+                "blocked",
+                f"Blocked: {task['title']}",
+                detail,
+                task_key=attempt.key,
+                attempt_id=attempt.row.id,
+            )
 
     def _end_attempt(
         self,
