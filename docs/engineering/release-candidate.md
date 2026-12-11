@@ -1,8 +1,8 @@
 # Ymer 1.0 release candidate acceptance (PP-09, product polish)
 
-Status: **verification in progress; not a release approval**. The repository version remains
-unchanged until all mandatory gates are satisfied. Do not tag or publish 1.0 based only
-on passing unit tests or packaging jobs.
+Status: **verification in progress; not a release approval**. Release candidates and 1.0.3
+have been built (see "Status update" at the end), but the human acceptance matrix below is
+still open. Do not publish a final release based only on passing unit tests or packaging jobs.
 
 ## Automated gates
 
@@ -32,7 +32,7 @@ and [production operations](../production.md).
 2. Disable registration; provision exactly two accounts and make both owners.
 3. Restrict network access to intended users using the existing private deployment
    instructions. Confirm readiness and verify no direct API/database/storage exposure.
-4. Configure off-site encrypted backups, monitor storage and run `ymerctl doctor`.
+4. Configure off-site encrypted backups, monitor storage and run `ymerctl check`.
 5. On a disposable staging server, restart API/collab/web and verify data is retained.
    Restore a backup on a separate instance. Record elapsed backup/restore time and
    verify account, attachment, database row, notes, navigation and snapshot contents.
@@ -74,11 +74,11 @@ or production access remains explicitly pending, not passed.
 
 ## Release decision
 
-When all gates pass, use the existing version script to prepare a separate
-`1.0.0-rc.1` version commit and verify every manifest and locked install.
-Run the entire pipeline again on that SHA; publish only through the existing
-tagged-release process with approval. Final 1.0 requires the accepted RC and a
-documented rollback path.
+When all gates pass, use the existing version script to prepare the next unused
+version in a pull request and verify every manifest and locked install. Run the
+entire pipeline again on that SHA; publish only through the existing tagged-release
+process with approval ([Releasing](../../DEVELOPMENT.md#releasing)). A final release
+requires the accepted RC and a documented rollback path.
 
 
 ## Verified product polish (PP) baseline (2026-12-05 UTC)
@@ -113,6 +113,8 @@ Current supply-chain gates report serde_json 1.0.154 (RUSTSEC-2026-0649 and
 RUSTSEC-2026-0650, patched in 1.0.157) and three potential historical secret
 findings. A zero-finding PR diff is not clearance of historical findings.
 The private triage command remains necessary; no exceptions are granted.
+(Superseded on 2026-12-08: the three findings were triaged as not secrets and are
+listed in `scripts/security/secret-baseline.txt`; see the status update below.)
 
 Release workflow changes: a tagged run must audit its exact source commit
 before pushing even staging OCI images, assembling signed release evidence,
@@ -130,3 +132,18 @@ creates a complete draft, not an automatically published release. Its evidence
 must include Windows EXE/MSI, Linux DEB/RPM/AppImage and Android APK/AAB packages.
 Do not retag an existing published version. Prepare the next unused version
 with scripts/version.py, merge, audit, then create the matching tag.
+
+
+## Status update (2026-12-11)
+
+- `VERSION` is 1.0.3. Tag `v1.0.0-rc.3` was built and published with every installer;
+  `v1.0.3` was built and is a complete draft. There is no 1.0.0-rc.2 build (its tag
+  is on a commit whose `VERSION` was 1.0.0-rc.1).
+- The three historical secret-scan findings were inspected, are not secrets, and are
+  listed one exact commit and line each in `scripts/security/secret-baseline.txt`
+  ([supply chain](supply-chain.md#reviewed-historical-findings)); anything new fails.
+- Tagged releases no longer need the Android keystore or Windows signing: without them
+  Android uses a one-off test key and Windows installers are unsigned, and the release
+  notes say so. `YMER_REQUIRE_SIGNED_RELEASE=true` refuses such a release.
+- Still open: the human acceptance matrix above, physical-device and browser tests,
+  the staging deployment and a production signing identity.

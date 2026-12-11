@@ -20,14 +20,14 @@ its source run. Enable YMER_FACTORY_WORKSPACE_PROPOSALS=true explicitly.
 
 ## What’s in rc.3
 
-One-step hosted and SSH deployment are included in [v1.0.0-rc.3](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.0-rc.3). Build-agent skills and Model Context Protocol (MCP) connectors landed on `main` after rc.3 and are not in its installers. See the [agent runtime guide](../engineering/agent-runtime.md) for the `main` implementation.
+One-step hosted and SSH deployment are included in [v1.0.0-rc.3](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.0-rc.3). Build-agent skills and Model Context Protocol (MCP) connectors landed after rc.3: they are in 1.0.3 and later, not in the rc.3 installers. See the [agent runtime guide](../engineering/agent-runtime.md).
 
 See [development](../../DEVELOPMENT.md) for worker, sandbox, stack and deployment
 configuration. The Lineage panel on the Factory page and inspected build connects passed runs, approved releases and accepted agent documents. Shared memory and composable embeds remain roadmap work.
 
-## SSH deployment reliability (`main` only)
+## SSH deployment reliability (1.0.3 and later)
 
-The reconciliation, renewable leases, and generation checks below landed after rc.3. They are not available in the rc.3 installers.
+The reconciliation, renewable leases, and generation checks below landed after rc.3. They are in 1.0.3 and later, not in the rc.3 installers.
 
 ### SSH deployment reconciliation
 

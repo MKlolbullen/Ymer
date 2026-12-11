@@ -421,9 +421,9 @@ Prebuilt server bundles and native client installers are published on the [GitHu
 | **Debian / Ubuntu server** | `ymer_<version>_all.deb` | `sudo apt install ./ymer_<version>_all.deb`. Runs as the `ymer` systemd service with config in `/etc/ymer/ymer.env`, daily backups via `ymer-backup.timer`, and `ymerctl status` / `logs`. |
 | **Windows server** | `Ymer-Setup-<version>.exe` | Requires [Docker Desktop](https://www.docker.com/products/docker-desktop/) (WSL 2). Adds **Start Ymer**, **Stop Ymer** and **Ymer settings** to the Start menu. |
 | **Any Docker host** | `ymer-server-<version>.tar.gz` or `.zip` | Unpack and run `./ymerctl start` (`ymerctl.ps1 start` on Windows). |
-| **Windows desktop client** | `Ymer-Desktop-<version>-setup.exe` or `.msi` | Native Tauri window for an existing Ymer server; enter your server URL on first launch. |
-| **Linux desktop client** | `Ymer-Desktop-<version>.AppImage`, `.deb` or `.rpm` | Native Tauri desktop client for Debian/Ubuntu, Fedora/RHEL or portable AppImage. |
-| **macOS desktop client** | `Ymer-Desktop-<version>-universal.dmg` | Universal Apple Silicon and Intel disk image (ad-hoc signed; right-click and choose **Open** on first launch). |
+| **Windows desktop client** | `Ymer-Desktop-<version>_x64-setup.exe` or `_x64_en-US.msi` | Native Tauri window for an existing Ymer server; enter your server URL on first launch. |
+| **Linux desktop client** | `Ymer-Desktop-<version>_amd64.AppImage`, `_amd64.deb` or `-1.x86_64.rpm` | Native Tauri desktop client for Debian/Ubuntu, Fedora/RHEL or portable AppImage. |
+| **macOS desktop client** | `Ymer-Desktop-<version>_universal.dmg` | Universal Apple Silicon and Intel disk image, ad-hoc signed but not notarized. On first launch macOS refuses it: open it once, then click **Open Anyway** under **System Settings > Privacy & Security** (macOS 14 and earlier: right-click the app and choose **Open**). |
 | **Android phone** | `Ymer-Android-<version>.apk` (or `.aab`) | Direct-install APK with bundled web app and offline local relay; enter your server URL on first launch. |
 | **iPhone** | `Ymer-iOS-<version>.ipa` (when published) | Opt-in macOS build requiring Apple Developer signing or TestFlight; see [Phone apps](DEVELOPMENT.md#phone-apps-ios-and-android). |
 

@@ -1307,17 +1307,23 @@ python scripts/version.py set 0.1.0-beta.2   # bump everywhere
 python scripts/version.py check              # what the test and the workflow run
 ```
 
-To cut a release, add a `## [<version>]` section to `CHANGELOG.md`, commit, then tag and push:
+To cut a release, bump the version and add a `## [<version>]` section to `CHANGELOG.md` (move the
+`[Unreleased]` notes into it) in a pull request. `main` takes changes only through pull requests with green
+checks, so merge it there; then build the merged commit in one of two ways.
+
+`v*` tags are protected: nobody can move or delete one (rulesets "Immutable Ymer release tags" and
+"rules"; see [release provenance](docs/engineering/release-provenance.md)). A tag on the wrong commit stays
+there, so the fix is to release the next version.
+
+Either tag the merged commit yourself and push the tag by name (`git push --follow-tags` leaves out a plain
+`git tag`):
 
 ```sh
-git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
+git fetch origin && git tag v0.1.0-beta.2 origin/main && git push origin v0.1.0-beta.2
 ```
 
-Before a release, an administrator must protect `v*` tags from updates and deletion;
-see [release provenance](docs/engineering/release-provenance.md).
-
-To create the release from the accepted default-branch commit, open **Actions → Release →
-Run workflow**, select the default branch, choose **draft** mode and leave **tag** blank:
+Or let the workflow make the tag: open **Actions → Release → Run workflow**, select the default branch,
+choose **draft** mode and leave **tag** blank:
 
 ```sh
 gh workflow run release.yml --ref main -f mode=draft
@@ -1347,8 +1353,11 @@ artifacts, not Releases. The first job states this in its summary. Manual **draf
 the default; it prepares a release rather than silently doing another rehearsal. The
 private-repository **internal** option remains separate and requires its dedicated key.
 
-Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
-failed signing or publication jobs cannot reuse evidence from an earlier attempt.
+If a tagged run fails in **Sign release evidence**, **Promote signed images** or **Draft GitHub release**, use
+**Re-run failed jobs**: those jobs take the evidence that the earlier attempt of the same run assembled. If a
+build job or **Assemble release evidence** failed, use **Re-run all jobs**, or start a new run on the tag as
+above: the evidence must come from builds of one attempt, so re-running only the failed jobs stops at
+"image evidence identity mismatch". Evidence is never reused from another run.
 
 `.github/workflows/release.yml` then checks that the tag matches `VERSION`, runs `make lint` and `make test`, and
 builds everything in parallel:
@@ -1369,9 +1378,11 @@ Windows setup EXE and MSI, Linux DEB/RPM/AppImage, and Android APK/AAB files—n
 Last, the workflow creates a
 **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
 "Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
-generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
-it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
-the release.
+generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. A draft you made
+yourself on the Releases page is treated the same way: the workflow adds the files and the "Installing" section
+(the rest of your text stays) and sets the pre-release flag from the version. Publish the draft once it looks
+right. Pull requests that touch the backend, frontend, collab, desktop, packaging, `infra/factory/`, the version
+files, the release scripts or these workflows run every job except the push and the release.
 
 **Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
 creates a draft. An existing draft may be retried; an already published release is refused before image
@@ -1387,15 +1398,50 @@ a version mismatch: prepare and validate a new version instead.
 | Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | Android packages are signed with a one-off test key: they install, but the next version cannot update them in place | Signed with your key |
 | Environment `windows-release-signing` with its seven variables ([Windows signing](docs/engineering/windows-signing.md)) | Windows installers are unsigned (SmartScreen warns) | Authenticode-signed and verified |
 | Variable `YMER_REQUIRE_SIGNED_RELEASE=true` | Releases go out as above | A tagged release fails rather than publish unsigned Windows or test-signed Android files |
-| Variable `YMER_IOS_BUILD=true` and the `APPLE_*` secrets | No iOS files | An `.ipa` (signed with the secrets) and a Simulator build |
+| Variable `YMER_IOS_BUILD=true` and the `APPLE_*` secrets | No iOS files | An `.ipa` (signed with the secrets) and a Simulator build; if the iOS job fails, no release is made |
 | Variable `YMER_SKIP_ANDROID_EMULATOR=true` | The APK must start on an emulator | That check is skipped |
 
-The secret scan that gates a release reads the whole Git history. Findings that were checked and are not secrets
-are listed, one exact commit and line each, in `scripts/security/secret-baseline.txt`
-(see [supply chain](docs/engineering/supply-chain.md)).
+Also true for every tagged release:
 
-After the first release, open the three `ymer-*` packages under your GitHub profile's **Packages** tab and set
-their visibility to public, so the bundle can pull them without signing in to ghcr.io.
+- The whole supply-chain workflow must pass on the tagged commit: the secret scan of the history and the pip,
+  npm and cargo advisory audits. A newly published advisory stops the release until the lockfile is updated.
+  Findings of the secret scan that were checked and are not secrets are listed, one exact commit and line each,
+  in `scripts/security/secret-baseline.txt` (see [supply chain](docs/engineering/supply-chain.md)).
+- The Windows job runs in the `windows-release-signing` environment even when nothing is signed. If that
+  environment has required reviewers, someone must approve every release there, and its deployment rules must
+  allow `v*` tags.
+- If iOS is switched on, the iOS job must succeed: a failed or cancelled iOS build stops the release. Switch it
+  off and run again to release without it.
+- The three `ymer-*` packages on ghcr.io are public, so the bundle pulls them without signing in. If you ever
+  recreate them, set their visibility to public again under your GitHub profile's **Packages** tab.
+
+**Release housekeeping (owner only; state of the Releases page on 2026-12-11).** These are clicks on GitHub,
+not code changes. `install-ymer.sh` only reads published releases and ignores drafts. The copy on `main` (the
+one [INSTALLATION.MD](INSTALLATION.MD) downloads) installs the release it picks there; the copy attached to a
+release installs that release's version.
+
+- **Latest** is `Ymer-prod.v1.0.1`, a published release with no files. Published releases with no files:
+  `Ymer-prod.v1.0.1`, `v1.0.0-rc.2`, `v1.0.0-rc.1`, `v.1.0`, `v0.1.0-beta.3` (titled "Ymer-beta-v.1.0.3") and
+  `v0.1.0-beta.1`. Delete these releases on the Releases page (or `gh release delete <tag> --repo
+  MKlolbullen/Ymer --yes`, but not for `v0.1.0-beta.3`, whose tag also has a draft); deleting a release keeps
+  its tag. There is no 1.0.0-rc.2 build: that tag is on a
+  commit whose `VERSION` was still `1.0.0-rc.1`. Two published releases repeat old betas under non-version tags:
+  `Ymer-beta-v.1.0` (0.1.0-beta.1 files) and `Ymer-alpha-v.0.1.1` (0.1.0-beta.3 files); delete them too, or
+  tick **Set as a pre-release** on them.
+- `v1.0.3` is a complete draft (29 files). Its images are already on ghcr.io as `:1.0.3` and `:latest`
+  (images are promoted before the draft is made). Publishing it with **Set as the latest release** makes it
+  Latest, and from then on the installer on `main` installs 1.0.3 instead of 1.0.0-rc.3. Until then the
+  `install-ymer.sh` attached to the 1.0.3 draft stops, because no published release has
+  `ymer_1.0.3_all.deb`. 1.0.3 does not have the fixes listed under `[Unreleased]` in `CHANGELOG.md`; to ship
+  those, release the next version and publish that instead.
+- Old drafts: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files; the same tag also has the empty published
+  release above) and `v.0.1.0-beta.2` (no files, no such tag). Delete them; do not publish them. Published,
+  0.1.0 would become Latest if that box stays ticked, and the installer on `main` today takes the first
+  published release in GitHub's list that has a server `.deb`, which need not be the newest (the fix under
+  `[Unreleased]` makes it take the newest version).
+- Keep `v1.0.0-rc.3` (29 files) and `v0.1.0-beta.2` (15 files).
+- Check afterwards: `gh api repos/MKlolbullen/Ymer/releases/latest --jq '[.tag_name, (.assets | length)]'`
+  must name a release with files.
 
 ### Building the server packages locally
 
@@ -1511,7 +1557,8 @@ real key safe: Google Play and installed apps only take updates signed with it. 
 `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key id), `APPLE_API_KEY_P8` (the `.p8` file's contents) and
 `APPLE_DEVELOPMENT_TEAM`, and the workflow exports a signed `.ipa` for TestFlight. Without them the `.ipa` is
 unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual run or set the repository variable
-`YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
+`YMER_IOS_BUILD=true`, because it needs a macOS runner. Once switched on it must succeed: a failed or cancelled
+iOS job stops the release (switch it off and run again to release without iOS).
 
 
 ### Workspace dashboard (PP-07)
