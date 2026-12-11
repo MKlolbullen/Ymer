@@ -371,8 +371,7 @@ def take_down(workspace_id: uuid.UUID, page_id: uuid.UUID):
     if rows:
         details: dict = {"deployments": [str(r.id) for r in rows]}
         if abandon:
-            target = deploy.target_for(db_session, project.page_id)
-            details["host"] = target.ssh_host if target is not None else None
+            details["host"] = deploy.ssh_host_of(deploy.target_for(db_session, project.page_id))
         audit.record(
             "factory.deploy_abandon" if abandon else "factory.undeploy",
             actor=current_user(),

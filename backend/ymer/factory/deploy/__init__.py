@@ -262,6 +262,14 @@ def check_public_url(url: str | None) -> str | None:
     return url  # a path or query may matter: kept as given
 
 
+def ssh_host_of(target: FactoryDeployTarget | None) -> str | None:
+    """The server an SSH target names. None for no target and for a hosted one, which
+    may still carry the host it had before it was changed."""
+    if target is None or target.kind != DeployKind.SSH.value:
+        return None
+    return target.ssh_host
+
+
 def ssh_url(target: FactoryDeployTarget) -> str:
     if target.public_url:
         return target.public_url
@@ -1090,10 +1098,10 @@ def _abandon_remote(
     session: Session, rows: list[FactoryDeployment], target: FactoryDeployTarget | None
 ) -> list[FactoryDeployment]:
     """Close ``rows`` (locked by ``take_down``, none of them deploying) without remote
-    work. Only for SSH: a hosted app runs on Ymer's own app host, which can be asked."""
-    if any(r.kind != DeployKind.SSH.value for r in rows) or (
-        target is not None and target.kind != DeployKind.SSH.value
-    ):
+    work. Only for SSH: a hosted app runs on Ymer's own app host, which can be asked.
+    What the rows are decides that, not the target: SSH rows whose target is gone or
+    no longer SSH cannot be reconciled the normal way either, so this is their way out."""
+    if any(r.kind != DeployKind.SSH.value for r in rows):
         session.rollback()
         raise DeployError(
             "Only an app on a server reached over SSH can be given up. Take this one down."
@@ -1102,7 +1110,8 @@ def _abandon_remote(
         session.rollback()
         return []
     base = f"ymer-{rows[0].factory_id.hex[:12]}"  # as ssh.names gives them
-    where = f"the server {target.ssh_host}" if target is not None else "its server"
+    host = ssh_host_of(target)
+    where = f"the server {host}" if host else "its server"
     note = (
         f"Given up without contacting {where}. If that server still exists, the "
         f"containers {base} and {base}-previous and the data volume {base}-data may "

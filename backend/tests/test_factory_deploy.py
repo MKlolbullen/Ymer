@@ -1214,6 +1214,37 @@ def test_a_repair_while_uncertain_changes_nothing_but_how_the_server_is_reached(
     assert deploy.live_deployment(db_session, factory_id).url == "https://app.example.com"
 
 
+@pytest.mark.parametrize("left", ["hosted", "none"])
+def test_an_uncertain_ssh_cutover_can_be_given_up_without_its_ssh_target(app, client, team, left):
+    # The API never lets the target move while a cutover is uncertain, so this state
+    # comes from a repair by hand in the database. It must not be a dead end either.
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _live_then_armed(app, client, team, server)
+    factory_id = uuid.UUID(team.factory["id"])
+    target = db_session.get(FactoryDeployTarget, factory_id)
+    if left == "hosted":
+        target.kind, target.name = "hosted", "moved-by-hand"
+    else:
+        db_session.delete(target)
+    db_session.commit()
+    owner = team.owner.headers
+    url = f"{team.url}/deploy"
+    reconcile = client.delete(f"{url}?confirm_reconcile=true", headers=owner)
+    assert reconcile.status_code == 409
+    assert "manually" in reconcile.get_json()["message"]
+    asked = len(server.commands)
+    gave_up = client.delete(f"{url}?confirm_reconcile=true&abandon_remote=true", headers=owner)
+    assert gave_up.status_code == 200, gave_up.get_json()
+    assert not gave_up.get_json()["reconciliation_required"]
+    assert len(server.commands) == asked
+    rows = db_session.query(FactoryDeployment).filter_by(factory_id=factory_id).all()
+    assert {row.stop_reason for row in rows} == {deploy.ABANDONED}
+    # The record does not name a server the rows were not on.
+    assert all("moved-by-hand" not in row.log and "its server" in row.log for row in rows)
+    event = db_session.query(AuditEvent).filter_by(action="factory.deploy_abandon").one()
+    assert event.details["host"] is None
+
+
 def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
     server = FakeServer()
     _ssh(app, server)

@@ -386,8 +386,7 @@ def register_cli(app: Flask) -> None:
         if not rows:
             click.echo("Nothing is deployed for this factory; nothing changed.")
             return
-        target = deploy.target_for(db_session, factory_id)
-        host = target.ssh_host if target is not None else None
+        host = deploy.ssh_host_of(deploy.target_for(db_session, factory_id))
         audit.record(
             "factory.deploy_abandon",
             workspace_id=page.workspace_id,
