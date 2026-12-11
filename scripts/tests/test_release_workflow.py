@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -441,6 +442,102 @@ class WorkflowGuardTests(unittest.TestCase):
         self.assertNotIn("SOURCE_REF:", text)
         self.assertIn("ref: ${{ github.sha }}", text)
         self.assertIn('if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then', text)
+
+
+class SmokePullTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.calls = self.root / "calls"
+        self.helper = WORKFLOW.parents[2] / "scripts/retry-pull.sh"
+        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "CALLS": str(self.calls), "GITHUB_WORKSPACE": str(self.root),
+                    "VERSION": "1.2.3"}
+        self.stub(self.bin / "sleep", 'printf "sleep %s\\n" "$*" >> "$CALLS"\n')
+
+    def stub(self, path, body):
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+
+    def install_helper(self):
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/retry-pull.sh").symlink_to(self.helper)
+
+    def test_retry_preserves_arguments_and_final_failure(self):
+        command = self.bin / "pull"
+        self.stub(command, 'printf "pull <%s> <%s>\\n" "$1" "$2" >> "$CALLS"\n'
+                  'count=$(grep -c "^pull " "$CALLS")\n'
+                  '[ "$count" -gt "$FAILURES" ] || exit 37\n')
+        for failures, expected, attempts in ((0, 0, 1), (2, 0, 3), (3, 37, 3)):
+            with self.subTest(failures=failures):
+                self.calls.write_text("")
+                run = subprocess.run(["bash", str(self.helper), str(command), "one two", "*"],
+                                     env={**self.env, "FAILURES": str(failures)},
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                lines = self.calls.read_text().splitlines()
+                self.assertEqual([line for line in lines if line.startswith("pull ")],
+                                 ["pull <one two> <*>"] * attempts)
+                self.assertEqual([line for line in lines if line.startswith("sleep ")],
+                                 ["sleep 15", "sleep 30"][:attempts - 1])
+
+    def test_desktop_retries_pulls_but_not_installer_failure(self):
+        self.install_helper()
+        self.stub(self.bin / "docker", 'printf "docker %s\\n" "$*" >> "$CALLS"\n'
+                  'count=$(grep -c "^docker " "$CALLS")\n'
+                  '[ "$count" -gt "$FAILURES" ] || exit 37\n')
+        (self.root / "packaging").mkdir()
+        self.stub(self.root / "packaging/desktop-smoke.sh",
+                  'printf "smoke %s\\n" "$*" >> "$CALLS"\nexit 42\n')
+        env = {**self.env, "DEBIAN_IMAGE": "ubuntu@sha256:fixture",
+               "FEDORA_IMAGE": "fedora@sha256:fixture"}
+        for failures in (1, 3):
+            with self.subTest(failures=failures):
+                self.calls.write_text("")
+                run = subprocess.run(["bash", "-e", "-c", step_script("Install and start the Linux packages")],
+                                     cwd=self.root, env={**env, "FAILURES": str(failures)},
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 42 if failures == 1 else 37, run.stderr)
+                expected = ["docker pull ubuntu@sha256:fixture", "sleep 15",
+                            "docker pull ubuntu@sha256:fixture"]
+                if failures == 1:
+                    expected += ["docker pull fedora@sha256:fixture",
+                                 "smoke dist/Ymer-Desktop-1.2.3_amd64.deb ubuntu@sha256:fixture"]
+                else:
+                    expected += ["sleep 30", "docker pull ubuntu@sha256:fixture"]
+                self.assertEqual(self.calls.read_text().splitlines(), expected)
+
+    def test_bundle_retries_dependency_pulls_but_not_start_failure(self):
+        self.install_helper()
+        bundle = self.root / "fixture/ymer-server-1.2.3"
+        bundle.mkdir(parents=True)
+        self.stub(bundle / "ymerctl", 'printf "ymerctl %s\\n" "$*" >> "$CALLS"\n'
+                  'if [ "$1" = compose ]; then\n'
+                  '  count=$(grep -c "^ymerctl compose " "$CALLS")\n'
+                  '  [ "$count" -gt "$FAILURES" ] || exit 37\n'
+                  'fi\n'
+                  '[ "$1" != start ] || exit 42\n')
+        (self.root / "dist").mkdir()
+        with tarfile.open(self.root / "dist/ymer-server-1.2.3.tar.gz", "w:gz") as archive:
+            archive.add(bundle, arcname=bundle.name)
+        for failures in (1, 3):
+            with self.subTest(failures=failures):
+                self.calls.write_text("")
+                cwd = self.root / f"case-{failures}"
+                cwd.mkdir()
+                (cwd / "dist").symlink_to(self.root / "dist", target_is_directory=True)
+                run = subprocess.run(["bash", "-e", "-c", step_script("Start bundle with default registration")],
+                                     cwd=cwd, env={**self.env, "FAILURES": str(failures)},
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 42 if failures == 1 else 37, run.stderr)
+                expected = ["ymerctl init", "ymerctl compose pull postgres redis minio", "sleep 15",
+                            "ymerctl compose pull postgres redis minio"]
+                expected += (["ymerctl start"] if failures == 1 else
+                             ["sleep 30", "ymerctl compose pull postgres redis minio"])
+                self.assertEqual(self.calls.read_text().splitlines(), expected)
 
 
 class UploadedAssetsTests(unittest.TestCase):
