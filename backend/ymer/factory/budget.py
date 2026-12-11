@@ -34,41 +34,62 @@ def monthly_limit(workspace: Workspace, settings: Settings) -> int:
     return settings.factory_workspace_monthly_tokens
 
 
-def used_this_month(session: Session, workspace_id: uuid.UUID) -> int:
-    """Build tokens, plus the review roles' tokens on check runs (ymer.factory.review)."""
-    builds = session.scalar(
+def _builds_used(workspace_id: uuid.UUID):
+    return (
         select(func.coalesce(func.sum(FactoryRun.tokens), 0))
         .join(Page, Page.id == FactoryRun.factory_id)
         .where(Page.workspace_id == workspace_id, FactoryRun.created_at >= month_start())
+        .scalar_subquery()
     )
-    reviews = session.scalar(
+
+
+def _reviews_used(workspace_id: uuid.UUID):
+    return (
         select(func.coalesce(func.sum(FactoryCiRun.tokens), 0))
         .join(Page, Page.id == FactoryCiRun.factory_id)
         .where(Page.workspace_id == workspace_id, FactoryCiRun.created_at >= month_start())
+        .scalar_subquery()
     )
-    return int(builds or 0) + int(reviews or 0)
+
+
+def used_this_month(session: Session, workspace_id: uuid.UUID) -> int:
+    """Build tokens, plus the review roles' tokens on check runs (ymer.factory.review)."""
+    row = session.execute(select(_builds_used(workspace_id), _reviews_used(workspace_id))).one()
+    return int(row[0] or 0) + int(row[1] or 0)
+
+
+def used_and_held(session: Session, settings: Settings, workspace_id: uuid.UUID) -> tuple[int, int]:
+    """Used tokens and open reservations, read in one statement: a call settling in
+    between can never be counted as both used and reserved."""
+    from ymer.factory.usage import held_query
+
+    row = session.execute(
+        select(
+            _builds_used(workspace_id),
+            _reviews_used(workspace_id),
+            held_query(settings, workspace_id=workspace_id).scalar_subquery(),
+        )
+    ).one()
+    return int(row[0] or 0) + int(row[1] or 0), int(row[2] or 0)
 
 
 def remaining(session: Session, workspace: Workspace, settings: Settings) -> int | None:
     """Tokens left this month, after what running calls have reserved (ymer.factory.usage),
     or None when there is no limit."""
-    from ymer.factory.usage import open_reserved
-
     limit = monthly_limit(workspace, settings)
     if limit <= 0:
         return None
-    held = open_reserved(session, settings, workspace_id=workspace.id)
-    return max(0, limit - used_this_month(session, workspace.id) - held)
+    used, held = used_and_held(session, settings, workspace.id)
+    return max(0, limit - used - held)
 
 
 def budget_json(
     session: Session, workspace: Workspace, settings: Settings, *, can_edit: bool
 ) -> dict:
-    from ymer.factory.usage import open_reserved, workspace_usage
+    from ymer.factory.usage import workspace_usage
 
     limit = monthly_limit(workspace, settings)
-    used = used_this_month(session, workspace.id)
-    held = open_reserved(session, settings, workspace_id=workspace.id)
+    used, held = used_and_held(session, settings, workspace.id)
     return {
         "limit": limit,
         "used": used,
@@ -76,7 +97,7 @@ def budget_json(
         "reserved": held,
         "remaining": max(0, limit - used - held) if limit > 0 else None,
         # Per model: calls, tokens, cost with its price sources (unknown prices flagged).
-        "usage": workspace_usage(session, workspace.id),
+        "usage": workspace_usage(session, workspace.id, settings),
         "period_start": month_start().isoformat(),
         "custom": workspace.factory_monthly_tokens is not None,
         "default_limit": settings.factory_workspace_monthly_tokens,

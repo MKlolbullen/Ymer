@@ -884,7 +884,7 @@ def run_json(run: FactoryRun) -> dict:
         "last_event": run.event_seq,
         "agent": run_agent_json(run),
         # What its model calls used and cost, from the ledger (ymer.factory.usage).
-        "usage": usage_json(db_session, run_id=run.id),
+        "usage": usage_json(db_session, run_id=run.id, settings=settings_for(current_app)),
     }
 
 

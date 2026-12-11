@@ -35,7 +35,15 @@ from ymer.factory.agent import (
 )
 from ymer.factory.runner import work_once
 from ymer.factory.runtime.protocol import AgentTurn, Usage
-from ymer.factory.usage import BudgetExceeded, Meter, open_reserved, release_open
+from ymer.factory.usage import (
+    BudgetExceeded,
+    Meter,
+    metered_step,
+    open_reserved,
+    release_open,
+    reservation_ttl,
+    workspace_usage,
+)
 from ymer.models import AiUsage, UsageState, Workspace
 
 KEY = "sk-test-not-a-real-key"
@@ -729,6 +737,7 @@ def test_settling_records_usage_version_and_cost(app):
     session = SimpleNamespace(get=lambda model, key: row)
     meter = Meter.__new__(Meter)
     meter.session, meter.price = session, Price(2, 8, 0.2, 2, "list")
+    meter._lock = lambda: None
     turn = AgentTurn(
         "",
         [],
@@ -762,8 +771,7 @@ def test_stale_and_released_reservations_stop_counting(app, db, team):
         cache_read_tokens=0,
         cache_write_tokens=0,
         weighted=0,
-        created_at=datetime.now(UTC)
-        - timedelta(seconds=settings.factory_reservation_ttl_seconds + 5),
+        created_at=datetime.now(UTC) - reservation_ttl(settings) - timedelta(seconds=5),
     )
     fresh = AiUsage(
         workspace_id=ws_id,
@@ -787,3 +795,118 @@ def test_stale_and_released_reservations_stop_counting(app, db, team):
     assert open_reserved(db_session, settings, workspace_id=ws_id) == 10_000
     with pytest.raises(BudgetExceeded, match="monthly Factory budget"):
         meter.reserve()
+
+
+def test_a_reservation_outlives_the_slowest_live_call():
+    short = SimpleNamespace(factory_reservation_ttl_seconds=60, ai_timeout=120.0)
+    assert reservation_ttl(short) == timedelta(seconds=120 * 4 + 600)
+    long = SimpleNamespace(factory_reservation_ttl_seconds=7_200, ai_timeout=120.0)
+    assert reservation_ttl(long) == timedelta(seconds=7_200)
+
+
+class _Steps:
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    def step(self):
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+class _FakeMeter:
+    """Records what metered_step asks of the meter, refusing the first few reservations."""
+
+    def __init__(self, refusals):
+        self.refusals = list(refusals)
+        self.settled, self.released = [], []
+        self.session = SimpleNamespace(commit=lambda: None)
+
+    def reserve(self, last=0):
+        if self.refusals:
+            raise self.refusals.pop(0)
+        return "ticket"
+
+    def settle(self, ticket, turn):
+        self.settled.append((ticket, turn.tokens, turn.usage))
+
+    def release(self, ticket):
+        self.released.append(ticket)
+
+
+def test_a_build_waits_while_only_other_calls_hold_the_tokens(monkeypatch):
+    monkeypatch.setattr("ymer.factory.usage.PENDING_WAIT_SECONDS", 0)
+    pending = BudgetExceeded("held", "workspace", pending=True)
+    meter = _FakeMeter([pending, pending])
+    checks = []
+    turn, ticket = metered_step(
+        meter, _Steps(AgentTurn("ok", [], "end_turn", 5)), 0, waiting=lambda: checks.append(1)
+    )
+    assert (turn.text, ticket, len(checks)) == ("ok", "ticket", 2)
+    # Used up for real: no waiting.
+    meter = _FakeMeter([BudgetExceeded("gone", "workspace")])
+    with pytest.raises(BudgetExceeded):
+        metered_step(meter, _Steps(AgentTurn("ok")), 0, waiting=lambda: checks.append(1))
+    assert len(checks) == 2
+    # A stop while waiting ends the wait.
+    meter = _FakeMeter([pending] * 5)
+
+    def stop():
+        raise RuntimeError("stopped")
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        metered_step(meter, _Steps(AgentTurn("ok")), 0, waiting=stop)
+
+
+def test_a_refused_call_that_reported_usage_is_settled_and_counted():
+    used = Usage(input=300, output=20)
+    refused = AiRefused("no")
+    refused.usage = used
+    meter, spent = _FakeMeter([]), []
+    with pytest.raises(AiRefused):
+        metered_step(meter, _Steps(refused), 0, spend=spent.append)
+    assert meter.settled == [("ticket", used.weighted, used)] and spent == [used.weighted]
+    assert meter.released == []
+    meter = _FakeMeter([])
+    with pytest.raises(AiError):
+        metered_step(meter, _Steps(AiError("down")), 0, spend=spent.append)
+    assert meter.released == ["ticket"] and meter.settled == []
+
+
+@pytest.mark.db
+def test_usage_summaries_handle_personal_models_and_expired_holds(app, db, team):
+    settings = settings_for(app)
+    ws_id = team.ws.id
+
+    def row(**kw):
+        base = dict(
+            workspace_id=ws_id,
+            role="build",
+            provider="p",
+            model="m",
+            state="reserved",
+            reserved=1_000,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            weighted=0,
+        )
+        base.update(kw)
+        return AiUsage(**base)
+
+    db_session.add_all(
+        [
+            row(catalog_id=None),
+            row(catalog_id="cheap"),
+            row(
+                catalog_id="cheap",
+                reserved=9_000,
+                created_at=datetime.now(UTC) - reservation_ttl(settings) - timedelta(seconds=5),
+            ),
+        ]
+    )
+    db_session.commit()
+    usage = workspace_usage(db_session, ws_id, settings)  # None and "cheap" sort together
+    assert [m["catalog_id"] for m in usage["models"]] == [None, "cheap"]
+    assert usage["reserved_open"] == 2_000

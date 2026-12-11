@@ -703,11 +703,16 @@ def work_on_task(
         if cancelled is not None and cancelled():
             raise TaskCancelled
 
+    def counted(tokens: int) -> None:
+        # A call that failed but reported usage (a refusal) still cost its tokens.
+        run.tokens += tokens
+        bench.tokens += tokens
+
     last = 0  # what the conversation's previous turn cost, to size the next reservation
     for _ in range(budgets.task_steps):
         ended()
         try:
-            turn, ticket = metered_step(meter, agent, last, guard)
+            turn, ticket = metered_step(meter, agent, last, guard, waiting=ended, spend=counted)
         except BudgetExceeded as exc:
             raise RunFailed(str(exc), Outcome.OUT_OF_BUDGET) from exc
         last = turn.tokens

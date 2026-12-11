@@ -347,7 +347,7 @@ def run_role(
         if tokens >= max_tokens:
             raise ReviewError(f"The {role.value} used its {max_tokens:,} tokens without a verdict.")
         try:
-            turn, ticket = metered_step(meter, agent, last)
+            turn, ticket = metered_step(meter, agent, last, spend=spent)
         except BudgetExceeded as exc:
             raise ReviewError(str(exc)) from exc
         except AiError as exc:
