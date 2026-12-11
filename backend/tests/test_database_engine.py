@@ -5,6 +5,7 @@ people by name, through the HTTP API. The full blueprints are in test_blueprints
 import pytest
 
 from tests.test_databases import add_property, add_row, db_url, projects, rows, team  # noqa: F401
+from ymer.databases import ROLLUP_FUNCTIONS, rollup
 
 pytestmark = pytest.mark.db
 
@@ -313,3 +314,73 @@ def test_date_ranges_files_and_people_by_name(client, team, projects):
     )
     assert resp.status_code == 200
     assert by_title(client, team, team.tasks, p.t_title)["one"][dates["id"]] == "2026-11-02"
+
+
+def test_rollups_survive_their_target_changing_type(client, team, projects):
+    """A rollup is checked against its target when it is saved; the target can change
+    type afterwards, and a value of another shape may not fail the whole database."""
+    p = projects
+    status = add_property(
+        client,
+        team,
+        team.tasks,
+        name="Status",
+        type="select",
+        config={"options": [{"name": "Open"}, {"name": "Done"}]},
+    )
+    open_, done = (o["id"] for o in status["config"]["options"])
+    patch_row(client, team, team.tasks, p.t1["id"], {status["id"]: done})
+    patch_row(client, team, team.tasks, p.t2["id"], {status["id"]: open_})
+    rollups = {
+        function: add_property(
+            client,
+            team,
+            p.projects,
+            name=function,
+            type="rollup",
+            config={
+                "relation_property_id": p.reverse["id"],
+                "target_property_id": status["id"],
+                "weight_property_id": p.points,
+                "function": function,
+            },
+        )["id"]
+        for function in sorted(ROLLUP_FUNCTIONS)
+    }
+    alpha = by_title(client, team, p.projects, p.p_title)["Alpha"]
+    assert alpha[rollups["top_option"]] == "Open"
+
+    values = {
+        "date_range": {"start": "2026-01-01", "end": "2026-01-05"},
+        "multi_select": None,
+        "number": 4,
+        "checkbox": True,
+        "text": "plain",
+        "date": "2026-02-01",
+        "url": "https://example.com",
+        "person": [str(team.editor.id)],
+        "file": [{"name": "spec", "url": "https://example.com/spec.pdf"}],
+        "select": None,
+    }
+    for new_type, value in values.items():
+        resp = client.patch(
+            db_url(team, team.tasks, f"/properties/{status['id']}"),
+            json={"type": new_type},
+            headers=team.owner.headers,
+        )
+        assert resp.status_code == 200, resp.get_json()
+        if value is not None:
+            patch_row(client, team, team.tasks, p.t1["id"], {status["id"]: value})
+        alpha = by_title(client, team, p.projects, p.p_title)["Alpha"]
+        assert alpha[rollups["count"]] == 2, new_type
+        if new_type == "date_range":
+            assert alpha[rollups["top_option"]] is None
+            assert alpha[rollups["max"]] == "2026-01-05"
+
+
+def test_every_rollup_function_takes_any_mix_of_values():
+    mixed = [{"start": "2026-01-01", "end": None}, "text", 3, 2.5, True, {"odd": [1]}, "Open"]
+    for function in ROLLUP_FUNCTIONS:
+        rollup(function, mixed, 4, pairs=[(v, v) for v in mixed], options=["Done", "Open"])
+        rollup(function, [], 0, pairs=[], options=None)
+    assert rollup("top_option", mixed, 4, options=["Done", "Open"]) == "Open"

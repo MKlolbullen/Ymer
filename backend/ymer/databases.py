@@ -991,7 +991,9 @@ def rollup(
             return _tidy(sum(v * w for v, w in usable) / total)
         case "top_option":
             order = {name: i for i, name in enumerate(options or [])}
-            ranked = [v for v in values if v in order]
+            # Option names are text. The target may have changed type since the rollup
+            # was set up, and a date range (a dict) cannot even be looked up.
+            ranked = [v for v in values if isinstance(v, str) and v in order]
             return min(ranked, key=order.__getitem__) if ranked else None
         case "min" | "max":
             pick = min if function == "min" else max
