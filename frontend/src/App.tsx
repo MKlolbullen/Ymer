@@ -11,6 +11,7 @@ import { AiSettingsPage } from "./pages/AiSettingsPage";
 import { AuditPage } from "./pages/AuditPage";
 import { UpdatePrompt } from "./offline/UpdatePrompt";
 import { MembersPage } from "./pages/MembersPage";
+import { McpAccessPage } from "./pages/McpAccessPage";
 import { PageView } from "./pages/PageView";
 import { PublicPage } from "./pages/PublicPage";
 import { ProposalsPage } from "./proposals/ProposalsPage";
@@ -50,6 +51,7 @@ export function AppRoutes() {
         <Route path="p/:pageId" element={<PageView />} />
         <Route path="settings" element={<AiSettingsPage />} />
         <Route path="members" element={<MembersPage />} />
+        <Route path="ai-tools" element={<McpAccessPage />} />
         <Route path="activity" element={<AuditPage />} />
         <Route path="proposals" element={<ProposalsPage />} />
         <Route path="portal" element={<PortalSettingsPage />} />

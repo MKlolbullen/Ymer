@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { House, Import, Inbox, LayoutTemplate, Menu, Search, Server, Settings, ShieldCheck, Sparkles, Star, Users } from "lucide-react";
+import { House, Import, Inbox, LayoutTemplate, Menu, Plug, Search, Server, Settings, ShieldCheck, Sparkles, Star, Users } from "lucide-react";
 import { NavLink, useNavigate } from "react-router";
 
 import { useAiStatus } from "@/ai/api";
@@ -129,6 +129,11 @@ export function AppShell({ workspace, workspaces, header, searchOpen, setSearchO
         {workspace.role !== null && (
           <NavLink to={`/w/${workspace.id}/members`} className={navClass} onClick={() => setMenuOpen(false)}>
             <Icon icon={Users} /> Members
+          </NavLink>
+        )}
+        {workspace.role !== null && (
+          <NavLink to={`/w/${workspace.id}/ai-tools`} className={navClass} onClick={() => setMenuOpen(false)}>
+            <Icon icon={Plug} /> AI tools
           </NavLink>
         )}
         {workspace.role !== null && (
