@@ -553,6 +553,38 @@ def test_view_config_is_validated_and_last_view_kept(client, team):
     assert client.delete(f"{url}/{only}", headers=team.owner.headers).status_code == 400
 
 
+@pytest.mark.parametrize("depth", [300, 1500])
+def test_a_filter_value_nested_without_end_is_refused(client, team, projects, depth):
+    # A filter compares with text, a number, a few of them, or {"this": property}. A value
+    # nested hundreds deep was accepted. In a view it then could not be written back out
+    # (a 500); in a rollup it was stored, and every read of the database overflowed the
+    # stack comparing with it (a 500 until the property was deleted).
+    p = projects
+    deep = "[" * depth + "]" * depth
+    view = (
+        '{"name": "V", "type": "table", "config": {"filters": '
+        f'[{{"property_id": "{p.t_title}", "op": "equals", "value": {deep}}}]}}}}'
+    )
+    rollup = (
+        '{"name": "R", "type": "rollup", "config": {"function": "count", '
+        f'"relation_property_id": "{p.reverse["id"]}", "target_property_id": "{p.t_title}", '
+        f'"filters": [{{"property_id": "{p.t_title}", "op": "equals", "value": {deep}}}]}}}}'
+    )
+    for url, body in [
+        (db_url(team, team.tasks, "/views"), view),
+        (db_url(team, p.projects, "/properties"), rollup),
+    ]:
+        resp = client.post(
+            url, data=body.encode(), content_type="application/json", headers=team.owner.headers
+        )
+        assert resp.status_code == 422, (url, resp.get_json())
+        ok = body.replace(deep, '["one", ["two", 3]]')
+        resp = client.post(
+            url, data=ok.encode(), content_type="application/json", headers=team.owner.headers
+        )
+        assert resp.status_code == 201, (url, resp.get_json())
+
+
 def test_row_search_query(client, team):
     tid = title_id(client, team, team.tasks)
     add_row(client, team, team.tasks, {tid: "Buy milk"})

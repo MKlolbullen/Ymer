@@ -445,6 +445,21 @@ def _property_in(database_id: uuid.UUID | None, raw: Any, what: str) -> Database
     return prop
 
 
+# A filter compares with text, a number, {"this": property} or a list of those. JSON can
+# nest thousands deep, which no filter means and which cannot be written back out.
+FILTER_VALUE_LEVELS = 4
+TOO_NESTED = "A filter's value cannot be nested this deeply."
+
+
+def _nested_within(value: Any, levels: int) -> bool:
+    if not isinstance(value, list | dict):
+        return True
+    if levels == 0:
+        return False
+    items = value.values() if isinstance(value, dict) else value
+    return all(_nested_within(item, levels - 1) for item in items)
+
+
 def _clean_rollup_filters(
     raw: Any, there: uuid.UUID | None, here: uuid.UUID, what: str
 ) -> list[dict]:
@@ -475,6 +490,8 @@ def _clean_rollup_filters(
                     'A {"this": …} filter value must be a property of this database.'
                 )
             value = {"this": str(mine.id)}
+        elif not _nested_within(value, FILTER_VALUE_LEVELS):
+            raise InvalidValue(TOO_NESTED)
         out.append({"property_id": str(prop.id), "op": op, "value": value})
     return out
 
@@ -800,6 +817,13 @@ class Filter(BaseModel):
     def _known_op(cls, value: str) -> str:
         if value not in FILTER_OPS:
             raise ValueError(f"op must be one of {', '.join(sorted(FILTER_OPS))}.")
+        return value
+
+    @field_validator("value")
+    @classmethod
+    def _not_nested_without_end(cls, value: Any) -> Any:
+        if not _nested_within(value, FILTER_VALUE_LEVELS):
+            raise ValueError(TOO_NESTED)
         return value
 
 
