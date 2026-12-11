@@ -1,11 +1,15 @@
-# Builds a Ymer release when a version tag is pushed.
+# Builds a Ymer release from a version tag.
 #
-#   python scripts/version.py set 0.1.0-beta.1   # bump every manifest
-#   git commit -am "Release 0.1.0-beta.1" && git tag v0.1.0-beta.1 && git push --follow-tags
+#   python scripts/version.py set 1.0.4   # bump every manifest; add "## [1.0.4]" to CHANGELOG.md
+#   # main only takes pull requests: merge that change through one, then either
+#   gh workflow run release.yml --ref main -f mode=draft   # tags main's commit v<VERSION> and builds it
+#   # or tag the merged commit yourself (a plain git push does not send tags):
+#   git tag v1.0.4 <merged commit> && git push origin v1.0.4
 #
 # The tag must equal v<VERSION>. Pre-release versions (alpha, beta, rc) become
 # GitHub pre-releases. Every release starts as a draft, so you can read the
-# notes and try the files before publishing it.
+# notes and try the files before publishing it. v* tags can never be moved or
+# deleted, so a tag on the wrong commit is fixed by releasing the next version.
 #
 # What a release contains:
 #   - Docker images ghcr.io/<owner>/ymer-{api,collab,web}:<version> (amd64 + arm64)
@@ -18,8 +22,8 @@
 #   - the backend wheel and sdist, frontend static files, collab and source tarballs
 #   - SHA256SUMS, SPDX SBOMs, image digests and signed release provenance
 #
-# Pull requests that touch packaging run every build (images are built but not
-# pushed) plus a smoke test and unsigned release evidence.
+# Pull requests that touch the app, packaging or these workflows run every build
+# (images are built but not pushed) plus a smoke test and unsigned release evidence.
 # Manual draft mode on the default branch creates/reuses v<VERSION> on the exact
 # event commit and dispatches this workflow on that tag. Signing stays on tag refs.
 # Manual build mode and PRs only produce Actions artifacts, never a release.
@@ -48,8 +52,9 @@
 #     running the workflow by hand, or set the repository variable YMER_IOS_BUILD to
 #     true for tag builds. With the APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8
 #     and APPLE_DEVELOPMENT_TEAM secrets the .ipa is signed for App Store Connect
-#     (TestFlight); without them it is unsigned. A missing or cancelled iOS build
-#     never holds up the release.
+#     (TestFlight); without them it is unsigned. Once asked for, the iOS build must
+#     succeed: if it fails or is cancelled, no release is made. Run again without
+#     it (untick the box, or set YMER_IOS_BUILD to false) to release without iOS.
 
 name: Release
 
@@ -1485,7 +1490,8 @@ jobs:
             if [ "$ANDROID_SIGNING" != release ]; then
               echo "- **Android:** the packages use a one-off test key. They cannot update an installation signed by another key; back up or sync its data before replacing it. The \`.aab\` is not for Google Play."
             fi
-            echo "- **macOS:** the desktop client is not notarized. Right-click the app and choose **Open** the first time."
+            # macOS 15 dropped the right-click > Open override for apps that are not notarized.
+            echo "- **macOS:** the desktop client is not notarized, so macOS will not open it at first. Open it once and choose **Done**, then go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway** (macOS 14 and earlier: right-click the app and choose **Open**). Or run \`xattr -dr com.apple.quarantine \"/Applications/Ymer Desktop.app\"\` in Terminal."
             echo "- Check any download with \`sha256sum --check SHA256SUMS\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
           } > signing.md
           cat signing.md
@@ -1509,9 +1515,10 @@ jobs:
           signing = Path("signing.md").read_text()
           Path("body.md").write_text(body.rstrip() + "\n\n" + start + "\n## Installing\n\n" + signing + end + "\n")
           PYNOTES
-            # Recheck immediately before each mutating operation.
+            # Recheck immediately before each mutating operation. A draft made on the
+            # Releases page gets the same pre-release flag as one this job creates.
             python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
-            gh release edit "$RELEASE_TAG" --notes-file body.md
+            gh release edit "$RELEASE_TAG" --notes-file body.md --prerelease="$PRERELEASE"
             python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
             gh release upload "$RELEASE_TAG" evidence/dist/* --clobber
           else
@@ -1527,7 +1534,7 @@ jobs:
           fi
           # Do not report success on a partial or wrong-sized upload. Evidence
           # verification already requires every Windows, Linux and Android format.
-          gh release view "$RELEASE_TAG" --json assets,isDraft,url > uploaded.json
+          gh release view "$RELEASE_TAG" --json assets,isDraft,isPrerelease,url > uploaded.json
           python3 - <<'PYASSETS'
           import json, os
           from pathlib import Path
@@ -1536,6 +1543,7 @@ jobs:
           expected = {p.name: p.stat().st_size for p in Path("evidence/dist").iterdir()}
           actual = {a["name"]: a["size"] for a in assets}
           assert release["isDraft"], "Release was published while assets were being uploaded"
+          assert release["isPrerelease"] == (os.environ["PRERELEASE"] == "true"), "Wrong pre-release flag"
           assert len(assets) == len(actual) and actual == expected, "Incomplete or wrong-sized release upload"
           assert all(size > 0 for size in actual.values()), "Empty release asset"
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:

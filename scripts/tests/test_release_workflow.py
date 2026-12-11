@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -449,14 +450,15 @@ class UploadedAssetsTests(unittest.TestCase):
         start = script.index("import json, os\n")
         end = script.index("\nPYASSETS", start)
         python = script[start:end]
-        for mutation in (None, "missing", "empty", "size", "duplicate", "published"):
+        for mutation in (None, "missing", "empty", "size", "duplicate", "published", "prerelease"):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 dist = root / "evidence" / "dist"
                 dist.mkdir(parents=True)
                 (dist / "fixture.apk").write_bytes(b"signed fixture")
                 asset = {"name": "fixture.apk", "size": len(b"signed fixture")}
-                data = {"assets": [asset], "isDraft": True, "url": "https://example.test/draft"}
+                data = {"assets": [asset], "isDraft": True, "isPrerelease": True,
+                        "url": "https://example.test/draft"}
                 if mutation == "missing":
                     data["assets"] = []
                 elif mutation == "empty":
@@ -467,11 +469,69 @@ class UploadedAssetsTests(unittest.TestCase):
                     data["assets"].append(asset.copy())
                 elif mutation == "published":
                     data["isDraft"] = False
+                elif mutation == "prerelease":
+                    data["isPrerelease"] = False
                 (root / "uploaded.json").write_text(json.dumps(data))
                 run = subprocess.run(["python3", "-c", python], cwd=root, capture_output=True, text=True,
                                      env={**os.environ, "GITHUB_STEP_SUMMARY": str(root / "summary"),
-                                          "PYTHONOPTIMIZE": ""})
+                                          "PRERELEASE": "true", "PYTHONOPTIMIZE": ""})
                 self.assertEqual(run.returncode == 0, mutation is None, run.stderr)
+
+    def test_existing_draft_gets_installing_notes_and_prerelease_flag(self):
+        # A draft saved on the Releases page (or left by an earlier attempt) keeps
+        # its text, gains the Installing section and takes the flag from the version.
+        signing = step_script("Say how the installers are signed")
+        publish = step_script("Create the draft release, or add the files to an existing one")
+        gh = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            with open(os.environ["CAPTURE"], "a") as capture:
+                capture.write(json.dumps(args) + "\\n")
+            if args[:2] == ["release", "view"] and "--jq" in args:
+                print("Notes the owner wrote on the Releases page.")
+            elif args[:2] == ["release", "view"]:
+                dist = "evidence/dist/"
+                assets = [{"name": n, "size": os.path.getsize(dist + n)}
+                          for n in sorted(os.listdir(dist))]
+                print(json.dumps({"isDraft": True, "url": "https://example.test/draft",
+                                  "isPrerelease": os.environ["PRERELEASE"] == "true",
+                                  "assets": assets}))
+            """)
+        for prerelease in ("true", "false"):
+            with self.subTest(prerelease=prerelease), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "bin").mkdir()
+                (root / "bin" / "gh").write_text(gh)
+                (root / "bin" / "gh").chmod(0o755)
+                guard = root / "scripts" / "security" / "release_evidence.py"
+                guard.parent.mkdir(parents=True)
+                guard.write_text('print("draft")\n')
+                (root / "evidence" / "dist").mkdir(parents=True)
+                (root / "evidence" / "dist" / "SHA256SUMS").write_text("fixture\n")
+                (root / "notes.md").write_text("")
+                env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                       "CAPTURE": str(root / "argv"), "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                       "GITHUB_REPOSITORY": "owner/repo", "RELEASE_TAG": "v1.0.4-rc.1",
+                       "VERSION": "1.0.4-rc.1", "PRERELEASE": prerelease,
+                       "WINDOWS_SIGNED": "false", "ANDROID_SIGNING": "test"}
+                for script in (signing, publish):
+                    run = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env,
+                                         capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                calls = [json.loads(line) for line in (root / "argv").read_text().splitlines()]
+                edits = [call for call in calls if call[:2] == ["release", "edit"]]
+                self.assertEqual(edits, [["release", "edit", "v1.0.4-rc.1",
+                                          "--notes-file", "body.md", f"--prerelease={prerelease}"]])
+                self.assertFalse(any(call[:2] == ["release", "create"] for call in calls))
+                body = (root / "body.md").read_text()
+                self.assertTrue(body.startswith("Notes the owner wrote on the Releases page."))
+                self.assertIn("## Installing", body)
+                self.assertIn("**Run anyway**", body)
+                # macOS 15 removed right-click > Open for apps that are not notarized.
+                self.assertIn("**Open Anyway**", body)
+                self.assertIn('xattr -dr com.apple.quarantine "/Applications/Ymer Desktop.app"',
+                              body)
 
 
 if __name__ == "__main__":
