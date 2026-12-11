@@ -602,6 +602,30 @@ def test_ssh_brings_it_back_when_the_stop_itself_fails(app, client, team):
     assert server.containers == {container: True}
 
 
+class CrashAfterReady(BrokenServer):
+    """A server where, once armed, the new release answers and then exits: it is no
+    longer running when its identity is checked after the cutover."""
+
+    def answer(self, command):
+        words = command.split()
+        if self.armed and command.startswith("docker run"):
+            self.started = words[words.index("--name") + 1]
+        identity = command.startswith("docker container inspect --format")
+        if self.armed and identity and words[-1] == getattr(self, "started", None):
+            self.containers[words[-1]] = False
+        return super().answer(command)
+
+
+def test_ssh_brings_it_back_when_the_new_release_fails_its_last_check(app, client, team):
+    server = CrashAfterReady()
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "could not be verified" in second.error
+    assert "running again" in second.error
+    assert first.status == "live"
+    assert server.containers == {container: True}
+    assert server.identities[container][1] == str(first.id)  # the release before it
+
+
 def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
     server = BrokenServer(raises="docker run", fails="docker start")
     container, (_first, second) = _live_then_armed(app, client, team, server)

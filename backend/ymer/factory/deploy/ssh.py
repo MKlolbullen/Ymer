@@ -244,6 +244,17 @@ class SshTarget:
                         container,
                     )
                 self._cut_over(remote, job, say, container, volume, tag, port, path)
+                # A release that answered and then exited (or is not the container this
+                # deploy started) has not gone live: it is undone like any other failure
+                # from here, so the release before it runs again.
+                actual = inspect_generation(remote, container)
+                if (
+                    actual is None
+                    or actual.image != tag
+                    or actual.generation != str(job.deployment.id)
+                    or not actual.running
+                ):
+                    raise DeployError("Candidate generation could not be verified after cutover.")
             except BaseException as exc:
                 # From the stop on, whatever failed: remove the new release and start the
                 # one before it again, and say so only when that worked.
@@ -251,14 +262,6 @@ class SshTarget:
                 if isinstance(exc, DeployError):
                     raise DeployError(f"{exc}\n{restored}") from exc
                 raise
-            actual = inspect_generation(remote, container)
-            if (
-                actual is None
-                or actual.image != tag
-                or actual.generation != str(job.deployment.id)
-                or not actual.running
-            ):
-                raise DeployError("Candidate generation could not be verified after cutover.")
             # Retain the stopped predecessor until the next fenced cutover or
             # explicit take-down; no asynchronous cleanup by the shared name.
             try:
