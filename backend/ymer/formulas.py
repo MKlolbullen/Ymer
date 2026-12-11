@@ -15,6 +15,11 @@ Values inside a formula are plain: numbers, text, true/false, ISO date strings, 
 ``None`` for empty. Arithmetic or comparison with an empty value gives empty (or false),
 so a formula over a blank row stays blank instead of failing. A list of one value (a
 lookup through a relation) counts as that value.
+
+A formula runs for every row each time its database is read, so one evaluation has to
+stay cheap whatever the formula says. Text a formula builds can be at most ``MAX_TEXT``
+characters and one evaluation handles at most ``MAX_WORK`` characters of text and lists
+in all; past either limit the result is empty, like a division by zero.
 """
 
 import math
@@ -26,10 +31,20 @@ from typing import Any
 
 MAX_LENGTH = 2000
 MAX_DEPTH = 60
+# Ten times the longest text a property stores, so joining a few long texts still works.
+MAX_TEXT = 100_000
+# Counted in characters; a list item counts as LIST_ITEM of them. Hundreds of times what
+# a formula over ordinary rows handles, and at the very worst tens of milliseconds.
+MAX_WORK = 2_000_000
+LIST_ITEM = 8
 
 
 class FormulaError(ValueError):
     """The formula cannot be parsed, or refers to something that does not exist."""
+
+
+class _TooExpensive(ArithmeticError):
+    """This evaluation went over MAX_TEXT or MAX_WORK; its result is empty."""
 
 
 # --- tokens ---------------------------------------------------------------------------
@@ -125,13 +140,18 @@ class _Parser:
         return node
 
     def expr(self) -> Node:
-        self.depth += 1
-        if self.depth > MAX_DEPTH:
-            raise FormulaError("That formula is nested too deeply.")
+        self.deeper()
         try:
             return self.or_()
         finally:
             self.depth -= 1
+
+    def deeper(self) -> None:
+        # Brackets, and the operators that take what follows them (- ! ^), nest: each
+        # level is a level of Python recursion here and again when the formula runs.
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            raise FormulaError("That formula is nested too deeply.")
 
     def or_(self) -> Node:
         node = self.and_()
@@ -150,7 +170,11 @@ class _Parser:
     def not_(self) -> Node:
         if self.at("!"):
             self.take()
-            return ("not", self.not_())
+            self.deeper()
+            try:
+                return ("not", self.not_())
+            finally:
+                self.depth -= 1
         return self.compare()
 
     def compare(self) -> Node:
@@ -175,19 +199,24 @@ class _Parser:
         return node
 
     def unary(self) -> Node:
-        if self.at("-"):
+        if sign := self.at("-", "+"):
             self.take()
-            return ("neg", self.unary())
-        if self.at("+"):
-            self.take()
-            return self.unary()
+            self.deeper()
+            try:
+                return ("neg", self.unary()) if sign == "-" else self.unary()
+            finally:
+                self.depth -= 1
         return self.power()
 
     def power(self) -> Node:
         node = self.primary()
         if self.at("^"):
             self.take()
-            node = ("bin", "^", node, self.unary())
+            self.deeper()
+            try:
+                node = ("bin", "^", node, self.unary())
+            finally:
+                self.depth -= 1
         return node
 
     def primary(self) -> Node:
@@ -245,21 +274,19 @@ def compile_formula(text: str) -> Node:
 def references(node: Node) -> set[str]:
     """The property names a parsed formula reads."""
     found: set[str] = set()
-
-    def walk(n: Node) -> None:
+    # A loop, not recursion: a long sum is a tree as deep as it has terms.
+    todo = [node]
+    while todo:
+        n = todo.pop()
         match n[0]:
             case "prop":
                 found.add(n[1])
             case "call":
-                for arg in n[2]:
-                    walk(arg)
+                todo.extend(n[2])
             case "bin":
-                walk(n[2])
-                walk(n[3])
+                todo.extend((n[2], n[3]))
             case "neg" | "not":
-                walk(n[1])
-
-    walk(node)
+                todo.append(n[1])
     return found
 
 
@@ -390,7 +417,7 @@ def _compare(op: str, left: Any, right: Any) -> bool:
 def _arith(op: str, left: Any, right: Any) -> Any:
     left, right = _scalar(left), _scalar(right)
     if op == "+" and (isinstance(left, str) or isinstance(right, str)):
-        return to_text(left) + to_text(right)
+        return _concat(left, right)
     a, b = _num(left), _num(right)
     if a is None or b is None:
         return None
@@ -432,11 +459,48 @@ _UNITS = {
 }
 
 
+def _fits(length: int) -> None:
+    """Checked before text is built: by then the memory would already be taken."""
+    if length > MAX_TEXT:
+        raise _TooExpensive
+
+
+def _concat(*parts: Any) -> str:
+    texts = [to_text(p) for p in parts]
+    _fits(sum(map(len, texts)))
+    return "".join(texts)
+
+
+def _join(items: Any, sep: Any = ", ") -> str:
+    glue = to_text(sep)
+    if isinstance(items, str):  # a text is joined character by character
+        texts, length = list(items), len(items)
+    else:
+        texts = [to_text(x) for x in (items or [])]
+        length = sum(map(len, texts))
+    _fits(length + len(glue) * max(len(texts) - 1, 0))
+    return glue.join(texts)
+
+
+def _replace(text: Any, old: Any, new: Any) -> str:
+    text, old, new = to_text(text), to_text(old), to_text(new)
+    # An empty "old" matches between every character, so nested replace() calls could
+    # multiply the length at each level.
+    _fits(len(text) + text.count(old) * (len(new) - len(old)))
+    return text.replace(old, new)
+
+
 def _round(x: Any, digits: Any = 0) -> Any:
     n, d = _num(x), _num(digits)
     if n is None:
         return None
     d = int(d or 0)
+    # A number has no digits this far out, so the answer is known without 10**d, which
+    # for a large d takes minutes to compute.
+    if d > 308:
+        return n
+    if d < -323:
+        return 0.0
     # Round half away from zero, the way people (and spreadsheets) expect.
     factor = 10**d
     return math.floor(abs(n) * factor + 0.5) / factor * (1 if n >= 0 else -1)
@@ -567,13 +631,13 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
         1,
         None,
     ),
-    "concat": (lambda *a: "".join(to_text(x) for x in a), 1, None),
-    "join": (lambda items, sep=", ": to_text(sep).join(to_text(x) for x in (items or [])), 1, 2),
+    "concat": (_concat, 1, None),
+    "join": (_join, 1, 2),
     "length": (_length, 1, 1),
     "lower": (lambda a: to_text(a).lower(), 1, 1),
     "upper": (lambda a: to_text(a).upper(), 1, 1),
     "contains": (_contains, 2, 2),
-    "replace": (lambda a, b, c: to_text(a).replace(to_text(b), to_text(c)), 3, 3),
+    "replace": (_replace, 3, 3),
     "format": (to_text, 1, 1),
     "totext": (to_text, 1, 1),
     "tonumber": (_to_number, 1, 1),
@@ -594,50 +658,88 @@ FUNCTIONS: dict[str, tuple[Callable[..., Any], int, int | None]] = {
 # --- evaluation -----------------------------------------------------------------------
 
 
-def _eval(node: Node, lookup: Callable[[str], Any]) -> Any:
+def _size(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return LIST_ITEM * len(value) + sum(_size(v) for v in value)
+    return 0
+
+
+_SIZED = (str, list)
+
+
+class _Budget:
+    """What one evaluation may still handle. Every text and list a step reads from the
+    row or produces is counted, because a step's work is in proportion to what goes into
+    it and comes out of it. Numbers and the formula's own text are not: the length of
+    the formula bounds them."""
+
+    __slots__ = ("left",)
+
+    def __init__(self) -> None:
+        self.left = MAX_WORK
+
+    def spend(self, value: Any) -> None:
+        self.left -= _size(value)
+        if self.left < 0:
+            raise _TooExpensive
+
+
+def _eval(node: Node, lookup: Callable[[str], Any], budget: _Budget) -> Any:
     kind = node[0]
     if kind == "lit":
         return node[1]
     if kind == "prop":
-        return lookup(node[1])
+        value = lookup(node[1])
+        if isinstance(value, _SIZED):
+            budget.spend(value)
+        return value
     if kind == "neg":
-        value = _num(_eval(node[1], lookup))
+        value = _num(_eval(node[1], lookup, budget))
         return None if value is None else -value
     if kind == "not":
-        return not _truthy(_eval(node[1], lookup))
+        return not _truthy(_eval(node[1], lookup, budget))
     if kind == "bin":
         op = node[1]
         if op == "&&":
-            return _truthy(_eval(node[2], lookup)) and _truthy(_eval(node[3], lookup))
+            return _truthy(_eval(node[2], lookup, budget)) and _truthy(
+                _eval(node[3], lookup, budget)
+            )
         if op == "||":
-            return _truthy(_eval(node[2], lookup)) or _truthy(_eval(node[3], lookup))
-        left, right = _eval(node[2], lookup), _eval(node[3], lookup)
+            return _truthy(_eval(node[2], lookup, budget)) or _truthy(
+                _eval(node[3], lookup, budget)
+            )
+        left, right = _eval(node[2], lookup, budget), _eval(node[3], lookup, budget)
         if op in {"==", "!=", ">", "<", ">=", "<="}:
             return _compare(op, left, right)
-        return _arith(op, left, right)
-    # call
-    name, args = node[1], node[2]
-    if name == "if":
-        if _truthy(_eval(args[0], lookup)):
-            return _eval(args[1], lookup)
-        return _eval(args[2], lookup) if len(args) > 2 else None
-    if name == "ifs":
-        for i in range(0, len(args) - 1, 2):
-            if _truthy(_eval(args[i], lookup)):
-                return _eval(args[i + 1], lookup)
-        return _eval(args[-1], lookup) if len(args) % 2 else None
-    values = [_eval(a, lookup) for a in args]
-    return FUNCTIONS[name][0](*values)
+        value = _arith(op, left, right)
+    else:  # call
+        name, args = node[1], node[2]
+        if name == "if":
+            if _truthy(_eval(args[0], lookup, budget)):
+                return _eval(args[1], lookup, budget)
+            return _eval(args[2], lookup, budget) if len(args) > 2 else None
+        if name == "ifs":
+            for i in range(0, len(args) - 1, 2):
+                if _truthy(_eval(args[i], lookup, budget)):
+                    return _eval(args[i + 1], lookup, budget)
+            return _eval(args[-1], lookup, budget) if len(args) % 2 else None
+        value = FUNCTIONS[name][0](*[_eval(a, lookup, budget) for a in args])
+    if isinstance(value, _SIZED):
+        budget.spend(value)
+    return value
 
 
 def evaluate(node: Node, lookup: Callable[[str], Any]) -> Any:
     """Run a compiled formula; ``lookup(name)`` gives a property's plain value.
 
     Returns a number, text, true/false, a date string, a list, or None (empty, or the
-    formula could not be computed for this row, such as a division by zero)."""
+    formula could not be computed for this row, such as a division by zero or a result
+    that costs too much to build)."""
     try:
-        result = _eval(node, lookup)
-    except (ArithmeticError, ValueError, TypeError, RecursionError):
+        result = _eval(node, lookup, _Budget())
+    except (ArithmeticError, ValueError, TypeError, RecursionError, MemoryError):
         return None
     return tidy(result)
 

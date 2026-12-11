@@ -92,3 +92,84 @@ def test_references_and_renames():
     renamed = rename_property(text, "A", 'Say "hi"')
     assert references(compile_formula(renamed)) == {'Say "hi"', "B"}
     assert renamed.endswith('"prop(\\"A\\")"')  # text that only looks like a reference
+
+
+# --- a formula stays cheap whatever it says ---------------------------------------------
+# These run for every row on every read, so one formula must not be able to hold a worker
+# or its memory. A result that would cost too much is empty, like a division by zero.
+
+
+def nested_replace(depth: int) -> str:
+    # Each level puts 20 characters between every character of the level below.
+    text = '"x"'
+    for _ in range(depth):
+        text = f'replace({text}, "", "{"y" * 20}")'
+    return text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # More decimals than a number has: nothing to round. This used to build 10**digits.
+        ("round(1.5, 3000000)", 1.5),
+        ("round(-2.25, 1e15)", -2.25),
+        ("round(1234.5, -400)", 0),
+        ("round(1234.5, -2)", 1200),
+        ("round(2.345, 20)", 2.345),
+        ("pow(10, 1000000)", None),
+        ("2 ^ 1e10", None),
+        ('dateAdd("2026-01-01", 1e300, "years")', None),
+        ('dateAdd("2026-01-01", 1e300, "days")', None),
+    ],
+)
+def test_numbers_have_no_slow_path(text, expected):
+    assert run(text) == expected
+
+
+def test_text_a_formula_builds_is_capped():
+    from ymer.formulas import MAX_TEXT
+
+    assert len(run(nested_replace(2))) == 881 and run(nested_replace(2)).count("x") == 1
+    assert len(run(nested_replace(3))) == 18_521 < MAX_TEXT
+    # 21**5 characters and growing twentyfold per level: empty instead of gigabytes.
+    for depth in (5, 12):
+        assert run(nested_replace(depth)) is None
+    assert run(f"length({nested_replace(5)})") is None
+
+    long = "a" * 10_000  # as long as a text property gets
+    assert run('prop("T") + prop("T")', T=long) == long * 2
+    assert run("+".join(['prop("T")'] * 11), T=long) is None
+    assert run("concat(" + ", ".join(['prop("T")'] * 11) + ")", T=long) is None
+    assert run('join(prop("L"), prop("T"))', L=["a"] * 12, T=long) is None
+    assert run('join(prop("L"), " / ")', L=["a", "b", 3]) == "a / b / 3"
+    assert run('replace(prop("T"), "a", "bbbbbbbbbbb")', T=long) is None
+    assert run('replace(prop("T"), "a", "bb")', T=long) == "b" * 20_000
+
+
+def test_one_evaluation_handles_a_bounded_amount_of_data():
+    long = "a" * 10_000
+    grow = 'length(replace(prop("T"), "a", "bbbbbbbbb"))'  # 90 000 characters each time
+    assert run(" + ".join([grow] * 5), T=long) == 450_000
+    assert run(" + ".join([grow] * 30), T=long) is None
+    # A branch that is not taken costs nothing.
+    assert run(f"if(true, 1, {' + '.join([grow] * 30)})", T=long) == 1
+    # Ordinary work over a big list is fine.
+    assert run('sum(prop("L")) + length(prop("L"))', L=list(range(5000))) == 12_502_500
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["-" * 1500 + "1", "!" * 1500 + "true", "2^" * 900 + "2", "not " * 450 + "true"],
+)
+def test_long_chains_of_operators_are_refused_not_crashed(text):
+    with pytest.raises(FormulaError, match="nested too deeply"):
+        compile_formula(text)
+
+
+def test_a_long_sum_can_be_read_and_never_raises():
+    text = " + ".join(['prop("A")'] * 150)
+    assert references(compile_formula(text)) == {"A"}
+    assert run(text, A=1) == 150
+    flat = "+".join(["1"] * 999)  # deeper than Python will recurse: empty, not an error
+    assert references(compile_formula(flat)) == set()
+    assert run(flat) in (999, None)

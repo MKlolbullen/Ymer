@@ -81,6 +81,52 @@ def test_formulas_compute_rename_and_refuse_bad_expressions(client, team, projec
     assert resp.status_code == 422
 
 
+def test_an_expensive_formula_is_empty_and_a_deep_one_is_refused(client, team, projects):
+    p = projects
+    # A formula runs for every row on every read, so it may not hold the worker: these
+    # used to take minutes (10 ** digits) or gigabytes (text growing twentyfold per level).
+    grow = '"x"'
+    for _ in range(12):
+        grow = f'replace({grow}, "", "{"y" * 20}")'
+    slow = add_property(
+        client,
+        team,
+        team.tasks,
+        name="Slow",
+        type="formula",
+        config={"expression": 'round(prop("Points") + 0.5, 3000000)'},
+    )
+    big = add_property(
+        client, team, team.tasks, name="Big", type="formula", config={"expression": grow}
+    )
+    after = add_property(
+        client,
+        team,
+        team.tasks,
+        name="After",
+        type="formula",
+        config={"expression": 'if(empty(prop("Big")), "empty", "text")'},
+    )
+    got = by_title(client, team, team.tasks, p.t_title)
+    assert got["one"][slow["id"]] == 3.5
+    assert got["one"][big["id"]] is None and got["one"][after["id"]] == "empty"
+
+    # Longer chains than Python will recurse through: refused, or stored and empty.
+    for expression, status in [
+        ("-" * 1500 + "1", 422),
+        ("2^" * 900 + "2", 422),
+        ("+".join(["1"] * 999), 201),
+    ]:
+        resp = client.post(
+            db_url(team, team.tasks, "/properties"),
+            json={"name": "Deep", "type": "formula", "config": {"expression": expression}},
+            headers=team.owner.headers,
+        )
+        assert resp.status_code == status, expression[:20]
+    deep = resp.get_json()["property"]["id"]
+    assert by_title(client, team, team.tasks, p.t_title)["one"][deep] in (999, None)
+
+
 def test_properties_that_depend_on_each_other_come_back_empty(client, team, projects):
     p = projects
     a = add_property(client, team, team.tasks, name="A", type="formula", config={"expression": "1"})
