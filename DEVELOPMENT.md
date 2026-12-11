@@ -1381,8 +1381,9 @@ Last, the workflow creates a
 changelog section is missing or empty, before it creates the tag. For a pre-release, or a tag you pushed yourself,
 GitHub generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. A draft you made
 yourself on the Releases page is treated the same way: the workflow adds the files and the "Installing" section
-(the rest of your text stays) and sets the pre-release flag from the version. Publish the draft once it looks
-right. Pull requests that touch the backend, frontend, collab, desktop, packaging, `infra/factory/`, the version
+(the rest of your text stays; a draft without a description gets the changelog section) and sets the
+pre-release flag from the version. A later run on the same draft replaces the "Installing" section rather than
+adding a second one. Publish the draft once it looks right. Pull requests that touch the backend, frontend, collab, desktop, packaging, `infra/factory/`, the version
 files, the release scripts or these workflows run every job except the push and the release.
 
 **Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
@@ -1417,32 +1418,71 @@ Also true for every tagged release:
   recreate them, set their visibility to public again under your GitHub profile's **Packages** tab.
 
 **Release housekeeping (owner only; state of the Releases page on 2026-12-11).** These are clicks on GitHub,
-not code changes. `install-ymer.sh` only reads published releases and ignores drafts. The copy on `main` (the
-one [INSTALLATION.MD](INSTALLATION.MD) downloads) installs the release it picks there; the copy attached to a
-release installs that release's version.
+or `gh` commands, not code changes, and nothing in the repository does them for you. Delete this part of the
+file once they are done. Two facts explain the steps. `install-ymer.sh` only reads published releases and
+ignores drafts: the copy on `main` (the one [INSTALLATION.MD](INSTALLATION.MD) downloads) installs the release
+it picks there, and the copy attached to a release installs that release's version. GitHub shows as **Latest**
+the newest release that is neither a draft nor a pre-release, unless you tick **Set as the latest release** on
+another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
 
-- **Latest** is `Ymer-prod.v1.0.1`, a published release with no files. Published releases with no files:
-  `Ymer-prod.v1.0.1`, `v1.0.0-rc.2`, `v1.0.0-rc.1`, `v.1.0`, `v0.1.0-beta.3` (titled "Ymer-beta-v.1.0.3") and
-  `v0.1.0-beta.1`. Delete these releases on the Releases page (or `gh release delete <tag> --repo
-  MKlolbullen/Ymer --yes`, but not for `v0.1.0-beta.3`, whose tag also has a draft); deleting a release keeps
-  its tag. There is no 1.0.0-rc.2 build: that tag is on a
-  commit whose `VERSION` was still `1.0.0-rc.1`. Two published releases repeat old betas under non-version tags:
-  `Ymer-beta-v.1.0` (0.1.0-beta.1 files) and `Ymer-alpha-v.0.1.1` (0.1.0-beta.3 files); delete them too, or
-  tick **Set as a pre-release** on them.
-- `v1.0.3` is a complete draft (29 files). Its images are already on ghcr.io as `:1.0.3` and `:latest`
-  (images are promoted before the draft is made). Publishing it with **Set as the latest release** makes it
-  Latest, and from then on the installer on `main` installs 1.0.3 instead of 1.0.0-rc.3. Until then the
-  `install-ymer.sh` attached to the 1.0.3 draft stops, because no published release has
-  `ymer_1.0.3_all.deb`. 1.0.3 does not have the fixes listed under `[Unreleased]` in `CHANGELOG.md`; to ship
-  those, release the next version and publish that instead.
-- Old drafts: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files; the same tag also has the empty published
-  release above) and `v.0.1.0-beta.2` (no files, no such tag). Delete them; do not publish them. Published,
-  0.1.0 would become Latest if that box stays ticked, and the installer on `main` today takes the first
-  published release in GitHub's list that has a server `.deb`, which need not be the newest (the fix under
-  `[Unreleased]` makes it take the newest version).
-- Keep `v1.0.0-rc.3` (29 files) and `v0.1.0-beta.2` (15 files).
-- Check afterwards: `gh api repos/MKlolbullen/Ymer/releases/latest --jq '[.tag_name, (.assets | length)]'`
-  must name a release with files.
+1. Delete the six published releases that have no files: `Ymer-prod.v1.0.1`, `v1.0.0-rc.2`, `v1.0.0-rc.1`,
+   `v.1.0`, `v0.1.0-beta.1` and `v0.1.0-beta.3` (the one titled "Ymer-beta-v.1.0.3"). Deleting a release keeps
+   its tag. There is no 1.0.0-rc.2 build: that tag is on a commit whose `VERSION` was still `1.0.0-rc.1`.
+   Delete the `v0.1.0-beta.3` one on the Releases page, because that tag also has a draft; the others also go
+   with:
+
+   ```sh
+   for tag in Ymer-prod.v1.0.1 v1.0.0-rc.2 v1.0.0-rc.1 v.1.0 v0.1.0-beta.1; do
+     gh release delete "$tag" --repo MKlolbullen/Ymer --yes
+   done
+   ```
+
+2. Three old betas are published as final releases. Do not skip this step: with the empty releases gone, the
+   newest of them (`Ymer-alpha-v.0.1.1`) would become **Latest**.
+   - `v0.1.0-beta.2` (15 files): keep it, and tick **Set as a pre-release**
+     (`gh release edit v0.1.0-beta.2 --repo MKlolbullen/Ymer --prerelease`).
+   - `Ymer-beta-v.1.0` (the 0.1.0-beta.1 files) and `Ymer-alpha-v.0.1.1` (the 0.1.0-beta.3 files) repeat old
+     betas under tags that are not version tags. Delete both releases, or tick **Set as a pre-release** on
+     both.
+3. Delete the old drafts; do not publish them: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files) and
+   `v.0.1.0-beta.2` (titled "Ymer-beta.v1.0"; no files, no such tag). Published, 0.1.0 would become **Latest**
+   if that box stays ticked, and the installer on `main` today takes the first published release in GitHub's
+   list that has a server `.deb`, which need not be the newest (the fix under `[Unreleased]` makes it take the
+   newest version).
+4. Keep `v1.0.0-rc.3` (29 files, a pre-release) as it is.
+5. `v1.0.3` is a complete draft (29 files), and its images are already on ghcr.io as `:1.0.3` and `:latest`
+   (images are promoted before the draft is made). While it is a draft, the `install-ymer.sh` attached to it
+   stops, because no published release has `ymer_1.0.3_all.deb`. Its notes are wrong: the workflow wrote them as
+   it was at the tag. They tell macOS users to right-click the app and choose **Open**, which no longer works on
+   macOS 15 and later, and the rest is a list GitHub generated ("What's Changed", counted from `v.1.0`, so it
+   repeats what rc.1 and rc.3 already had). Running the workflow on `v1.0.3` again does not repair this: a run
+   on a tag uses the workflow file of that tag, and it would add a second "Installing" section with the old
+   text. So choose one:
+   - **Publish 1.0.3.** First edit the draft's notes on the Releases page. Replace the four lines under
+     `## Installing` with the lines below, and replace everything from `## What's Changed` to the end with
+     the `## [1.0.3]` section of `CHANGELOG.md` (its three bullets, without the heading). Then publish with
+     **Set as the latest release** ticked. From then on the installer on `main` installs 1.0.3 instead of
+     1.0.0-rc.3. 1.0.3 does not have the fixes listed under `[Unreleased]` in `CHANGELOG.md`.
+   - **Skip 1.0.3.** Release the next version instead, with those fixes merged; the workflow now writes its
+     notes correctly. Publish that one and delete the 1.0.3 draft (the tag and the images stay).
+
+   ```markdown
+   - **Windows:** the installers are not code-signed. Windows SmartScreen warns on first launch: choose **More info**, then **Run anyway**.
+   - **Android:** the packages use a one-off test key. They cannot update an installation signed by another key; back up or sync its data before replacing it. The `.aab` is not for Google Play.
+   - **macOS:** the desktop client is not notarized, so macOS will not open it at first. Open it once and choose **Done**, then go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway** (macOS 14 and earlier: right-click the app and choose **Open**). Or run `xattr -dr com.apple.quarantine "/Applications/Ymer Desktop.app"` in Terminal.
+   - Check any download with `sha256sum --check --ignore-missing SHA256SUMS` (macOS: `shasum -a 256 --check --ignore-missing SHA256SUMS`) and `gh attestation verify <file> --repo MKlolbullen/Ymer`.
+   ```
+
+6. Check afterwards:
+
+   ```sh
+   gh api repos/MKlolbullen/Ymer/releases/latest --jq '[.tag_name, (.assets | length)]'
+   ```
+
+   Before a final version is published this must answer `Not Found` (HTTP 404): there is no **Latest**, and
+   the newest release on the page is the pre-release 1.0.0-rc.3. After you publish one it must name that
+   version and its files, for example `["v1.0.3",29]`. Any other tag means an old release still counts as
+   final: go back to step 2.
 
 ### Building the server packages locally
 

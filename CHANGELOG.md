@@ -4,7 +4,9 @@ Ymer's version lives in `VERSION` and is copied into every package by
 `python scripts/version.py set <version>`. Pushing a `v<version>` tag builds the
 release (see [Releasing](DEVELOPMENT.md#releasing)). The release workflow takes
 its notes from the section below whose heading names that version, so add one
-before tagging. If the section is missing or empty, GitHub generates the notes.
+before tagging. Draft mode refuses a final version without one. For a pre-release,
+or a tag you pushed yourself, GitHub generates the notes when the section is
+missing or empty.
 
 ## [Unreleased]
 
@@ -24,7 +26,7 @@ before tagging. If the section is missing or empty, GitHub generates the notes.
 - **Desktop client opens attachments and links:** attachments, file cells, Factory previews and other links that open a new tab now open in the default browser. Before, on Linux and macOS, nothing happened.
 - **macOS client reaches plain-http servers:** servers given by name over http, such as `http://ymer.lan:8080`, were blocked by macOS's App Transport Security.
 - **Phone apps load files:** images and attachments on a plain-http server load through the app's relay instead of failing. Customer portal and intake answers are no longer kept for offline use.
-- **Drafts saved on the Releases page are marked as pre-releases** for alpha, beta and rc versions, as drafts the workflow creates already were. The release notes give the steps that open the macOS client on macOS 15 and later, where right-click > Open no longer works.
+- **Drafts saved on the Releases page are marked as pre-releases** for alpha, beta and rc versions, as drafts the workflow creates already were, and one saved without a description gets its notes from this file. Running a release again on its draft no longer adds a second "Installing" section. The release notes give the steps that open the macOS client on macOS 15 and later, where right-click > Open no longer works, and a checksum command that works with a single downloaded file. Draft mode refuses a final version that has no section in this file, before it creates the tag.
 
 ## [1.0.3] - 2026-12-10
 
