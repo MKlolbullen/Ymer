@@ -1,0 +1,201 @@
+# Run ymerctl.ps1 against a stub docker and check the docker calls it makes and its exit
+# codes. The release workflow runs it under Windows PowerShell 5.1 (what the Start menu
+# shortcuts use) and PowerShell 7; it also runs on Linux with pwsh.
+#
+#   pwsh -File packaging/windows/test-ymerctl.ps1 -Script bundle/ymerctl.ps1 -Shell powershell
+#
+# The stub prints a warning to stderr for "docker info", as Docker Desktop often does, and
+# writes progress to stderr for "docker compose", as Compose always does.
+param(
+  [Parameter(Mandatory = $true)] [string] $Script,
+  [string] $Shell = "pwsh"
+)
+$ErrorActionPreference = "Stop"
+
+$Script = (Resolve-Path $Script).Path
+$Bundle = Split-Path -Parent $Script
+$ShellPath = (Get-Command $Shell -CommandType Application | Select-Object -First 1).Source
+$OnWindows = [System.IO.Path]::DirectorySeparatorChar -eq "\"
+$Work = Join-Path ([System.IO.Path]::GetTempPath()) ("ymerctl-test-" + [guid]::NewGuid().ToString("N"))
+$StubDir = Join-Path $Work "bin"
+$EmptyDir = Join-Path $Work "empty"
+New-Item -ItemType Directory -Path $StubDir, $EmptyDir | Out-Null
+$EnvFile = Join-Path $Work "ymer.env"
+$Log = Join-Path $Work "docker.log"
+$NoInput = Join-Path $Work "no-input"
+New-Item -ItemType File -Path $NoInput | Out-Null
+
+if ($OnWindows) {
+  # A .cmd file is a native command in both shells, so its stderr goes through the same
+  # path as docker.exe's.
+  $stub = @'
+@echo off
+>>"%DOCKER_STUB_LOG%" echo %*
+if "%1"=="info" goto info
+if "%1"=="compose" goto compose
+exit /b 0
+:info
+1>&2 echo WARNING: daemon is not using the default seccomp profile
+if not "%DOCKER_STUB_INFO_EXIT%"=="0" (
+  1>&2 echo Cannot connect to the Docker daemon. Is the docker daemon running?
+  exit /b %DOCKER_STUB_INFO_EXIT%
+)
+echo Server Version: stub
+exit /b 0
+:compose
+1>&2 echo  Container ymer-web-1  Started
+exit /b %DOCKER_STUB_COMPOSE_EXIT%
+'@
+  $StubFile = Join-Path $StubDir "docker.cmd"
+  [System.IO.File]::WriteAllText($StubFile, $stub.Replace("`r`n", "`n").Replace("`n", "`r`n"))
+  # "launch" hands the address to the default program for it. The tests use the path of a
+  # script that logs being opened instead of a browser address.
+  $OpenUrl = Join-Path $StubDir "browser.cmd"
+  [System.IO.File]::WriteAllText($OpenUrl, "@echo off`r`n>>`"%DOCKER_STUB_LOG%`" echo open %~nx0`r`n")
+  $Opened = "open browser.cmd"
+} else {
+  $stub = @'
+#!/bin/sh
+printf '%s\n' "$*" >> "$DOCKER_STUB_LOG"
+case "$1" in
+  info)
+    echo "WARNING: daemon is not using the default seccomp profile" >&2
+    if [ "$DOCKER_STUB_INFO_EXIT" != 0 ]; then
+      echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2
+      exit "$DOCKER_STUB_INFO_EXIT"
+    fi
+    echo "Server Version: stub" ;;
+  compose)
+    echo " Container ymer-web-1  Started" >&2
+    exit "$DOCKER_STUB_COMPOSE_EXIT" ;;
+esac
+'@
+  $StubFile = Join-Path $StubDir "docker"
+  [System.IO.File]::WriteAllText($StubFile, $stub)
+  & chmod +x $StubFile
+  # Start-Process opens an address with xdg-open on Linux.
+  [System.IO.File]::WriteAllText((Join-Path $StubDir "xdg-open"), "#!/bin/sh`nprintf 'open %s\n' `"`$*`" >> `"`$DOCKER_STUB_LOG`"`n")
+  & chmod +x (Join-Path $StubDir "xdg-open")
+  $OpenUrl = "http://localhost:8080"
+  $Opened = "open $OpenUrl"
+}
+
+$OriginalPath = $env:PATH
+$env:PATH = $StubDir + [System.IO.Path]::PathSeparator + $OriginalPath
+$env:YMER_ENV_FILE = $EnvFile
+$env:YMER_PUBLIC_URL = $OpenUrl
+$env:DOCKER_STUB_LOG = $Log
+$Compose = "compose --project-directory $Bundle -f $(Join-Path $Bundle 'compose.yaml') --env-file $EnvFile"
+$Failures = New-Object System.Collections.Generic.List[string]
+$Checked = 0
+
+function Invoke-Ymerctl([string[]] $Arguments, [int] $InfoExit = 0, [int] $ComposeExit = 0, [switch] $Captured) {
+  $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
+  $env:DOCKER_STUB_COMPOSE_EXIT = "$ComposeExit"
+  if (Test-Path $Log) { Remove-Item $Log }
+  $out = Join-Path $Work "out.txt"
+  $err = Join-Path $Work "err.txt"
+  # Redirected output and no console input, as in CI: the case where Windows PowerShell
+  # turns native stderr into error records. Empty input answers "Press Enter to close".
+  $list = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$Script`"") + $Arguments
+  if ($Captured) {
+    # Someone keeping the output (2>&1, Tee-Object): then even Compose's own stderr comes
+    # back as error records.
+    $command = "`$out = & '$Script' $Arguments 2>&1 | Out-String; `$out; exit `$LASTEXITCODE"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
+    $list = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded)
+  }
+  $p = Start-Process -FilePath $ShellPath -ArgumentList $list -NoNewWindow -PassThru `
+    -RedirectStandardInput $NoInput -RedirectStandardOutput $out -RedirectStandardError $err
+  $null = $p.Handle
+  if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "ymerctl $Arguments did not finish in 2 minutes" }
+  [pscustomobject]@{
+    Code = $p.ExitCode
+    Output = ((Get-Content $out -Raw) + (Get-Content $err -Raw))
+  }
+}
+
+function Read-DockerLog {
+  if (-not (Test-Path $Log)) { return @() }
+  @(Get-Content $Log | ForEach-Object { $_.Replace('"', '').Trim() } | Where-Object { $_ })
+}
+
+function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
+    [string] $Output = "", [int] $InfoExit = 0, [int] $ComposeExit = 0, [switch] $Captured) {
+  $r = Invoke-Ymerctl $Arguments -InfoExit $InfoExit -ComposeExit $ComposeExit -Captured:$Captured
+  $problems = @()
+  if ($r.Code -ne $Code) { $problems += "exit code $($r.Code), expected $Code" }
+  # Compare the whole call list, so a missing or extra docker call fails the case. The
+  # browser opens without ymerctl waiting for it, so give its log line a few seconds.
+  $want = $Calls -join "`n"
+  $tries = if ($want -match "(^|\n)open ") { 10 } else { 1 }
+  for ($i = 1; $i -le $tries; $i++) {
+    $got = Read-DockerLog
+    if (($got -join "`n") -eq $want) { break }
+    if ($i -lt $tries) { Start-Sleep -Seconds 1 }
+  }
+  if (($got -join "`n") -ne $want) {
+    $problems += "docker calls:`n    " + ($got -join "`n    ") + "`n  expected:`n    " + ($Calls -join "`n    ")
+  }
+  if ($Output -and $r.Output -notmatch $Output) { $problems += "output does not match '$Output'" }
+  if ($problems) {
+    $Failures.Add("$Name`n  " + ($problems -join "`n  ") + "`n  output:`n$($r.Output)")
+    Write-Host "FAIL $Name" -ForegroundColor Red
+  } else {
+    Write-Host "ok   $Name"
+  }
+  $script:Checked++
+}
+
+try {
+  $resolved = & $ShellPath -NoProfile -Command "(Get-Command docker).Source"
+  if ($resolved -ne $StubFile) { throw "docker resolves to '$resolved' in $ShellPath, not the stub $StubFile" }
+  $version = & $ShellPath -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+  Write-Host "Testing $Script with $ShellPath ($version)"
+
+  $up = @("info", "$Compose up -d --wait --wait-timeout 600 web", "$Compose up -d ai-worker factory-worker")
+  Test-Case "init" @("init") 0 @() -Output "Created"
+  Test-Case "start" @("start") 0 $up -Output "Ymer is running"
+  Test-Case "stop" @("stop") 0 @("info", "$Compose stop")
+  Test-Case "status" @("status") 0 @("info", "$Compose ps --all")
+  Test-Case "restart" @("restart") 0 (@("info", "$Compose stop") + $up)
+  Test-Case "update" @("update") 0 (@("info", "$Compose pull") + $up)
+  Test-Case "logs api" @("logs", "api") 0 @("info", "$Compose logs --follow --tail 200 api")
+  Test-Case "compose down -v" @("compose", "down", "-v") 0 @("info", "$Compose down -v")
+  Test-Case "compose up -d web" @("compose", "up", "-d", "web") 0 @("info", "$Compose up -d web")
+  Test-Case "compose exec -T api sh -c true" @("compose", "exec", "-T", "api", "sh", "-c", "true") 0 `
+    @("info", "$Compose exec -T api sh -c true")
+  Test-Case "launch" @("launch") 0 ($up + $Opened)
+  Test-Case "url" @("url") 0 @() -Output ([regex]::Escape($OpenUrl))
+  Test-Case "help" @("help") 0 @() -Output "Usage"
+  Test-Case "status, output captured" @("status") 0 @("info", "$Compose ps --all") -Captured `
+    -Output "Container ymer-web-1"
+  Test-Case "compose fails" @("status") 1 @("info", "$Compose ps --all") -ComposeExit 3 `
+    -Output "docker compose ps --all failed"
+  foreach ($command in "start", "stop", "status", "update") {
+    Test-Case "$command, Docker not running" @($command) 1 @("info") -InfoExit 1 `
+      -Output "Docker Desktop is not running"
+  }
+  Test-Case "launch, Docker not running" @("launch") 1 @("info") -InfoExit 1 `
+    -Output "Docker Desktop is not running(.|\n)*Press Enter to close"
+  foreach ($command in "backup", "restore", "check", "https") {
+    Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
+  }
+  Test-Case "unknown command" @("frobnicate") 2 @() -Output "Unknown command(.|\n)*Usage"
+
+  # Without docker on PATH. Windows PowerShell needs System32 to start.
+  $env:PATH = $EmptyDir
+  if ($OnWindows) { $env:PATH += ";$env:SystemRoot\System32" }
+  Test-Case "start, Docker not installed" @("start") 1 @() -Output "Docker Desktop is not installed"
+} finally {
+  $env:PATH = $OriginalPath
+  Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
+}
+
+if ($Failures.Count) {
+  $Failures | ForEach-Object { Write-Host $_ }
+  Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
+  exit 1
+}
+if ($Checked -lt 26) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+Write-Host "All $Checked cases passed"
