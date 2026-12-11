@@ -19,13 +19,28 @@ export class AccessDenied extends Error {
   }
 }
 
+/** Raised when Flask no longer has the page a document belongs to, so it can never be saved. */
+export class DocumentGone extends Error {}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// A request Flask never answers must fail, or the retry that follows it never starts.
+const READ_TIMEOUT_MS = 10_000;
+const STORE_TIMEOUT_MS = 30_000;
+
 export class Backend {
   private readonly baseUrl: string;
   private readonly secret: string;
+  private readonly retryDelays: readonly number[];
 
-  constructor(baseUrl: string, secret: string) {
+  /**
+   * `retryDelays`: pauses before asking again when a read fails for a reason that may
+   * pass (Flask restarting, a dropped connection). Short, because a client is waiting.
+   */
+  constructor(baseUrl: string, secret: string, retryDelays: readonly number[] = [200, 600]) {
     this.baseUrl = baseUrl;
     this.secret = secret;
+    this.retryDelays = retryDelays;
   }
 
   private url(path: string): string {
@@ -36,31 +51,51 @@ export class Backend {
     return { "X-Ymer-Collab-Secret": this.secret, ...extra };
   }
 
-  async authorize(token: string, documentName: string): Promise<Authorization> {
-    const response = await fetch(this.url("/authorize"), {
-      method: "POST",
-      headers: this.headers({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ token, document: documentName }),
-    });
-    if (response.status === 401 || response.status === 403 || response.status === 404) {
-      throw new AccessDenied(response.status);
+  /** Run a read again after an outage-like failure. A refusal is an answer and is not retried. */
+  private async retrying<T>(attempt: () => Promise<T>): Promise<T> {
+    for (const delay of this.retryDelays) {
+      try {
+        return await attempt();
+      } catch (error) {
+        if (error instanceof AccessDenied) throw error;
+        await sleep(delay);
+      }
     }
-    if (!response.ok) throw new Error(`authorize failed: ${response.status}`);
-    return (await response.json()) as Authorization;
+    return attempt();
+  }
+
+  authorize(token: string, documentName: string): Promise<Authorization> {
+    return this.retrying(async () => {
+      const response = await fetch(this.url("/authorize"), {
+        method: "POST",
+        headers: this.headers({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ token, document: documentName }),
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      });
+      if (response.status === 401 || response.status === 403 || response.status === 404) {
+        throw new AccessDenied(response.status);
+      }
+      if (!response.ok) throw new Error(`authorize failed: ${response.status}`);
+      return (await response.json()) as Authorization;
+    });
   }
 
   /** The stored Yjs state, or null for a document nobody has written to yet. */
-  async fetchDocument(documentName: string): Promise<Uint8Array | null> {
-    const response = await fetch(this.url(`/documents/${encodeURIComponent(documentName)}`), {
-      headers: this.headers(),
+  fetchDocument(documentName: string): Promise<Uint8Array | null> {
+    return this.retrying(async () => {
+      const response = await fetch(this.url(`/documents/${encodeURIComponent(documentName)}`), {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+      });
+      if (response.status === 204) return null;
+      // Anything else must fail loudly: treating an outage as "empty" would let the next
+      // save overwrite real content with a blank document.
+      if (!response.ok) throw new Error(`fetch ${documentName} failed: ${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
     });
-    if (response.status === 204) return null;
-    // Anything else must fail loudly: treating an outage as "empty" would let the next
-    // save overwrite real content with a blank document.
-    if (!response.ok) throw new Error(`fetch ${documentName} failed: ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
   }
 
+  /** One attempt; the server keeps a document that could not be saved and tries again. */
   async storeDocument(documentName: string, state: Uint8Array, userId?: string): Promise<void> {
     const response = await fetch(this.url(`/documents/${encodeURIComponent(documentName)}`), {
       method: "PUT",
@@ -69,7 +104,9 @@ export class Backend {
         ...(userId ? { "X-Ymer-User-Id": userId } : {}),
       }),
       body: state as Uint8Array<ArrayBuffer>,
+      signal: AbortSignal.timeout(STORE_TIMEOUT_MS),
     });
+    if (response.status === 404) throw new DocumentGone(`store ${documentName} failed: the page no longer exists`);
     if (!response.ok) throw new Error(`store ${documentName} failed: ${response.status}`);
   }
 }

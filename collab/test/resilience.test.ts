@@ -1,0 +1,465 @@
+/**
+ * What the collab service does when Flask misbehaves or access changes: failed saves,
+ * failed permission checks, and access taken away while a document is open. Same setup
+ * as server.test.ts, with a stub Flask whose answers each test can change.
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer as createHttpServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { after, before, beforeEach, test } from "node:test";
+
+import { HocuspocusProvider } from "@hocuspocus/provider";
+import * as Y from "yjs";
+
+import { Backend } from "../src/backend.ts";
+import type { Config } from "../src/config.ts";
+import { createServer } from "../src/server.ts";
+
+const SECRET = "test-secret";
+const DOC = "6f1c8a40-0000-4000-8000-00000000000a";
+const WORKSPACE = "6f1c8a40-0000-4000-8000-00000000000b";
+const ROOM = "workspace-events:" + WORKSPACE;
+
+type User = { id: string; display_name: string; read_only: boolean; role: string };
+const flask = {
+  /** Who each token belongs to. Remove an entry and Flask answers 404 for it. */
+  users: new Map<string, User>(),
+  /** Status for /authorize before the user lookup; 200 means "look the user up". */
+  authorizeStatus: 200,
+  /** Answer this many /authorize calls with a 500 first. */
+  authorizeFailures: 0,
+  authorizeCalls: 0,
+  getStatus: 200,
+  putStatus: 204,
+  /** Every PUT: the HTTP status it got and the text of the stored document. */
+  puts: [] as { doc: string; status: number; text: string; userId: string | undefined }[],
+  stored: new Map<string, Uint8Array>(),
+};
+
+let http: Server;
+let backendUrl: string;
+const servers: ReturnType<typeof createServer>[] = [];
+
+async function body(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks);
+}
+
+function textOf(state: Uint8Array): string {
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, state);
+  return doc.getText("t").toString();
+}
+
+before(async () => {
+  http = createHttpServer(async (req, res) => {
+    const url = req.url ?? "";
+    if (url === "/internal/collab/authorize") {
+      flask.authorizeCalls += 1;
+      const { token } = JSON.parse((await body(req)).toString());
+      if (flask.authorizeFailures > 0) {
+        flask.authorizeFailures -= 1;
+        return res.writeHead(500).end();
+      }
+      if (flask.authorizeStatus !== 200) return res.writeHead(flask.authorizeStatus).end();
+      const user = flask.users.get(token);
+      if (!user) return res.writeHead(404).end();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(
+        JSON.stringify({ user: { id: user.id, display_name: user.display_name }, role: user.role, read_only: user.read_only }),
+      );
+    }
+    const match = url.match(/^\/internal\/collab\/documents\/(.+)$/);
+    if (match) {
+      const name = decodeURIComponent(match[1]!);
+      if (req.method === "PUT") {
+        const state = new Uint8Array(await body(req));
+        const status = flask.putStatus;
+        flask.puts.push({ doc: name, status, text: textOf(state), userId: req.headers["x-ymer-user-id"] as string | undefined });
+        if (status === 204) flask.stored.set(name, state);
+        return res.writeHead(status).end();
+      }
+      if (flask.getStatus !== 200) return res.writeHead(flask.getStatus).end();
+      const state = flask.stored.get(name);
+      if (!state) return res.writeHead(204).end();
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      return res.end(Buffer.from(state));
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => http.listen(0, resolve));
+  backendUrl = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+});
+
+beforeEach(() => {
+  flask.users = new Map([
+    ["alice-token", { id: "a1", display_name: "Alice", read_only: false, role: "editor" }],
+    ["bob-token", { id: "b2", display_name: "Bob", read_only: false, role: "owner" }],
+  ]);
+  flask.authorizeStatus = 200;
+  flask.authorizeFailures = 0;
+  flask.authorizeCalls = 0;
+  flask.getStatus = 200;
+  flask.putStatus = 204;
+  flask.puts = [];
+  flask.stored.clear();
+});
+
+after(async () => {
+  for (const server of servers) await server.shutdown(500);
+  await new Promise((resolve) => http.close(resolve));
+});
+
+/** A collab server of its own, so one test's unsaved documents cannot leak into the next. */
+async function start(overrides: Partial<Config> = {}) {
+  const config: Config = {
+    port: 0,
+    backendUrl,
+    collabSecret: SECRET,
+    debounce: 20,
+    maxDebounce: 100,
+    saveRetry: 40,
+    saveRetryMax: 80,
+    // Off unless a test asks for it, so no test is disturbed by a re-check.
+    reauthInterval: 0,
+    reauthTimeout: 200,
+    shutdownGrace: 500,
+    quiet: true,
+    version: "test",
+    ...overrides,
+  };
+  const server = createServer(config, new Backend(config.backendUrl, config.collabSecret, [10, 20]));
+  await server.listen();
+  servers.push(server);
+  const port = server.address.port;
+  return { server, ws: `ws://127.0.0.1:${port}`, http: `http://127.0.0.1:${port}` };
+}
+
+type Client = {
+  provider: HocuspocusProvider;
+  doc: Y.Doc;
+  failures: string[];
+  statuses: string[];
+  scopes: string[];
+  notices: string[];
+};
+
+/** Connect and wait until the document is synced or the server refused. */
+function connect(ws: string, token: string | (() => Promise<string>), name = DOC): Promise<Client> {
+  return new Promise((resolve) => {
+    const doc = new Y.Doc();
+    const client: Client = { provider: null as unknown as HocuspocusProvider, doc, failures: [], statuses: [], scopes: [], notices: [] };
+    client.provider = new HocuspocusProvider({
+      url: ws,
+      name,
+      document: doc,
+      token,
+      onStatus: ({ status }) => client.statuses.push(status),
+      onAuthenticated: ({ scope }) => client.scopes.push(scope),
+      onStateless: ({ payload }) => client.notices.push(payload),
+      onSynced: () => resolve(client),
+      onAuthenticationFailed: ({ reason }) => {
+        client.failures.push(reason);
+        resolve(client);
+      },
+    });
+  });
+}
+
+async function until(check: () => boolean, what: string, ms = 3000): Promise<void> {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > ms) throw new Error("timed out waiting for " + what);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function gauge(base: string, name: string): Promise<number> {
+  const text = await (await fetch(base + "/metrics")).text();
+  const line = text.split("\n").find((l) => l.startsWith(name + " "));
+  assert.ok(line, `${name} is missing from /metrics`);
+  return Number(line.split(" ")[1]);
+}
+
+// --- Saves -----------------------------------------------------------------------------
+
+test("an edit made while Flask cannot save is kept and saved once Flask is back", async () => {
+  const { server, ws, http: base } = await start();
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 502;
+  alice.doc.getText("t").insert(0, "written during the outage");
+  await until(() => flask.puts.some((p) => p.status === 502), "the failed save");
+
+  // The last client leaves while the save is still failing.
+  alice.provider.destroy();
+  await until(() => server.hocuspocus.getConnectionsCount() === 0, "the client to leave");
+  await sleep(100);
+  assert.equal(server.hocuspocus.getDocumentsCount(), 1, "the unsaved document must stay loaded");
+  assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 1);
+  assert.ok(flask.puts.filter((p) => p.status === 502).length >= 2, "the save is retried while Flask is down");
+
+  flask.putStatus = 204;
+  await until(() => flask.stored.has(DOC), "the save after recovery");
+  assert.equal(textOf(flask.stored.get(DOC)!), "written during the outage");
+  assert.equal(flask.puts.at(-1)!.userId, "a1");
+  await until(() => server.hocuspocus.getDocumentsCount() === 0, "the saved document to unload");
+  assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 0);
+
+  // Nothing keeps retrying once the document is saved.
+  const attempts = flask.puts.length;
+  await sleep(200);
+  assert.equal(flask.puts.length, attempts);
+
+  const later = await connect(ws, "bob-token");
+  assert.equal(later.doc.getText("t").toString(), "written during the outage");
+  later.provider.destroy();
+});
+
+test("a retried save carries edits made after the first failure", async () => {
+  const { ws } = await start({ saveRetry: 150, saveRetryMax: 150 });
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 500;
+  alice.doc.getText("t").insert(0, "one");
+  await until(() => flask.puts.length > 0, "the failed save");
+  alice.doc.getText("t").insert(3, " two");
+  flask.putStatus = 204;
+  await until(() => flask.stored.has(DOC) && textOf(flask.stored.get(DOC)!) === "one two", "both edits to be saved");
+  alice.provider.destroy();
+});
+
+test("everyone on a document is told when its save fails and when it works again", async () => {
+  const { ws } = await start();
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 502;
+  alice.doc.getText("t").insert(0, "x");
+  await until(() => alice.notices.length > 0, "the notice");
+  const bob = await connect(ws, "bob-token"); // opens the page during the outage
+  await until(() => bob.notices.length > 0, "the notice for a newcomer");
+  await sleep(150); // several more failed attempts: no repeated notices
+  flask.putStatus = 204;
+  await until(() => alice.notices.length > 1 && bob.notices.length > 1, "the all-clear");
+  assert.deepEqual(alice.notices, ['{"type":"save-failed"}', '{"type":"save-recovered"}']);
+  assert.deepEqual(bob.notices, ['{"type":"save-failed"}', '{"type":"save-recovered"}']);
+  alice.provider.destroy();
+  bob.provider.destroy();
+});
+
+test("a page that Flask says is gone is dropped instead of being retried for ever", async () => {
+  const { server, ws } = await start();
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 404;
+  alice.doc.getText("t").insert(0, "the page was deleted meanwhile");
+  await until(() => flask.puts.length > 0, "the refused save");
+  alice.provider.destroy();
+  await until(() => server.hocuspocus.getDocumentsCount() === 0, "the document to unload");
+  const attempts = flask.puts.length;
+  await sleep(200);
+  assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
+});
+
+test("shutdown gives up after its grace period when a save keeps failing", async () => {
+  const { server, ws } = await start({ shutdownGrace: 300 });
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 503;
+  alice.doc.getText("t").insert(0, "cannot be saved");
+  await until(() => flask.puts.length > 0, "the failed save");
+  const started = Date.now();
+  const unsaved = await server.shutdown(300);
+  assert.deepEqual(unsaved, [DOC]);
+  assert.ok(Date.now() - started < 2000, "shutdown must not hang");
+  alice.provider.destroy();
+});
+
+test("shutdown saves what it can and reports nothing left", async () => {
+  const { server, ws } = await start({ debounce: 5000, maxDebounce: 10000 });
+  const alice = await connect(ws, "alice-token");
+  alice.doc.getText("t").insert(0, "saved on the way out");
+  await sleep(50);
+  assert.deepEqual(await server.shutdown(2000), []);
+  assert.equal(textOf(flask.stored.get(DOC)!), "saved on the way out");
+  alice.provider.destroy();
+});
+
+test("the service exits on SIGTERM even when a document cannot be saved", async () => {
+  const probe = createHttpServer();
+  await new Promise<void>((resolve) => probe.listen(0, resolve));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const child = spawn(process.execPath, [new URL("../src/main.ts", import.meta.url).pathname], {
+    env: {
+      ...process.env,
+      YMER_ENV: "test",
+      YMER_COLLAB_PORT: String(port),
+      YMER_COLLAB_BACKEND_URL: backendUrl,
+      YMER_COLLAB_SECRET: SECRET,
+      YMER_COLLAB_DEBOUNCE_MS: "20",
+      YMER_COLLAB_SHUTDOWN_GRACE_MS: "300",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  try {
+    await until(() => output.includes("listening"), "the service to start", 10_000);
+    const alice = await connect(`ws://127.0.0.1:${port}`, "alice-token");
+    flask.putStatus = 503;
+    alice.doc.getText("t").insert(0, "cannot be saved");
+    await until(() => flask.puts.length > 0, "the failed save");
+
+    child.kill("SIGTERM");
+    const code = await Promise.race([exited, sleep(5000).then(() => "still running")]);
+    assert.equal(code, 1, "it must exit, with an error status because a document was left unsaved");
+    assert.match(output, new RegExp("1 unsaved document\\(s\\): " + DOC));
+    alice.provider.destroy();
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
+// --- Permission checks that could not be made -------------------------------------------
+
+test("a failed permission check is reported as retryable, not as a refusal", async () => {
+  const { ws } = await start();
+  flask.authorizeStatus = 500;
+  const alice = await connect(ws, "alice-token");
+  assert.deepEqual(alice.failures, ["backend-unavailable"]);
+  assert.ok(flask.authorizeCalls >= 2, "the server retries before giving up");
+
+  // Flask is back: the same connection may try again and gets in.
+  flask.authorizeStatus = 200;
+  await alice.provider.sendToken();
+  alice.provider.startSync();
+  await until(() => alice.provider.isSynced, "the retry to sync");
+  alice.doc.getText("t").insert(0, "after the retry");
+  await until(() => flask.stored.has(DOC), "the save");
+  alice.provider.destroy();
+});
+
+test("one failed permission check is retried by the server without the client noticing", async () => {
+  const { ws } = await start();
+  flask.authorizeFailures = 1;
+  const alice = await connect(ws, "alice-token");
+  assert.deepEqual(alice.failures, []);
+  assert.ok(alice.provider.isSynced);
+  assert.equal(flask.authorizeCalls, 2);
+  alice.provider.destroy();
+});
+
+test("a real refusal is still a refusal", async () => {
+  const { ws, http: base } = await start();
+  const stranger = await connect(ws, "nobody");
+  assert.deepEqual(stranger.failures, ["permission-denied"]);
+  assert.equal(flask.authorizeCalls, 1, "a refusal is not retried");
+  assert.equal(await gauge(base, "ymer_collab_auth_denied_total"), 1);
+  stranger.provider.destroy();
+});
+
+test("a document that cannot be loaded is reported as retryable", async () => {
+  const { server, ws } = await start();
+  flask.getStatus = 500;
+  const alice = await connect(ws, "alice-token");
+  assert.deepEqual(alice.failures, ["backend-unavailable"]);
+  assert.equal(server.hocuspocus.getDocumentsCount(), 0);
+  alice.provider.destroy();
+});
+
+// --- Access taken away while connected --------------------------------------------------
+
+test("a user whose access is removed is disconnected and cannot write any more", async () => {
+  const { server, ws, http: base } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  const alice = await connect(ws, "alice-token");
+  const bob = await connect(ws, "bob-token");
+  alice.doc.getText("t").insert(0, "before");
+  await until(() => bob.doc.getText("t").toString() === "before", "the first edit");
+
+  flask.users.delete("alice-token");
+  await until(() => alice.failures.includes("permission-denied"), "alice to be refused after the re-check");
+  assert.equal(await gauge(base, "ymer_collab_auth_revoked_total"), 1);
+  assert.equal(server.hocuspocus.getConnectionsCount(), 1, "only bob is still connected");
+
+  alice.doc.getText("t").insert(0, "after removal ");
+  await sleep(300);
+  assert.equal(bob.doc.getText("t").toString(), "before");
+  assert.ok(flask.puts.every((p) => !p.text.includes("after removal")));
+  alice.provider.destroy();
+  bob.provider.destroy();
+});
+
+test("a user downgraded to viewer reconnects read-only", async () => {
+  const { ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  const alice = await connect(ws, "alice-token");
+  const bob = await connect(ws, "bob-token");
+  assert.deepEqual(alice.scopes, ["read-write"]);
+
+  flask.users.set("alice-token", { id: "a1", display_name: "Alice", read_only: true, role: "viewer" });
+  await until(() => alice.scopes.includes("readonly"), "alice to come back read-only");
+  alice.doc.getText("t").insert(0, "sneaky");
+  await sleep(200);
+  assert.equal(bob.doc.getText("t").toString(), "");
+  alice.provider.destroy();
+  bob.provider.destroy();
+});
+
+test("re-checks keep a connection whose access is unchanged, also when Flask cannot answer", async () => {
+  const { server, ws } = await start({ reauthInterval: 80, reauthTimeout: 300 });
+  const alice = await connect(ws, "alice-token");
+  const calls = flask.authorizeCalls;
+  await until(() => flask.authorizeCalls >= calls + 2, "two re-checks");
+  flask.authorizeStatus = 500;
+  await sleep(400);
+  flask.authorizeStatus = 200;
+  await sleep(200);
+  assert.deepEqual(alice.failures, []);
+  assert.deepEqual(alice.statuses.filter((s) => s === "disconnected"), []);
+  assert.equal(server.hocuspocus.getConnectionsCount(), 1);
+  alice.provider.destroy();
+});
+
+test("a token for another user does not pass a re-check", async () => {
+  const { ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  let token = "alice-token";
+  const client = await connect(ws, async () => token);
+  // The browser signed in as someone else meanwhile: the connection must not keep
+  // writing under the first user's name.
+  token = "bob-token";
+  await until(() => client.statuses.includes("disconnected"), "the connection to be reset");
+  client.provider.destroy();
+});
+
+test("a client that does not answer a re-check is disconnected", async () => {
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 150 });
+  let asked = 0;
+  const silent = await connect(ws, () => (asked++ === 0 ? Promise.resolve("alice-token") : new Promise<string>(() => {})));
+  await until(() => silent.statuses.includes("disconnected"), "the silent client to be dropped");
+  assert.equal(server.hocuspocus.getConnectionsCount(), 0);
+  silent.provider.destroy();
+});
+
+test("the workspace events room is re-checked too", async () => {
+  const { ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  flask.users.set("alice-token", { id: "a1", display_name: "Alice", read_only: true, role: "viewer" });
+  const member = await connect(ws, "alice-token", ROOM);
+  assert.deepEqual(member.failures, []);
+  flask.users.delete("alice-token");
+  await until(() => member.failures.includes("permission-denied"), "the removed member to be refused");
+  member.provider.destroy();
+});
+
+// --- Metrics ----------------------------------------------------------------------------
+
+test("/metrics is not served to requests that came through a reverse proxy", async () => {
+  const { http: base } = await start();
+  assert.equal((await fetch(base + "/metrics")).status, 200);
+  for (const header of ["X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP", "Forwarded", "Via"]) {
+    const response = await fetch(base + "/metrics", { headers: { [header]: "203.0.113.7" } });
+    assert.equal(response.status, 404, header);
+    assert.equal(await response.text(), "");
+  }
+});
