@@ -555,6 +555,32 @@ def test_view_config_is_validated_and_last_view_kept(client, team):
     assert client.delete(f"{url}/{only}", headers=team.owner.headers).status_code == 400
 
 
+def test_a_property_or_view_at_the_largest_position_does_not_stop_new_ones(client, team):
+    # The next position was the largest one plus one, which the column cannot hold once
+    # something sits at the largest number it can: every new property (or view) of that
+    # database then failed. A position the column cannot hold was a database error too.
+    largest = 2**31 - 1
+    h = team.owner.headers
+    first = add_property(client, team, team.tasks, name="A", type="text")["id"]
+    view = schema(client, team, team.tasks)["views"][0]["id"]
+    for url in (f"/properties/{first}", f"/views/{view}"):
+        for position in (largest + 1, -largest - 2, 2**40):
+            resp = client.patch(
+                db_url(team, team.tasks, url), json={"position": position}, headers=h
+            )
+            assert resp.status_code == 422, (url, position)
+        resp = client.patch(db_url(team, team.tasks, url), json={"position": largest}, headers=h)
+        assert resp.status_code == 200, resp.get_json()
+    add_property(client, team, team.tasks, name="B", type="text")
+    resp = client.post(
+        db_url(team, team.tasks, "/views"), json={"name": "V", "type": "table"}, headers=h
+    )
+    assert resp.status_code == 201, resp.get_json()
+    after = schema(client, team, team.tasks)
+    assert [p["name"] for p in after["properties"]][-2:] == ["A", "B"]  # level: by age
+    assert [v["id"] for v in after["views"]][0] == view and after["views"][-1]["name"] == "V"
+
+
 @pytest.mark.parametrize("depth", [300, 1500])
 def test_a_filter_value_nested_without_end_is_refused(client, team, projects, depth):
     # A filter compares with text, a number, a few of them, or {"this": property}. A value

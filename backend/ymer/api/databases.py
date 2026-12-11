@@ -37,7 +37,7 @@ from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from ymer.ai.indexing import mark_dirty
 from ymer.api.pages import page_json
-from ymer.api.validation import InvalidBody, parse_body
+from ymer.api.validation import InvalidBody, Position, parse_body
 from ymer.api.workspaces import scope_for
 from ymer.auth import current_user, login_required
 from ymer.charts import ChartConfig, ChartError, chart_data
@@ -77,6 +77,7 @@ from ymer.models import (
     Role,
     ViewType,
 )
+from ymer.pages import MAX_POSITION
 from ymer.permissions import WorkspaceScope
 
 T = PropertyType
@@ -397,7 +398,7 @@ class UpdatePropertyBody(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     type: PropertyType | None = None
     config: dict[str, Any] | None = None
-    position: int | None = None
+    position: Position | None = None
 
 
 def _get_property(page: Page, prop_id: uuid.UUID) -> DatabaseProperty:
@@ -552,7 +553,14 @@ def _next_property_position(database_id: uuid.UUID) -> int:
             DatabaseProperty.database_id == database_id
         )
     )
-    return (top if top is not None else -1) + 1
+    return _after(top)
+
+
+def _after(top: int | None) -> int:
+    """The position after ``top``, the largest one there (None: nothing is there). After
+    the largest number the column holds it is that again, level with it: what is level
+    shows by age."""
+    return min((top if top is not None else -1) + 1, MAX_POSITION)
 
 
 @databases_bp.post("/properties")
@@ -837,7 +845,7 @@ class UpdateViewBody(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     type: ViewType | None = None
     config: ViewConfig | None = None
-    position: int | None = None
+    position: Position | None = None
 
 
 def _get_view(page: Page, view_id: uuid.UUID | str) -> DatabaseView:
@@ -874,7 +882,7 @@ def create_view(workspace_id: uuid.UUID, database_id: uuid.UUID):
         name=body.name.strip() or body.type.value.title(),
         type=body.type,
         config=_config_json(body.config),
-        position=(top if top is not None else -1) + 1,
+        position=_after(top),
     )
     db_session.add(view)
     db_session.commit()
