@@ -270,8 +270,10 @@ def waive_gate(session: Session, request: PaymentRequest, settings: Settings) ->
     request.gate = PaymentGate.NONE.value
     if not blockers(session, request.customer_id, "delivery"):
         # It was the last thing delivery waited for (either gate holds delivery back):
-        # what a payment clearing the way would start, this starts too.
-        _resume_delivery(session, request, settings, by="payment let go")
+        # a release accepted while it waited deploys now, as it would on a payment. One
+        # that was live already stays as the team left it: clearing up a payment must
+        # not publish an app the team took down.
+        _resume_delivery(session, request, settings, by="payment let go", unless_went_live=True)
     return gate
 
 
@@ -740,12 +742,38 @@ def summary(session: Session, workspace_id: uuid.UUID) -> dict:
 # --- after a payment clears the way -------------------------------------------------------------
 
 
+def _went_live(session: Session, factory_id: uuid.UUID, number: int) -> bool:
+    """The release with this number, or a newer one, has been live at some time."""
+    from ymer.models import FactoryDeployment, FactoryRelease
+
+    return (
+        session.scalar(
+            select(FactoryDeployment.id)
+            .join(FactoryRelease, FactoryRelease.id == FactoryDeployment.release_id)
+            .where(
+                FactoryDeployment.factory_id == factory_id,
+                FactoryDeployment.live_at.is_not(None),
+                FactoryRelease.number >= number,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _resume_delivery(
-    session: Session, request: PaymentRequest, settings: Settings, *, by: str = "payment"
+    session: Session,
+    request: PaymentRequest,
+    settings: Settings,
+    *,
+    by: str = "payment",
+    unless_went_live: bool = False,
 ) -> None:
     """The customer accepted a release while delivery waited for this payment: deploy it
     now, as acceptance would have, when the team turned automatic deploys on. ``by`` is
-    what cleared the way, for the audit log."""
+    what cleared the way, for the audit log. ``unless_went_live`` deploys nothing when
+    the accepted release, or a newer one, was live before: the acceptance was acted on
+    then, and the app is down now because the team took it down."""
     from ymer.factory import deploy
     from ymer.models import CustomerEvent, FactoryRelease
 
@@ -771,6 +799,8 @@ def _resume_delivery(
     )
     target = deploy.target_for(session, customer.factory_id)
     if release is None or target is None or not target.auto_on_accept:
+        return
+    if unless_went_live and _went_live(session, customer.factory_id, release.number):
         return
     try:
         row, queued = deploy.request_deploy(

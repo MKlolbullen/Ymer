@@ -19,7 +19,8 @@ For one factory that came in through the customer portal, under
 - ``POST /payments/<id>/waive``             stop waiting for a request the customer can
                                              no longer pay: one refunded in full, or a
                                              subscription that ended (owners). Deploys a
-                                             release accepted meanwhile, as a payment does
+                                             release accepted meanwhile, as a payment does,
+                                             unless it was live before
 
 Public, with no Ymer account:
 

@@ -80,7 +80,9 @@ stops holding its step back.
 A subscription counts as paid once its first payment arrives, not when the provider first
 reports it running. If the customer accepted a release while delivery waited, the payment
 that clears the way deploys it, when the team turned automatic deploys on. An owner who
-stops waiting for the last payment delivery waited for starts the same deploy. A deploy
+stops waiting for the last payment delivery waited for starts the same deploy, unless
+that release (or a newer one) was live before: then the acceptance was acted on already,
+and an app the team took down since stays down until someone deploys it by hand. A deploy
 that was queued before a refund checks the payment again when it starts and just before
 it goes live; one stopped that way is deployed again by hand once paid.
 
