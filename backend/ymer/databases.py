@@ -123,8 +123,10 @@ MAX_FILES = 50
 # values still to come are empty, and a warning is logged.
 #
 # The work of formulas and rollups together, as formulas count it (ymer.formulas.Work):
-# some ten nanoseconds a unit, so a few seconds at the very worst. An ordinary formula
+# some ten nanoseconds a unit, so several seconds at the very worst. An ordinary formula
 # over ten thousand rows takes about two percent of it, a rollup over as many links less.
+# The filters of a view may do as much again (apply_view): the rows they could not get
+# to are left out.
 MAX_READ_WORK = 200_000_000
 # The text and lists that formulas and rollups return, in about the bytes they take in
 # the response (computed_size). A response near this size is of no use to anyone.
@@ -726,8 +728,9 @@ class Engine:
         key = str(prop.id)
         if prop.type in STORED_TYPES:
             out = {}
+            known = option_ids(prop)
             for row in rows:
-                value = _stored(prop, row.values.get(key))
+                value = _stored(prop, row.values.get(key), known)
                 if prop.type is T.PERSON and value:
                     value = self._person_refs(value) or None
                 out[row.id] = value
@@ -851,8 +854,8 @@ class Engine:
         options = [o["name"] for o in target.config.get("options", [])]
 
         # Work is counted as formulas count it: a step for each row a relation leads
-        # to, and a list item for each value read from it. A row that the work runs out
-        # on is empty, and so is every row after it.
+        # to, every compare of a filter (_condition), and a list item for each value
+        # read. A row that the work runs out on is empty, and so is every row after it.
         out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
             if self._spent(prop) or (function == "show_original" and self._full(prop)):
@@ -900,6 +903,7 @@ class Engine:
         if not nested_within(value, FILTER_VALUE_LEVELS):
             return None  # stored before values were checked: it cannot be compared
         column = self.column(prop)
+        names = _option_names(prop)
         if isinstance(value, dict) and "this" in value:
             mine = self.prop(here_db, value.get("this"))
             if mine is None:
@@ -912,20 +916,27 @@ class Engine:
                 wanted = _comparable(own.get(this_id))
                 if wanted in (None, []):
                     # Nothing to compare with: only "is not" style filters pass.
+                    self._work.left -= STEP
                     return op in {"not_equals", "not_contains", "not_in"}
                 # Each of this row's values is compared with the related row's, for
                 # every pair of rows: work, when either is a long text or list.
                 theirs = column.get(other)
-                times = len(wanted) if isinstance(wanted, list) else 1
-                self._work.left -= formula_size(wanted) + times * formula_size(theirs)
-                return _matches(prop, theirs, op, wanted)
+                self._work.left -= _compare_work(theirs, *_target_work(wanted))
+                return _matches(prop, theirs, op, wanted, names)
 
             return compare
         cache: dict[uuid.UUID, bool] = {}
+        target_work = _target_work(value)
 
         def check(_this_id: uuid.UUID, other: uuid.UUID) -> bool:
+            # The same for every row that leads here, so it is compared (and counted)
+            # once for each related row.
             if other not in cache:
-                cache[other] = _matches(prop, column.get(other), op, value)
+                if self._work.left <= 0:
+                    return False
+                theirs = column.get(other)
+                self._work.left -= _compare_work(theirs, *target_work)
+                cache[other] = _matches(prop, theirs, op, value, names)
             return cache[other]
 
         return check
@@ -954,14 +965,15 @@ class Engine:
         return out
 
 
-def _stored(prop: DatabaseProperty, raw: Any) -> Any:
-    """A stored value, minus option ids that were deleted from the property since."""
+def _stored(prop: DatabaseProperty, raw: Any, known: set[str]) -> Any:
+    """A stored value, minus option ids that were deleted from the property since.
+
+    ``known`` is :func:`option_ids` of the property, read once for the whole column."""
     if raw is None:
         return None
     if prop.type is T.SELECT:
-        return raw if raw in option_ids(prop) else None
+        return raw if raw in known else None
     if prop.type is T.MULTI_SELECT:
-        known = option_ids(prop)
         return [v for v in raw if v in known] or None
     return raw
 
@@ -1178,38 +1190,81 @@ def _ids(value: Any) -> list[str]:
     return out
 
 
-def _option_name(prop: DatabaseProperty, option_id: Any) -> str:
-    for option in prop.config.get("options", []):
-        if option["id"] == option_id:
-            return option["name"].lower()
-    return ""
+def _option_names(prop: DatabaseProperty) -> dict[str, str]:
+    """Option id -> name in lower case, as filters compare the names of a select."""
+    return {o["id"]: o["name"].lower() for o in prop.config.get("options", [])}
 
 
-def _matches(prop: DatabaseProperty, value: Any, op: str, target: Any) -> bool:
+def _target_work(target: Any) -> tuple[int, int]:
+    """A filter's value as work: what reading it counts for, and how many single values
+    it compares with (a list compares with each of its values, :func:`_matches`)."""
+    if not isinstance(target, list):
+        return len(str(target)), 1
+    read = singles = 0
+    for item in target:
+        more, single = _target_work(item)
+        read += LIST_ITEM + more
+        singles += single
+    return read, singles
+
+
+def _value_work(value: Any) -> int:
+    """A row's value as the work of comparing with it: as formulas count it, and the
+    text inside the items of a list of files or people as well."""
+    if not isinstance(value, list):
+        return formula_size(value)
+    work = LIST_ITEM * len(value)
+    for item in value:
+        if isinstance(item, str):
+            work += len(item)
+        elif isinstance(item, dict):
+            work += sum(len(text) for text in item.values() if isinstance(text, str))
+        else:
+            work += _value_work(item)
+    return work
+
+
+def _compare_work(value: Any, read: int, singles: int) -> int:
+    """What one compare of a filter counts for, as formulas count work: a step, the
+    filter's value (:func:`_target_work`), and the row's value once for each single
+    value it is compared with. Either can be a text or a list of thousands."""
+    return STEP + read + singles * _value_work(value)
+
+
+def _matches(
+    prop: DatabaseProperty, value: Any, op: str, target: Any, names: dict[str, str] | None = None
+) -> bool:
+    """Whether a property's value passes a filter.
+
+    ``names`` is :func:`_option_names` of the property. A caller that compares many
+    values makes it once: finding a name by reading through the options for every
+    compare took, on a select with thousands of options, seconds for a few rows."""
     if op == "is_empty":
         return _is_empty(value)
     if op == "is_not_empty":
         return not _is_empty(value)
     if target is None or target == "" or target == []:
         return True  # a filter still being filled in does not hide anything
+    if names is None:
+        names = _option_names(prop)
     if op in {"in", "not_in"} or isinstance(target, list):
         # "is any of" / "is none of"; a list also compares with each of its values.
         targets = target if isinstance(target, list) else [target]
         positive = op in {"in", "equals", "contains"}
         single = "contains" if op in {"contains", "not_contains"} else "equals"
-        hit = any(_matches(prop, value, single, t) for t in targets)
+        hit = any(_matches(prop, value, single, t, names) for t in targets)
         return hit if positive else not hit
     t = prop.type
     if t is T.SELECT:
-        same = value is not None and (
-            str(value) == str(target) or _option_name(prop, value) == str(target).lower()
-        )
+        name = names.get(value, "") if isinstance(value, str) else ""
+        same = value is not None and (str(value) == str(target) or name == str(target).lower())
         if op in {"contains", "not_contains"} and value is not None:
-            same = str(target).lower() in _option_name(prop, value)
+            same = str(target).lower() in name
         return same if op in {"equals", "contains"} else not same
     if t is T.MULTI_SELECT:
         ids = value if isinstance(value, list) else []
-        has = str(target) in ids or str(target).lower() in {_option_name(prop, v) for v in ids}
+        wanted = str(target).lower()
+        has = str(target) in ids or any(names.get(v) == wanted for v in ids)
         return has if op in {"contains", "equals"} else not has
     if t is T.DATE_RANGE:
         if not isinstance(value, dict):
@@ -1280,8 +1335,11 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def _sort_key(prop: DatabaseProperty, value: Any) -> tuple:
-    """(is_empty, key): empty values always sort last."""
+def _sort_key(prop: DatabaseProperty, value: Any, order: dict[str, int]) -> tuple:
+    """(is_empty, key): empty values always sort last.
+
+    ``order`` is where each option of a select comes in its property, made once for the
+    sort (not found again in the list of options for every value)."""
     if _is_empty(value) and prop.type is not T.CHECKBOX:
         return (1, 0)
     t = prop.type
@@ -1290,11 +1348,9 @@ def _sort_key(prop: DatabaseProperty, value: Any) -> tuple:
     if t is T.NUMBER:
         return (0, float(value))
     if t is T.SELECT:
-        order = [o["id"] for o in prop.config.get("options", [])]
-        return (0, order.index(value) if value in order else len(order))
+        return (0, order.get(value, len(order)))
     if t is T.MULTI_SELECT:
-        order = [o["id"] for o in prop.config.get("options", [])]
-        return (0, min((order.index(v) for v in value if v in order), default=len(order)))
+        return (0, min((order[v] for v in value if v in order), default=len(order)))
     if t in {T.PERSON, T.RELATION, T.FILE}:
         return (
             0,
@@ -1316,23 +1372,46 @@ def _sort_key(prop: DatabaseProperty, value: Any) -> tuple:
 def apply_view(
     props: list[DatabaseProperty], rows: list[LoadedRow], config: dict
 ) -> list[LoadedRow]:
-    """Filter (all conditions must hold) then sort rows by a view config."""
+    """Filter (all conditions must hold) then sort rows by a view config.
+
+    Every compare is counted as work, like the filters of a rollup: a view can have
+    twenty filters, each with a list of values, over rows that each hold a long list.
+    When the filters have done what a read may (``MAX_READ_WORK``), the rows not yet
+    compared are left out and a warning is logged."""
     by_id = {str(p.id): p for p in props}
+    work = Work(MAX_READ_WORK)
     for flt in config.get("filters") or []:
         prop = by_id.get(str(flt.get("property_id")))
         op = flt.get("op")
         if prop is None or op not in FILTER_OPS:
             continue  # filters on deleted properties are ignored
-        if not nested_within(flt.get("value"), FILTER_VALUE_LEVELS):
+        target = flt.get("value")
+        if not nested_within(target, FILTER_VALUE_LEVELS):
             continue  # stored before values were checked: it cannot be compared
-        rows = [r for r in rows if _matches(prop, r.values.get(str(prop.id)), op, flt.get("value"))]
+        key, names, target_work = str(prop.id), _option_names(prop), _target_work(target)
+        kept = []
+        for row in rows:
+            value = row.values.get(key)
+            work.left -= _compare_work(value, *target_work)
+            if work.left <= 0:
+                log.warning(
+                    "A read computed more than one read may (view), at a filter on "
+                    "property %s of database %s: the rows from there on are left out.",
+                    prop.id,
+                    prop.database_id,
+                )
+                break
+            if _matches(prop, value, op, target, names):
+                kept.append(row)
+        rows = kept
     # Python's sort is stable: apply sorts from the least to the most significant.
     for srt in reversed(config.get("sorts") or []):
         prop = by_id.get(str(srt.get("property_id")))
         if prop is None:
             continue
         descending = srt.get("direction") == "desc"
-        keyed = [(_sort_key(prop, r.values.get(str(prop.id))), r) for r in rows]
+        order = {o["id"]: i for i, o in enumerate(prop.config.get("options", []))}
+        keyed = [(_sort_key(prop, r.values.get(str(prop.id)), order), r) for r in rows]
         filled = [(k[1], r) for k, r in keyed if k[0] == 0]
         empty = [r for k, r in keyed if k[0] == 1]
         filled.sort(key=lambda pair: pair[0], reverse=descending)

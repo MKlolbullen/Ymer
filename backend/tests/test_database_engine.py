@@ -253,11 +253,118 @@ def test_comparing_with_this_row_in_a_rollup_filter_is_counted_as_work(
         filters=[{"property_id": p.t_title, "op": "not_equals", "value": {"this": p.p_title}}],
     )
     reach = 2 * (STEP + LIST_ITEM)  # Alpha's two tasks and their points
-    compare = len("Alpha") + len("one") + len("Alpha") + len("two")
+    compare = 2 * STEP + len("Alpha") + len("one") + len("Alpha") + len("two")
     monkeypatch.setattr("ymer.databases.MAX_READ_WORK", reach + compare + 1)
     assert by_title(client, team, p.projects, p.p_title)["Alpha"][others] == 8
     monkeypatch.setattr("ymer.databases.MAX_READ_WORK", reach + compare)
     assert by_title(client, team, p.projects, p.p_title)["Alpha"][others] is None
+
+
+def view_of(client, team, database_id, **config):
+    resp = client.post(
+        db_url(team, database_id, "/views"),
+        json={"name": "V", "type": "table", "config": config},
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    return resp.get_json()["view"]["id"]
+
+
+def test_filters_and_sorts_on_thousands_of_options_do_not_hold_the_read(client, team):
+    # A compare looked an option's name up by reading through the property's options,
+    # once for every option a row had selected: with 1 000 options, all selected, ten
+    # filters of one rollup over a hundred pairs of rows took ten seconds, and four times
+    # as long for twice the options. A view's filters and sorts did the same.
+    source = team.new_database("Source")
+    tags = add_property(
+        client,
+        team,
+        source,
+        name="Tags",
+        type="multi_select",
+        config={"options": [{"name": f"o{i}"} for i in range(2000)]},
+    )
+    ids = [o["id"] for o in tags["config"]["options"]]
+    late = add_row(client, team, source, {tags["id"]: ids[-1:]})["id"]
+    linked = [add_row(client, team, source, {tags["id"]: ids})["id"] for _ in range(5)]
+    relation = add_property(
+        client, team, team.tasks, name="Rel", type="relation", config={"database_id": source}
+    )
+    mine = add_property(client, team, team.tasks, name="Mine", type="text")
+    for _ in range(5):
+        add_row(client, team, team.tasks, {relation["id"]: linked, mine["id"]: "o7"})
+    s_title = next(
+        x["id"] for x in schema(client, team, source)["properties"] if x["type"] == "title"
+    )
+    this = {"property_id": tags["id"], "op": "contains", "value": {"this": mine["id"]}}
+    constant = {"property_id": tags["id"], "op": "not_contains", "value": "zzz"}
+    counted = rollup_of(
+        client,
+        team,
+        team.tasks,
+        "Counted",
+        relation["id"],
+        s_title,
+        "count",
+        filters=[this] * 5 + [constant] * 5,
+    )
+    view = view_of(
+        client, team, source, filters=[constant] * 20, sorts=[{"property_id": tags["id"]}]
+    )
+    started = time.process_time()
+    got = rows(client, team, team.tasks, who=team.viewer)
+    shown = rows(client, team, source, who=team.viewer, view_id=view)
+    took = time.process_time() - started
+    assert took < 2, took  # of this process's own time: it is a tenth of a second now
+    assert [r["values"][counted] for r in got] == [5] * 5
+    # Sorted by the first of a row's options, in the order the property lists them.
+    assert [r["id"] for r in shown] == [*linked, late]
+
+
+def test_every_compare_of_a_filter_is_counted_as_work(client, team, projects, monkeypatch, caplog):
+    # Also with a value written in the filter: it is compared with every row a relation
+    # leads to, and both it and the row's value can be long lists.
+    p = projects
+    long = rollup_of(
+        client,
+        team,
+        p.projects,
+        "Long",
+        p.reverse["id"],
+        p.points,
+        "sum",
+        filters=[{"property_id": p.t_title, "op": "not_in", "value": ["one", "seven"]}],
+    )
+    reach = 2 * STEP + LIST_ITEM  # Alpha's two tasks, and the points of the one that passes
+    listed = 2 * LIST_ITEM + len("one") + len("seven")
+    compare = 2 * (STEP + listed) + 2 * (len("one") + len("two"))
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", reach + compare + 1)
+    assert by_title(client, team, p.projects, p.p_title)["Alpha"][long] == 5
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", reach + compare)
+    assert by_title(client, team, p.projects, p.p_title)["Alpha"][long] is None
+
+    # A view's filters may do as much again. The row the work runs out on is left out
+    # with those after it, as computed values are empty past the limit.
+    monkeypatch.undo()
+    caplog.clear()
+    view = view_of(
+        client,
+        team,
+        team.tasks,
+        filters=[{"property_id": p.t_title, "op": "not_in", "value": ["two", "seven"]}],
+    )
+
+    def names():
+        return [r["values"][p.t_title] for r in rows(client, team, team.tasks, view_id=view)]
+
+    assert names() == ["one", "three"] and "computed more" not in caplog.text
+    listed = 2 * LIST_ITEM + len("two") + len("seven")
+    compare = 3 * (STEP + listed) + 2 * (len("one") + len("two") + len("three"))
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", compare + 1)
+    assert names() == ["one", "three"] and "computed more" not in caplog.text
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", compare)
+    assert names() == ["one"]
+    assert caplog.text.count("computed more than one read may (view)") == 1
 
 
 def test_what_rollups_return_is_bounded_with_what_formulas_return(
