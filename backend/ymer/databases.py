@@ -31,6 +31,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from json.encoder import encode_basestring_ascii
 from typing import Any
 
 from sqlalchemy import func, select
@@ -131,7 +132,7 @@ MAX_READ_WORK = 200_000_000
 # The text and lists that formulas and rollups return, in about the bytes they take in
 # the response (computed_size). A response near this size is of no use to anyone.
 MAX_COMPUTED = 20_000_000
-ITEM_SIZE = 8  # what an item of a list takes besides its text
+ITEM_SIZE = 8  # what an item of a list takes besides its text or its digits
 # A filter compares with text, a number, {"this": property} or a list of those. JSON can
 # nest thousands deep, which no filter means and which cannot be compared or written out.
 FILTER_VALUE_LEVELS = 4
@@ -1003,14 +1004,13 @@ def plain_value(prop: DatabaseProperty, value: Any, names: dict[str, str] | None
 def computed_size(value: Any) -> int:
     """About the bytes a computed value takes in a response.
 
-    Characters are not bytes: anything but ASCII is written as ``\\uXXXX``, six bytes
-    for a letter like "å" and twelve for an emoji, so text is counted as it is sent."""
+    Characters are not bytes: anything but printable ASCII is written as ``\\uXXXX``
+    (six bytes for a letter like "å" or a control character, twelve for an emoji) and
+    a quote or a backslash takes two, so text is counted exactly as it is sent."""
     if isinstance(value, str):
-        if value.isascii():
-            return len(value)
-        plain = len(value.encode("ascii", "ignore"))
-        escaped = len(value.encode("utf-16-le", "surrogatepass")) // 2 - plain
-        return plain + 6 * escaped
+        return len(encode_basestring_ascii(value)) - 2  # less the quotes around it
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return len(repr(value))
     if isinstance(value, list):
         return ITEM_SIZE * len(value) + sum(map(computed_size, value))
     if isinstance(value, dict):  # a date range

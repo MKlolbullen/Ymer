@@ -434,9 +434,11 @@ def test_rollups_of_rollups_cannot_multiply_without_end(client, team, monkeypatc
 
 def test_text_other_than_ascii_is_counted_as_the_response_sends_it(client, team):
     # 20 million emoji are 240 MB of JSON: a limit in characters is twelve times too kind.
-    for text in ("plain", "smörgås", "😀" * 5, "a😀å", ""):
+    # Nor are quotes, backslashes and control characters: "\u0001" is six bytes too.
+    for text in ("plain", "smörgås", "😀" * 5, "a😀å", "", 'say "hi"', "a\\b", "\x01\x1f\x7f\n\t"):
         assert computed_size(text) == len(json.dumps(text)) - 2, text  # less the quotes
-    assert computed_size(["å", 2, None, "x"]) == 4 * ITEM_SIZE + 6 + 1
+    assert computed_size(["å", 2, None, "x"]) == 4 * ITEM_SIZE + 6 + 1 + 1
+    assert computed_size([0.333333, 1.5e30, True]) == 3 * ITEM_SIZE + 8 + 7
     assert computed_size([{"start": "2026-01-01", "end": None}]) == 3 * ITEM_SIZE + 10
 
     # Five rows of 86 960 emoji each, shown by six rows that link to all five: 31 MB.
@@ -454,6 +456,25 @@ def test_text_other_than_ascii_is_counted_as_the_response_sends_it(client, team)
     assert resp.status_code == 200 and len(resp.data) < MAX_COMPUTED
     shown = [r["values"][every] for r in resp.get_json()["rows"]]
     assert [v and len(v) for v in shown] == [5, 5, None, None, None, None]
+
+
+def test_control_characters_are_counted_as_the_response_sends_them(client, team):
+    # 86 960 characters of U+0001 are 522 kB in the response, and were counted as 87 kB:
+    # a read stopped at 120 MB, not at 20.
+    for _ in range(60):
+        add_row(client, team, team.tasks)
+    c = "\x01"
+    big = formula(
+        client,
+        team,
+        team.tasks,
+        "Big",
+        f'replace(replace("{c * 100}", "", "{c * 40}"), "", "{c * 20}")',
+    )
+    resp = client.get(db_url(team, team.tasks, "/rows"), headers=team.viewer.headers)
+    assert resp.status_code == 200 and len(resp.data) < 1.1 * MAX_COMPUTED
+    shown = [r["values"][big] for r in resp.get_json()["rows"]]
+    assert shown[0] == c * 86_960 and shown[-1] is None
 
 
 def test_properties_that_depend_on_each_other_come_back_empty(client, team, projects):
