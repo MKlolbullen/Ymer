@@ -4,6 +4,8 @@ from flask import request
 from pydantic import BaseModel, ValidationError
 from werkzeug.exceptions import UnprocessableEntity
 
+from ymer.text import without_nul
+
 
 class InvalidBody(UnprocessableEntity):
     def __init__(self, errors: list[dict]):
@@ -12,9 +14,14 @@ class InvalidBody(UnprocessableEntity):
 
 
 def parse_body[M: BaseModel](model: type[M]) -> M:
-    data = request.get_json(silent=True)
-    if data is None:
-        data = {}
+    sent = request.get_json(silent=True)
+    if sent is None:
+        sent = {}
+    # PostgreSQL cannot store the NUL character, so no text is taken with it.
+    data = without_nul(sent)
+    if isinstance(sent, dict) and isinstance(sent.get("password"), str):
+        # A password is hashed, never stored: it stays exactly as it was typed.
+        data["password"] = sent["password"]
     try:
         return model.model_validate(data)
     except ValidationError as exc:

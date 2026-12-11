@@ -35,6 +35,7 @@ from ymer.importing import markdown
 from ymer.importing.relational import humanize, link_tables
 from ymer.importing.tables import json_rows, read_rows, table_spec
 from ymer.models import PageType
+from ymer.text import NUL, without_nul
 
 MAX_FILES = 3000
 MAX_PAGES = 1000
@@ -113,6 +114,7 @@ class _Reader:
         self.total = 0
 
     def add(self, name: str, data: bytes, *, depth: int = 0) -> None:
+        name = name.replace(NUL, "")  # names become titles, which cannot hold one
         if name.lower().endswith(".zip"):
             if depth > 1:
                 return
@@ -184,9 +186,15 @@ def _kind_and_stem(filename: str) -> tuple[PageType, str] | None:
 
 
 def _text(file: SourceFile) -> str:
+    """A file's text, without the NUL characters PostgreSQL cannot store."""
     if len(file.data) > MAX_TEXT_BYTES:
         raise ImportProblem(f"{file.path} is larger than {MAX_TEXT_BYTES // (1024 * 1024)} MB.")
-    return file.data.decode("utf-8", errors="replace")
+    return file.data.decode("utf-8", errors="replace").replace(NUL, "")
+
+
+def _json(text: str):
+    """Parsed JSON; a NUL can also be written as an escape, which only shows here."""
+    return without_nul(json.loads(text))
 
 
 def _strip_properties(text: str, names: set[str]) -> str:
@@ -243,7 +251,7 @@ class _Planner:
 
         def parse(file: SourceFile):
             try:
-                return json.loads(file.data.decode("utf-8", errors="replace"))
+                return _json(file.data.decode("utf-8", errors="replace"))
             except ValueError:
                 return None
 
@@ -305,7 +313,7 @@ class _Planner:
             schema = None
             if schema_file is not None:
                 try:
-                    schema = json.loads(_text(schema_file))
+                    schema = _json(_text(schema_file))
                 except ValueError:
                     self.plan.skipped.append(schema_file.path)
             node.schema = schema if isinstance(schema, dict) else None
@@ -313,7 +321,7 @@ class _Planner:
             node.spec = table_spec(*node.table, node.schema)
         else:
             try:
-                spec = json.loads(self.substitute(_text(file)))
+                spec = _json(self.substitute(_text(file)))
             except ValueError:
                 spec = None
             if not isinstance(spec, dict):

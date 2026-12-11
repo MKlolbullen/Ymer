@@ -34,6 +34,7 @@ from ymer.importing.run import Result, Target, run_plan
 from ymer.models import Page, Role
 from ymer.permissions import WorkspaceScope
 from ymer.templates import BY_ID, PAGE_TEMPLATES, WORKSPACE_TEMPLATES, plan_for
+from ymer.text import NUL
 
 templates_bp = Blueprint("templates", __name__)
 
@@ -210,7 +211,7 @@ def import_files(workspace_id: uuid.UUID):
             raise RequestEntityTooLarge(
                 f"Imports can be at most {settings.max_import_bytes // (1024 * 1024)} MB."
             )
-        raw.append((upload.filename or "import", data))
+        raw.append(((upload.filename or "import").replace(NUL, ""), data))
     try:
         plan = build_plan(read_uploads(raw), source_name=raw[0][0] if len(raw) == 1 else None)
     except ImportProblem as exc:

@@ -4,7 +4,7 @@ from typing import Any
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import BadRequest, HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from ymer.config import Settings, get_settings
@@ -78,6 +78,13 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
     from ymer.cli import register_cli
 
     register_cli(app)
+
+    @app.before_request
+    def _no_nul_in_the_address() -> None:
+        # Query values and path parts go into database queries, and PostgreSQL refuses
+        # a NUL character in one (see ymer.text). No valid address holds one.
+        if b"%00" in request.query_string or "\x00" in request.path:
+            raise BadRequest("The address contains a NUL character.")
 
     @app.errorhandler(HTTPException)
     def _http_error(err: HTTPException):
