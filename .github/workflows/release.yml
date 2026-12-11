@@ -560,11 +560,35 @@ jobs:
           amtool
           ./ymerctl check > check.txt || true
           grep 'FAIL .*YMER_ALERT_EMAIL_TO is set but YMER_SMTP_HOST' check.txt
-          printf 'YMER_SMTP_HOST=smtp.example.com:587\nYMER_SMTP_FROM=ymer@example.com\n' >> ymer.env
+          # Ymer's own mail accepts a host without a port (587); Alertmanager needs it written out.
+          printf 'YMER_SMTP_HOST=smtp.example.com\nYMER_SMTP_FROM=ymer@example.com\n' >> ymer.env
           ./ymerctl compose config -q
           grep -q 'email_configs' alertmanager.yml
+          grep -q "smtp_smarthost: 'smtp.example.com:587'" alertmanager.yml
           amtool
+          ./ymerctl check > check.txt || true
+          grep 'ok .*alerts have somewhere to go' check.txt
           ./ymerctl compose down -v
+      - name: Leave out a switched-off worker and report a side service that cannot start
+        run: |
+          cd "run/ymer-server-$VERSION"
+          # This worker exits at once by design; started, Docker would restart it forever.
+          echo 'YMER_FACTORY_SANDBOX=off' >> ymer.env
+          ./ymerctl restart
+          ./ymerctl compose ps -a --format '{{.Service}}' > services.txt
+          grep -qx ai-worker services.txt
+          if grep -qx factory-worker services.txt; then exit 1; fi
+          # Caddy refuses a config without the Let's Encrypt contact and is restarted in a
+          # loop. Start must say so with exit code 3 (Ymer itself is up; the .deb's unit
+          # counts 3 as started, so that systemctl stop still works).
+          echo 'YMER_DOMAIN=ymer.example.com' >> ymer.env
+          rc=0
+          ./ymerctl start 2> start.err || rc=$?
+          cat start.err
+          [ "$rc" = 3 ]
+          grep -q 'did not stay up: caddy ' start.err
+          ./ymerctl compose rm -sf caddy
+          sed -i -e '/^YMER_DOMAIN=ymer.example.com$/d' -e '/^YMER_FACTORY_SANDBOX=off$/d' ymer.env
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
