@@ -316,9 +316,6 @@ export function useIntakePortalActions(workspaceId: string) {
 export const requestLostLink = (email: string) =>
   publicApi<{ sent: boolean }>("/portal/lost-link", { method: "POST", json: { email } });
 
-/** A full link to share, from a path the API answered. */
-export const absolute = (path: string) => `${window.location.origin}${path}`;
-
 export const STAGE_LABEL: Record<CustomerStage, string> = {
   received: "Received",
   brief: "Brief",

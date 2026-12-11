@@ -4,8 +4,9 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useParams } from "react-router";
 
 import { Icon } from "@/components/icons";
+import { useShareOrigin } from "@/lib/shareOrigin";
 
-import { absolute, PLATFORM_NAMES, problem, publicApi, type IntakeAnswers, type IntakeForm } from "./api";
+import { PLATFORM_NAMES, problem, publicApi, type IntakeAnswers, type IntakeForm } from "./api";
 
 export const field =
   "w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm focus:border-brand-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900";
@@ -79,6 +80,21 @@ export function CopyLink({ url }: { url: string }) {
   );
 }
 
+/**
+ * A full link for someone else to open, from a path the API answered. In the phone apps
+ * the address in front of it is the Ymer server's, not this page's (see useShareOrigin).
+ */
+export function ShareLink({ path }: { path: string }) {
+  const origin = useShareOrigin();
+  if (origin) return <CopyLink url={origin + path} />;
+  return (
+    <p className="text-xs text-zinc-500">
+      The app could not find its server's address. The link is that address followed by{" "}
+      <code className="font-mono break-all select-all">{path}</code>
+    </p>
+  );
+}
+
 /** The public form where a customer sends in an idea. */
 export function IntakePage() {
   const { token = "" } = useParams();
@@ -122,7 +138,7 @@ export function IntakePage() {
                 Keep it safe: anyone with this link can see and act on your project.{" "}
                 {info.emails ? `We also emailed it to ${answers.email.trim()}.` : "It is shown only once."}
               </p>
-              <CopyLink url={absolute(done)} />
+              <ShareLink path={done} />
               <Link to={done} className="mt-4 inline-block rounded-md bg-brand-600 px-4 py-2 text-sm font-medium text-on-brand hover:bg-brand-700">
                 Open your project page
               </Link>
