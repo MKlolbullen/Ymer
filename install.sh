@@ -33,8 +33,9 @@ python=${PYTHON:-python3}
 require "$python"
 "$python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' || fail "Select Python 3.12+ with PYTHON=/path/to/python."
 require uv
-# Checked here so an old uv is named before anything is set up (backend/pyproject.toml
-# makes uv itself refuse it too).
+# Checked here so an old uv is named before anything is set up. 0.13.12 is the version
+# CI and the images use; backend/pyproject.toml makes uv itself refuse the versions that
+# cannot read the project at all.
 uv_version=$(uv --version 2>/dev/null | awk '{print $2}') || true
 "$python" -c 'import re, sys; found = re.match(r"(\d+)\.(\d+)\.(\d+)", sys.argv[1]); sys.exit(not found or tuple(map(int, found.groups())) < (0, 13, 12))' "$uv_version" ||
   fail "uv 0.13.12 or newer is required; this is uv ${uv_version:-of an unknown version}. Update it, for example with \"uv self update\"."

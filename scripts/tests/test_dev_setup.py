@@ -61,8 +61,12 @@ class InfraUpTests(unittest.TestCase):
 
 class UvVersionTests(unittest.TestCase):
     def test_pyproject_makes_uv_itself_refuse_an_older_uv(self):
+        # The bound is the oldest uv that can read the project, not the version CI pins:
+        # uv refuses to run at all below it, and tools that bring their own uv
+        # (Dependabot updates backend/, with uv 0.13.7 when this was written) run an
+        # older one than CI does.
         project = tomllib.loads((ROOT / "backend" / "pyproject.toml").read_text())
-        self.assertEqual(project["tool"]["uv"]["required-version"], ">=0.13.12")
+        self.assertEqual(project["tool"]["uv"]["required-version"], ">=0.12.16")
 
     def run_install(self, uv_version_output: str) -> subprocess.CompletedProcess:
         """Run a copy of install.sh in an empty directory with a stand-in `uv` first on PATH."""
