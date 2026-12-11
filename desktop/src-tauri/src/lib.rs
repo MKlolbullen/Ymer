@@ -36,12 +36,12 @@ mod desktop {
     fn open_in_browser<R: Runtime>(url: Url) -> NewWindowResponse<R> {
         if matches!(url.scheme(), "http" | "https") {
             if opened_just_now() {
-                eprintln!("Not opening {url}: another link was opened less than a second ago");
+                eprintln!("Not opening a link to {}: another was opened less than a second ago", for_log(&url));
             } else {
                 // The launcher can take a moment; keep it off the window's event loop.
                 std::thread::spawn(move || {
                     if let Err(e) = launch_browser(url.as_str()) {
-                        eprintln!("Could not open {url} in the browser: {e}");
+                        eprintln!("{}", failure_for_log(&url, &e));
                     }
                 });
             }
@@ -49,10 +49,24 @@ mod desktop {
         NewWindowResponse::Deny
     }
 
-    /// One link a second. The web views on macOS and Windows let a page call
-    /// window.open without a click, so a page in the window (or an app preview
-    /// framed in one) could otherwise fill the browser with tabs. A person is not
-    /// held back: a double click opens one tab instead of two.
+    /// What the app's output, which ends up in the session log, says about a link:
+    /// only the server it points to. A link to a stored file carries its signature
+    /// in the query, a public share or customer portal link its token in the path,
+    /// and whoever reads either there can open it.
+    fn for_log(url: &Url) -> String {
+        url.origin().ascii_serialization()
+    }
+
+    /// The launcher's error names the command it ran, with the whole link in it.
+    fn failure_for_log(url: &Url, error: &std::io::Error) -> String {
+        let error = error.to_string().replace(url.as_str(), "(the link)");
+        format!("Could not open a link to {} in the browser: {error}", for_log(url))
+    }
+
+    /// One link a second. Not every web view wants a click before window.open
+    /// (WebView2 on Windows passes every request on), so a page in the window, or an
+    /// app preview framed in one, could otherwise fill the browser with tabs. The
+    /// price: a second link clicked within the second is not opened either.
     fn opened_just_now() -> bool {
         static LAST_OPENED: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = LAST_OPENED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -142,7 +156,8 @@ mod desktop {
                         // only waits so that it leaves no zombie.
                         let status = child.wait()?;
                         if !status.success() {
-                            eprintln!("{} {url}: {status}", launcher.get_program().to_string_lossy());
+                            // Without the link: see for_log.
+                            eprintln!("{} could not open the link: {status}", launcher.get_program().to_string_lossy());
                         }
                         return Ok(());
                     }
@@ -271,6 +286,35 @@ mod desktop {
             })
             .run(tauri::generate_context!())
             .expect("error while running Ymer");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{failure_for_log, for_log};
+        use tauri::Url;
+
+        const SIGNED: &str = "http://ymer.lan:8080/ymer-files/ws/1/report.pdf?X-Amz-Credential=key&X-Amz-Signature=5ec2e7#page=2";
+
+        #[test]
+        fn only_the_server_of_a_link_is_logged() {
+            assert_eq!(for_log(&Url::parse(SIGNED).unwrap()), "http://ymer.lan:8080");
+            let share = Url::parse("https://anna:secret@ymer.example.com/public/share-token?x=1").unwrap();
+            assert_eq!(for_log(&share), "https://ymer.example.com");
+        }
+
+        /// The error text is what the `open` crate builds when a launcher fails.
+        #[test]
+        fn a_logged_failure_does_not_repeat_the_link() {
+            let url = Url::parse(SIGNED).unwrap();
+            let mut launcher = std::process::Command::new("xdg-open");
+            launcher.arg(url.as_str());
+            let error = std::io::Error::other(format!("Launcher {launcher:?} failed with ExitStatus(unix_wait_status(768))"));
+            assert!(error.to_string().contains("X-Amz-Signature"));
+            let line = failure_for_log(&url, &error);
+            assert!(line.starts_with("Could not open a link to http://ymer.lan:8080 in the browser: Launcher "), "{line}");
+            assert!(line.ends_with("\"(the link)\" failed with ExitStatus(unix_wait_status(768))"), "{line}");
+            assert!(!line.contains("report.pdf") && !line.contains("X-Amz"), "{line}");
+        }
     }
 }
 
