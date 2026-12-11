@@ -199,11 +199,35 @@ export type Delivery = {
 
 export type CiStatus = "queued" | "running" | "passed" | "failed" | "error";
 
+export type ReviewFinding = {
+  severity: "blocker" | "major" | "minor" | "note";
+  path: string;
+  line?: number;
+  message: string;
+};
+
+/** Who played a review role, and whose work it judged (``ymer/factory/review.py``). */
+export type ReviewRole = {
+  role: "evaluator" | "reviewer";
+  session: string;
+  provider: string | null;
+  model: string | null;
+  tools: string[];
+  builder_runs: string[];
+  builder_models: string[];
+  previous_release: number | null;
+};
+
 export type CiStep = {
-  key: "lint" | "build" | "test" | "smoke" | string;
+  key: "lint" | "build" | "test" | "smoke" | "design" | "container" | "evaluation" | "review" | string;
   name: string;
   command: string;
-  status: "passed" | "failed";
+  status: "passed" | "failed" | "error" | "skipped";
+  /** Review steps only: the role's record, verdict and findings. */
+  role?: ReviewRole | null;
+  verdict?: "approve" | "reject" | null;
+  findings?: ReviewFinding[];
+  tokens?: number;
   exit_code: number | null;
   timed_out: boolean;
   seconds: number | null;
@@ -245,6 +269,8 @@ export type Checks = {
   gate: boolean;
   /** Why the current files cannot be released yet (null: the checks passed on them). */
   release_blocker: string | null;
+  /** Whether a test evaluator and an independent reviewer must approve each release. */
+  review?: boolean;
 };
 
 export const checksActive = (c: Checks | null | undefined) =>

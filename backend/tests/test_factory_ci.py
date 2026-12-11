@@ -237,7 +237,17 @@ def test_checks_run_after_a_build_and_fill_the_history_database(app, client, tea
     assert latest["number"] == 1 and latest["status"] == "passed", latest
     assert latest["trigger"] == "build" and latest["simulated"] is True
     # flask-react ships a container: the demo app host "builds" and "runs" it too.
-    assert [s["key"] for s in latest["steps"]] == ["lint", "build", "test", "smoke", "container"]
+    # Then the test evaluator and the independent reviewer (review roles) approve it.
+    assert [s["key"] for s in latest["steps"]] == [
+        "lint",
+        "build",
+        "test",
+        "smoke",
+        "container",
+        "evaluation",
+        "review",
+    ]
+    assert [s["verdict"] for s in latest["steps"][-2:]] == ["approve", "approve"]
     assert checks["pass_rate"] == 1.0 and checks["release_blocker"] is None
     with app.app_context():
         page = db_session.get(Page, uuid.UUID(checks["page_id"]))
@@ -284,7 +294,8 @@ def test_failed_checks_block_the_release_and_become_a_fix_task(app, client, team
     latest = data["checks"]["latest"]
     assert latest["status"] == "failed"
     statuses = [s["status"] for s in latest["steps"]]
-    assert statuses == ["passed", "passed", "passed", "failed", "passed"]
+    # The review roles wait until the other checks pass (a fix is coming anyway).
+    assert statuses == ["passed", "passed", "passed", "failed", "passed", "skipped", "skipped"]
     assert "boom on start" in latest["steps"][3]["output"]
     assert latest["change"]["title"] == "Fix failing checks: Smoke run"
 

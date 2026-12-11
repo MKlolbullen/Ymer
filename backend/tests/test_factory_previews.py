@@ -212,7 +212,8 @@ def test_a_failed_container_check_blocks_the_release(app, client, team, echo):
     checks = client.get(f"{team.url}/checks", headers=h).get_json()["checks"]
     latest = checks["latest"]
     assert latest["status"] == "failed", latest
-    assert [s["key"] for s in latest["steps"]] == [*STEP_KEYS, "container"]
+    assert [s["key"] for s in latest["steps"]] == [*STEP_KEYS, "container", "evaluation", "review"]
+    assert [s["status"] for s in latest["steps"][-2:]] == ["skipped", "skipped"]
     assert "Container" in latest["summary"]
     resp = client.post(f"{team.url}/releases", json={}, headers=h)
     assert resp.status_code == 409 and "Container" in resp.get_json()["message"]
@@ -228,8 +229,8 @@ def test_an_app_host_failure_skips_the_step_without_blocking(app, client, team):
     _use(app, Broken())
     release = _released(app, client, team)  # released: the skipped step did not block it
     checks = client.get(f"{team.url}/checks", headers=team.editor.headers).get_json()["checks"]
-    step = checks["latest"]["steps"][-1]
-    assert step["key"] == "container" and step["status"] == "skipped"
+    step = next(s for s in checks["latest"]["steps"] if s["key"] == "container")
+    assert step["status"] == "skipped"
     assert release["number"] == 1
 
 

@@ -413,6 +413,86 @@ def register_cli(app: Flask) -> None:
         if out:
             Path(out).write_text(json.dumps(report, indent=2) + "\n", "utf-8")
 
+    @app.cli.command("factory-bench")
+    @click.option("--builds", default=4, show_default=True, type=click.IntRange(1, 200))
+    @click.option(
+        "--workers",
+        default=3,
+        show_default=True,
+        type=click.IntRange(1, 64),
+        help="Concurrent workers (threads, each with its own database connection).",
+    )
+    @click.option(
+        "--parallel-tasks",
+        type=click.IntRange(1, 16),
+        help="Tasks per build at once (default: YMER_FACTORY_PARALLEL_TASKS).",
+    )
+    @click.option(
+        "--model-latency",
+        default=0.0,
+        show_default=True,
+        type=float,
+        help="Seconds added to each demo-model turn.",
+    )
+    @click.option(
+        "--sandbox-latency",
+        default=0.0,
+        show_default=True,
+        type=float,
+        help="Seconds added to each sandbox command.",
+    )
+    @click.option("--ideas", "only", help="Comma-separated eval idea ids to build (cycled).")
+    @click.option("--timeout", default=900.0, show_default=True, type=float)
+    @click.option("--keep", is_flag=True, help="Keep the bench workspace to look at afterwards.")
+    @click.option(
+        "--out",
+        type=click.Path(dir_okay=False),
+        help="Write the JSON report here, and the Markdown report next to it (.md).",
+    )
+    @click.option(
+        "--fail-on-integrity",
+        is_flag=True,
+        help="Exit 1 when a task was merged twice, a build checked twice or work left running.",
+    )
+    def factory_bench(
+        builds: int,
+        workers: int,
+        parallel_tasks: int | None,
+        model_latency: float,
+        sandbox_latency: float,
+        only: str | None,
+        timeout: float,
+        keep: bool,
+        out: str | None,
+        fail_on_integrity: bool,
+    ) -> None:
+        """Benchmark parallel builds under concurrent workers (queue latency, attempt
+        size, failure rates). Stop factory workers first: the bench works the queue."""
+        import json
+        from pathlib import Path
+
+        from ymer.factory.bench import markdown_report, run_bench
+
+        report = run_bench(
+            current_app._get_current_object(),
+            builds=builds,
+            workers=workers,
+            parallel_tasks=parallel_tasks,
+            model_latency=model_latency,
+            sandbox_latency=sandbox_latency,
+            ideas=[i.strip() for i in only.split(",") if i.strip()] if only else None,
+            keep=keep,
+            timeout=timeout,
+            progress=click.echo,
+        )
+        text = markdown_report(report)
+        click.echo(text)
+        if out:
+            Path(out).write_text(json.dumps(report, indent=2) + "\n", "utf-8")
+            Path(out).with_suffix(".md").write_text(text, "utf-8")
+        if fail_on_integrity and any(report["metrics"]["integrity"].values()):
+            raise SystemExit(1)
+
     @app.cli.command("factory-eval-compare")
     @click.argument("reports", nargs=-1, required=True, type=click.Path(exists=True))
     def factory_eval_compare(reports: tuple[str, ...]) -> None:

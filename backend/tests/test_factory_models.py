@@ -487,9 +487,17 @@ def test_a_build_runs_on_an_openai_compatible_model(app, client, team, catalog, 
     start = next(e for e in data["events"] if e["kind"] == "start")
     assert "local-coder (openai)" in start["detail"]
 
-    build_calls = [r for r in model_server.requests if "tools" in r]
+    calls = [r for r in model_server.requests if "tools" in r]
+    build_calls = [r for r in calls if "build stage" in r["messages"][0]["content"]]
     assert len(build_calls) == 3 * tasks
     assert {r["model"] for r in build_calls} == {"local-coder"}
+    # The review roles judge with the model the factory builds with, in their own
+    # conversations, with only their own tools.
+    roles = [r for r in calls if r not in build_calls]
+    assert roles and {r["model"] for r in roles} == {"local-coder"}
+    for r in roles:
+        names = {t["function"]["name"] for t in r["tools"]}
+        assert "write_file" not in names and "submit_review" in names
     assert all(h.get("Authorization") == f"Bearer {KEY}" for h in model_server.headers)
     files = client.get(f"{team.url}/files", headers=team.viewer.headers).get_json()["files"]
     assert any(f["path"].startswith("src/app/part") for f in files)

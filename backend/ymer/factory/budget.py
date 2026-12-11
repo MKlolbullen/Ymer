@@ -2,8 +2,9 @@
 
 Each build already has its own caps (steps and tokens per run). On top of that, a
 workspace has a monthly token limit, counted over the build runs of every factory in it
-since the first of the month (UTC). The server sets the default
-(``YMER_FACTORY_WORKSPACE_MONTHLY_TOKENS``) and a workspace owner can set its own; 0
+since the first of the month (UTC), with the review roles' tokens on its check runs. The
+server sets the default (``YMER_FACTORY_WORKSPACE_MONTHLY_TOKENS``) and a workspace owner
+can set its own; 0
 means no limit. A build that starts gets at most what is left, so a run stops and says
 so when the month's budget runs out. Brief, architecture and planning calls are single
 requests and are not counted.
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ymer.config import Settings
-from ymer.models import FactoryRun, Page, Workspace
+from ymer.models import FactoryCiRun, FactoryRun, Page, Workspace
 
 MAX_MONTHLY_TOKENS = 1_000_000_000
 
@@ -34,14 +35,18 @@ def monthly_limit(workspace: Workspace, settings: Settings) -> int:
 
 
 def used_this_month(session: Session, workspace_id: uuid.UUID) -> int:
-    return int(
-        session.scalar(
-            select(func.coalesce(func.sum(FactoryRun.tokens), 0))
-            .join(Page, Page.id == FactoryRun.factory_id)
-            .where(Page.workspace_id == workspace_id, FactoryRun.created_at >= month_start())
-        )
-        or 0
+    """Build tokens, plus the review roles' tokens on check runs (ymer.factory.review)."""
+    builds = session.scalar(
+        select(func.coalesce(func.sum(FactoryRun.tokens), 0))
+        .join(Page, Page.id == FactoryRun.factory_id)
+        .where(Page.workspace_id == workspace_id, FactoryRun.created_at >= month_start())
     )
+    reviews = session.scalar(
+        select(func.coalesce(func.sum(FactoryCiRun.tokens), 0))
+        .join(Page, Page.id == FactoryCiRun.factory_id)
+        .where(Page.workspace_id == workspace_id, FactoryCiRun.created_at >= month_start())
+    )
+    return int(builds or 0) + int(reviews or 0)
 
 
 def remaining(session: Session, workspace: Workspace, settings: Settings) -> int | None:

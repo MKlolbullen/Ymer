@@ -26,6 +26,7 @@ import logging
 import time
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -53,6 +54,8 @@ from ymer.factory.lease import (
 )
 from ymer.factory.packs import PackError, pack_for
 from ymer.factory.releases import current_files, recorded_pack
+from ymer.factory.review import STEPS as REVIEW_STEPS
+from ymer.factory.review import review_blocker, run_review_steps, skipped_steps
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
@@ -189,6 +192,21 @@ def after_build(session: Session, run_id: uuid.UUID) -> uuid.UUID | None:
 # --- running ----------------------------------------------------------------------------
 
 
+def _server_chat() -> Any:
+    """The server's default model, for the review roles (None when AI is off)."""
+    from flask import has_app_context
+
+    if not has_app_context():
+        return None
+    from ymer.ai import get_ai
+
+    try:
+        return get_ai().chat
+    except Exception:  # noqa: BLE001 - no AI: the roles record that they could not run
+        log.warning("No AI provider for the review roles", exc_info=True)
+        return None
+
+
 def execute_ci(
     session: Session,
     ci_id: uuid.UUID,
@@ -196,6 +214,7 @@ def execute_ci(
     sandbox: Sandbox | None,
     settings: Settings,
     apphost: AppHost | None = None,
+    chat: Any = None,
 ) -> uuid.UUID | None:
     """Run every step, record the result, and open a fix on failure.
 
@@ -205,7 +224,7 @@ def execute_ci(
         if not mine:
             return None  # another thread of this process is running them already
         return _claim_and_execute_ci(
-            session, ci_id, sandbox=sandbox, settings=settings, apphost=apphost
+            session, ci_id, sandbox=sandbox, settings=settings, apphost=apphost, chat=chat
         )
 
 
@@ -216,6 +235,7 @@ def _claim_and_execute_ci(
     sandbox: Sandbox | None,
     settings: Settings,
     apphost: AppHost | None,
+    chat: Any = None,
 ) -> uuid.UUID | None:
     ci = session.get(FactoryCiRun, ci_id, populate_existing=True)
     if ci is None or ci.status not in ACTIVE_CI:
@@ -236,7 +256,9 @@ def _claim_and_execute_ci(
             seconds=settings.factory_lease_seconds,
             stall_seconds=settings.factory_stall_seconds,
         ):
-            return _execute_ci(session, ci, sandbox=sandbox, settings=settings, apphost=apphost)
+            return _execute_ci(
+                session, ci, sandbox=sandbox, settings=settings, apphost=apphost, chat=chat
+            )
     except LeaseLost:
         session.rollback()
         log.warning("Factory checks %s lost their lease; recovery took over", ci_id)
@@ -250,6 +272,7 @@ def _execute_ci(
     sandbox: Sandbox | None,
     settings: Settings,
     apphost: AppHost | None = None,
+    chat: Any = None,
 ) -> uuid.UUID | None:
     ci_id = ci.id
     project = session.get(FactoryProject, ci.factory_id)
@@ -299,12 +322,46 @@ def _execute_ci(
             steps.append(container)
             ci.steps = list(steps)
             session.commit()
+        # The review roles (ymer.factory.review): only once everything else passed,
+        # since a failure already blocks the release and opens a fix.
+        if settings.factory_review and project is not None:
+            if any(s["status"] == "failed" for s in steps):
+                steps += skipped_steps(
+                    "Skipped: the checks above failed. The review runs once they pass."
+                )
+            else:
+
+                def recorded(step: dict) -> None:
+                    steps.append(step)
+                    ci.steps = list(steps)
+                    session.commit()
+
+                run_review_steps(
+                    session,
+                    project,
+                    ci,
+                    files,
+                    stack,
+                    sandbox,
+                    settings,
+                    chat if chat is not None else _server_chat(),
+                    on_step=recorded,
+                )
+            ci.steps = list(steps)
+            session.commit()
         failed = [s["name"] for s in steps if s["status"] == "failed"]
+        broken = [s["name"] for s in steps if s["status"] == "error"]
+        counted = [s for s in steps if s["status"] != "skipped"]
         if failed:
             status = CiStatus.FAILED
             summary = f"Failed: {', '.join(failed)}."
+        elif broken:
+            status = CiStatus.ERROR
+            summary = f"Could not finish: {', '.join(broken)}. " + " ".join(
+                s["output"] for s in steps if s["status"] == "error"
+            )
         else:
-            summary = f"All {len(steps)} checks passed."
+            summary = f"All {len(counted)} checks passed."
         if ci.simulated:
             summary += " (Demo sandbox: the files were checked, nothing ran.)"
     except (SandboxError, PackError) as exc:
@@ -352,6 +409,12 @@ def fix_detail(ci: FactoryCiRun) -> str:
         f"Checks #{ci.number} failed. Make every check pass again without weakening it. "
         "Run a check yourself with run_command, e.g. `sh .ymer-ci/lint.sh`."
     ]
+    if any(s["status"] == "failed" and s["key"] in REVIEW_KEYS for s in ci.steps):
+        parts.append(
+            "An independent reviewer rejected the build. Fix every blocker and major "
+            "finding below in the code (not by arguing with it); the review runs again "
+            "on the new files."
+        )
     for step in ci.steps:
         if step["status"] != "failed":
             continue
@@ -516,9 +579,10 @@ def auto_fix(
 
 # --- history database ------------------------------------------------------------------
 
-STEP_OPTIONS = ["Passed", "Failed", "Skipped", "Not run"]
-# The columns of the history: the sandbox steps, then the design and container checks.
-HISTORY_STEPS = (*STEPS, DESIGN_STEP, CONTAINER_STEP)
+STEP_OPTIONS = ["Passed", "Failed", "Error", "Skipped", "Not run"]
+# The columns of the history: the sandbox steps, the design and container checks, and the
+# review roles.
+HISTORY_STEPS = (*STEPS, DESIGN_STEP, CONTAINER_STEP, *REVIEW_STEPS)
 COLORS = {
     "Passed": "green",
     "Failed": "red",
@@ -526,6 +590,7 @@ COLORS = {
     "Skipped": "gray",
     "Not run": "gray",
 }
+REVIEW_KEYS = {key for key, _ in REVIEW_STEPS}
 TRIGGERS = {CiTrigger.BUILD.value: "After build", CiTrigger.MANUAL.value: "Manual"}
 
 
@@ -667,8 +732,11 @@ def latest_ci(session: Session, factory_id: uuid.UUID) -> FactoryCiRun | None:
     ).first()
 
 
-def release_blocker(session: Session, project: FactoryProject, files: dict[str, str]) -> str | None:
-    """Why ``files`` cannot be released yet, or None when the checks passed on them."""
+def release_blocker(
+    session: Session, project: FactoryProject, files: dict[str, str], *, review: bool = False
+) -> str | None:
+    """Why ``files`` cannot be released yet, or None when the checks passed on them. With
+    ``review``, the test evaluator and the reviewer must have approved them too."""
     latest = latest_ci(session, project.page_id)
     if latest is not None and latest.status in ACTIVE_CI:
         return "The checks are still running. Release when they have finished."
@@ -689,6 +757,8 @@ def release_blocker(session: Session, project: FactoryProject, files: dict[str, 
         )
     if ci.status != CiStatus.PASSED.value:
         return f"The checks could not run on this build (checks #{ci.number}). Run them again."
+    if review:
+        return review_blocker(ci)
     return None
 
 
@@ -704,6 +774,8 @@ def _iso(value: datetime | None) -> str | None:
 def ci_json(session: Session, ci: FactoryCiRun, *, output: bool = False) -> dict:
     change = session.get(FactoryChange, ci.change_id) if ci.change_id else None
     keys = ("key", "name", "command", "status", "exit_code", "timed_out", "seconds")
+    # The review roles' record: who judged, the verdict and the findings (the evidence).
+    review_keys = ("role", "verdict", "findings", "tokens")
     return {
         "id": str(ci.id),
         "number": ci.number,
@@ -716,8 +788,11 @@ def ci_json(session: Session, ci: FactoryCiRun, *, output: bool = False) -> dict
         "simulated": ci.simulated,
         "summary": ci.summary,
         "file_count": ci.file_count,
+        "tokens": ci.tokens or 0,  # the review roles'
         "steps": [
-            {k: s.get(k) for k in keys} | ({"output": s.get("output")} if output else {})
+            {k: s.get(k) for k in keys}
+            | ({k: s.get(k) for k in review_keys} if s.get("key") in REVIEW_KEYS else {})
+            | ({"output": s.get("output")} if output else {})
             for s in ci.steps
         ],
         "change": {"number": change.number, "title": change.title, "status": change.status}
@@ -754,5 +829,8 @@ def checks_json(session: Session, project: FactoryProject, settings: Settings) -
         "fix_streak": project.ci_fix_streak,
         "max_auto_fixes": settings.factory_ci_max_auto_fixes,
         "gate": settings.factory_ci_gate,
-        "release_blocker": release_blocker(session, project, files) if files else None,
+        "release_blocker": release_blocker(session, project, files, review=settings.factory_review)
+        if files
+        else None,
+        "review": settings.factory_review,
     }

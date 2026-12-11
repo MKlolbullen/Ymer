@@ -289,6 +289,7 @@ class Scheduler:
                 number=number,
                 status=AttemptStatus.RUNNING.value,
                 base_digest=tree_digest(base),
+                started_at=now(),  # the claim itself, not the transaction's start
             )
             self.session.add(row)
             if task.get("row_id"):

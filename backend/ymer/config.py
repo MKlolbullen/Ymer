@@ -283,6 +283,18 @@ class Settings(BaseSettings):
     factory_ci_gate: bool = True
     # Fix builds a factory with auto-fix on may start in a row before a person steps in.
     factory_ci_max_auto_fixes: int = 3
+    # Review roles (ymer/factory/review.py): after the other checks pass, a test evaluator
+    # and an independent reviewer judge the build in conversations of their own, with
+    # read-only tools. With this on, a release needs both to have approved the files it
+    # ships; off is the rollback switch (the checks run as before).
+    factory_review: bool = True
+    # A catalog model id (YMER_AI_MODELS) for the roles; empty: the factory's build model.
+    factory_review_model: str | None = None
+    factory_review_steps: int = Field(default=16, ge=2, le=100)
+    factory_review_max_tokens: int = Field(default=400_000, ge=1_000)
+    # Four-eyes releases: the person who started a build cannot approve a release that
+    # ships its work; another editor must. Off by default (one-person workspaces).
+    factory_release_separate_approver: bool = False
 
     # Email (customer portal notices and private links). Ymer sends through any SMTP
     # server; the same YMER_SMTP_* settings feed the bundle's alert emails.

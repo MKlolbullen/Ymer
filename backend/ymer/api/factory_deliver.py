@@ -192,6 +192,18 @@ def list_releases(workspace_id: uuid.UUID, page_id: uuid.UUID):
     return jsonify(releases=[release_json(db_session, r) for r in releases])
 
 
+def _builders(project: FactoryProject, previous: FactoryRelease | None) -> set[uuid.UUID]:
+    """Who started the builds whose work a new release would ship (since the last one)."""
+    query = select(FactoryRun.started_by_id).where(
+        FactoryRun.factory_id == project.page_id,
+        FactoryRun.status == RunStatus.PASSED.value,
+        FactoryRun.started_by_id.is_not(None),
+    )
+    if previous is not None:
+        query = query.where(FactoryRun.created_at > previous.created_at)
+    return set(db_session.scalars(query))
+
+
 class ReleaseBody(BaseModel):
     notes: str = Field(default="", max_length=5000)
 
@@ -202,6 +214,13 @@ def release(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
     body = parse_body(ReleaseBody)
+    # One release at a time per factory: a second request waits here, then finds nothing
+    # new to release, so a double click or two editors never make two releases.
+    db_session.execute(
+        select(FactoryProject.page_id)
+        .where(FactoryProject.page_id == project.page_id)
+        .with_for_update()
+    )
     if _active_run(project) is not None:
         raise Conflict("A build is running. Release once it has finished.")
     run = db_session.scalars(
@@ -218,10 +237,17 @@ def release(workspace_id: uuid.UUID, page_id: uuid.UUID):
     previous = latest_release(db_session, project.page_id)
     if previous is not None and _files(previous) == files:
         raise Conflict(f"Nothing changed since release {previous.number}.")
-    if settings_for(current_app).factory_ci_gate:
-        blocker = release_blocker(db_session, project, files)
+    settings = settings_for(current_app)
+    if settings.factory_ci_gate:
+        blocker = release_blocker(db_session, project, files, review=settings.factory_review)
         if blocker is not None:
             raise Conflict(blocker)
+    builders = _builders(project, previous)
+    if settings.factory_release_separate_approver and current_user().id in builders:
+        raise Conflict(
+            "You started a build whose work is in this release, so another editor must "
+            "approve it (four-eyes releases are on for this server)."
+        )
     try:
         created = create_release(
             db_session,
@@ -229,7 +255,7 @@ def release(workspace_id: uuid.UUID, page_id: uuid.UUID):
             run_id=run.id,
             notes=body.notes,
             user_id=current_user().id,
-            store=settings_for(current_app).factory_release_store,
+            store=settings.factory_release_store,
         )
     except ArtifactError as exc:
         db_session.rollback()
@@ -242,7 +268,11 @@ def release(workspace_id: uuid.UUID, page_id: uuid.UUID):
         actor=current_user(),
         workspace_id=workspace_id,
         target=("page", page.id),
-        details={"release": created.number, "run_id": str(run.id)},
+        details={
+            "release": created.number,
+            "run_id": str(run.id),
+            "builders": sorted(str(b) for b in builders),
+        },
     )
     data = factory_json(scope, page, project)
     out = release_json(db_session, created)

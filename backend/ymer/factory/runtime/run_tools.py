@@ -31,6 +31,7 @@ from ymer.factory.mcp.client import (
     RemoteTool,
     result_text,
 )
+from ymer.factory.review import Role, denied_reason
 from ymer.factory.runtime.protocol import ToolCall, ToolResult
 from ymer.factory.runtime.toolbox import Effect, Tool, Toolbox
 from ymer.factory.skills import index_text
@@ -264,6 +265,11 @@ class RunTools:
         )
 
     def _gate(self, tool: Tool) -> str | None:
+        # The builder's tools only (ymer.factory.review): a build can never review or
+        # approve its own work, whatever tool list it was given.
+        reason = denied_reason(Role.BUILDER, tool.name)
+        if reason is not None:
+            return reason
         if tool.connector is None:
             return None
         # Read again for every call: an editor turning the connector off stops it now.
