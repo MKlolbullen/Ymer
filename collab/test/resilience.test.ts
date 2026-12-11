@@ -219,6 +219,24 @@ test("an edit made while Flask cannot save is kept and saved once Flask is back"
   later.provider.destroy();
 });
 
+test("a save that first fails when the last client leaves is retried as well", async () => {
+  // Nothing was saved while the client was there: the save runs because it leaves.
+  const { server, ws } = await start({ debounce: 5000, maxDebounce: 10_000 });
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 502;
+  alice.doc.getText("t").insert(0, "typed just before closing the tab");
+  await until(() => !alice.provider.hasUnsyncedChanges, "the edit to reach the server");
+  assert.equal(flask.puts.length, 0);
+  alice.provider.destroy();
+  await until(() => flask.puts.length >= 2, "the save to be retried");
+  assert.equal(server.hocuspocus.getDocumentsCount(), 1, "the unsaved document must stay loaded");
+
+  flask.putStatus = 204;
+  await until(() => flask.stored.has(DOC), "the save after recovery");
+  assert.equal(textOf(flask.stored.get(DOC)!), "typed just before closing the tab");
+  await until(() => server.hocuspocus.getDocumentsCount() === 0, "the saved document to unload");
+});
+
 test("a retried save carries edits made after the first failure", async () => {
   const { ws } = await start({ saveRetry: 150, saveRetryMax: 150 });
   const alice = await connect(ws, "alice-token");
