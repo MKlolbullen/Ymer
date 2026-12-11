@@ -3,6 +3,7 @@
 people by name, through the HTTP API. The full blueprints are in test_blueprints.py."""
 
 import json
+import math
 import time
 import uuid
 
@@ -801,6 +802,59 @@ def test_rollups_survive_their_target_changing_type(client, team, projects):
         if new_type == "date_range":
             assert alpha[rollups["top_option"]] is None
             assert alpha[rollups["max"]] == "2026-01-05"
+
+
+def strict_json(resp):
+    """The body as a browser reads it: NaN and Infinity are not JSON."""
+
+    def not_json(name):
+        raise ValueError(name)
+
+    return json.loads(resp.get_data(as_text=True), parse_constant=not_json)
+
+
+def test_a_rollup_or_chart_too_large_for_a_number_is_empty(client, team, projects):
+    # A number can be as large as 1.8e308, and two of those add up to more than a
+    # number can be. PostgreSQL hands such numbers back whole, and adding them up failed
+    # in the rollup: every read of the database was a server error. As fractions the sum
+    # was sent as Infinity, which is not JSON.
+    p = projects
+    huge = 1.5e308
+    for task in (p.t1, p.t2):
+        patch_row(client, team, team.tasks, task["id"], {p.points: huge})
+    made = {
+        function: rollup_of(
+            client,
+            team,
+            p.projects,
+            function,
+            p.reverse["id"],
+            p.points,
+            function,
+            weight_property_id=p.points,
+        )
+        for function in ("sum", "average", "median", "weighted_average", "max", "count_values")
+    }
+    resp = client.get(db_url(team, p.projects, "/rows"), headers=team.viewer.headers)
+    assert resp.status_code == 200
+    alpha, beta = (r["values"] for r in strict_json(resp)["rows"])
+    assert alpha[made["sum"]] is None and alpha[made["weighted_average"]] is None
+    assert [float(alpha[made[f]]) for f in ("average", "median", "max")] == [huge] * 3
+    assert alpha[made["count_values"]] == 2
+    assert [beta[made[f]] for f in ("sum", "average", "median", "weighted_average")] == [1] * 4
+
+    for function in ROLLUP_FUNCTIONS:
+        numbers = [int(huge), int(huge), huge, -huge, 2**70, 0.5]
+        got = rollup(function, numbers, 6, pairs=[(v, v) for v in numbers], options=[])
+        assert got is None or isinstance(got, list) or math.isfinite(got), function
+
+    chart = {"kind": "bar", "aggregate": "sum", "measure": p.points}
+    for config in (chart, chart | {"aggregate": "average"}):
+        resp = client.post(
+            db_url(team, team.tasks, "/chart"), json={"config": config}, headers=team.viewer.headers
+        )
+        assert resp.status_code == 200
+        assert strict_json(resp)["chart"]["series"][0]["data"] == [None]
 
 
 def test_every_rollup_function_takes_any_mix_of_values():

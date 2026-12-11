@@ -1165,6 +1165,21 @@ def rollup(
     pairs: list[tuple[Any, Any]] | None = None,
     options: list[str] | None = None,
 ) -> Any:
+    """One value of a rollup. A result too large to be a number is empty: a stored
+    number can be close to the largest there is, and two of those add up to more."""
+    try:
+        return _rolled_up(function, values, related_count, pairs, options)
+    except OverflowError:  # whole numbers past the largest fraction, as PostgreSQL has them
+        return None
+
+
+def _rolled_up(
+    function: str,
+    values: list[Any],
+    related_count: int,
+    pairs: list[tuple[Any, Any]] | None,
+    options: list[str] | None,
+) -> Any:
     numbers = [v for v in values if isinstance(v, int | float) and not isinstance(v, bool)]
     match function:
         case "show_original":
@@ -1225,7 +1240,11 @@ def rollup(
     return None
 
 
-def _tidy(n: float) -> float | int:
+def _tidy(n: float) -> float | int | None:
+    """A computed number as it is sent: whole when it is, and empty when it is not a
+    number JSON can carry (a sum past the largest there is comes out as infinity)."""
+    if not math.isfinite(float(n)):
+        return None
     return int(n) if float(n).is_integer() else round(n, 6)
 
 
