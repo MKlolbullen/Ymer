@@ -598,6 +598,17 @@ jobs:
           $text = Get-Content $env:YMER_ENV_FILE -Raw
           if ($text -notmatch "(?m)^YMER_SECRET_KEY=[0-9a-f]{64}$") { $text; throw "init did not write a secret" }
           powershell -NoProfile -ExecutionPolicy Bypass -File bundle\ymerctl.ps1 url
+      - name: Test ymerctl.ps1 with a stub docker
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          # Windows PowerShell 5.1 is what the Start menu shortcuts run, PowerShell 7 what
+          # people may use by hand. The stub writes to stderr like Docker Desktop does; the
+          # test checks every docker call and exit code, and fails if docker is not the stub.
+          foreach ($shell in "powershell", "pwsh") {
+            pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\windows\test-ymerctl.ps1 -Script bundle\ymerctl.ps1 -Shell $shell
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - name: Build the installer
         shell: pwsh
         run: |
