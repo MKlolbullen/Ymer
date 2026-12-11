@@ -1,0 +1,313 @@
+{
+  "companies": [
+    {
+      "company_id": "CMP-001",
+      "name": "NordicFin AB",
+      "industry": "FinTech",
+      "size": "Enterprise",
+      "website": "https://nordicfin.test",
+      "account_owner": "Devon Brooks",
+      "open_pipeline_value": 45000,
+      "weighted_open_pipeline": 22500.0,
+      "won_arr": 120000
+    },
+    {
+      "company_id": "CMP-002",
+      "name": "CloudMesh Systems",
+      "industry": "Cloud Infrastructure",
+      "size": "Mid-Market",
+      "website": "https://cloudmesh.test",
+      "account_owner": "Liam O'Connor",
+      "open_pipeline_value": 64000,
+      "weighted_open_pipeline": 51200.0,
+      "won_arr": 0
+    },
+    {
+      "company_id": "CMP-003",
+      "name": "Valkyrie Logistics",
+      "industry": "Supply Chain",
+      "size": "Enterprise",
+      "website": "https://valkyrie.test",
+      "account_owner": "Devon Brooks",
+      "open_pipeline_value": 95000,
+      "weighted_open_pipeline": 28500.0,
+      "won_arr": 0
+    },
+    {
+      "company_id": "CMP-004",
+      "name": "Krona Health",
+      "industry": "HealthTech",
+      "size": "Mid-Market",
+      "website": "https://kronahealth.test",
+      "account_owner": "Liam O'Connor",
+      "open_pipeline_value": 38000,
+      "weighted_open_pipeline": 19000.0,
+      "won_arr": 0
+    },
+    {
+      "company_id": "CMP-005",
+      "name": "Fjord Robotics",
+      "industry": "Manufacturing",
+      "size": "SMB",
+      "website": "https://fjordrobotics.test",
+      "account_owner": "Sara Lind",
+      "open_pipeline_value": 15000,
+      "weighted_open_pipeline": 1500.0,
+      "won_arr": 0
+    },
+    {
+      "company_id": "CMP-006",
+      "name": "Boreal Media",
+      "industry": "SaaS / Media",
+      "size": "SMB",
+      "website": "https://borealmedia.test",
+      "account_owner": "Sara Lind",
+      "open_pipeline_value": 0,
+      "weighted_open_pipeline": 0,
+      "won_arr": 24000
+    }
+  ],
+  "contacts": [
+    {
+      "contact_id": "CNT-001",
+      "full_name": "Henrik Ek",
+      "email": "henrik.ek@nordicfin.test",
+      "role": "CISO",
+      "company_id": "CMP-001",
+      "lead_source": "Referral",
+      "status": "Champion"
+    },
+    {
+      "contact_id": "CNT-002",
+      "full_name": "Maja Sjöberg",
+      "email": "maja.sjoberg@nordicfin.test",
+      "role": "VP Engineering",
+      "company_id": "CMP-001",
+      "lead_source": "Inbound",
+      "status": "Engaged"
+    },
+    {
+      "contact_id": "CNT-003",
+      "full_name": "David Chen",
+      "email": "d.chen@cloudmesh.test",
+      "role": "CTO",
+      "company_id": "CMP-002",
+      "lead_source": "Inbound",
+      "status": "Champion"
+    },
+    {
+      "contact_id": "CNT-004",
+      "full_name": "Karin Holm",
+      "email": "karin.holm@valkyrie.test",
+      "role": "Head of IT",
+      "company_id": "CMP-003",
+      "lead_source": "Outbound",
+      "status": "Engaged"
+    },
+    {
+      "contact_id": "CNT-005",
+      "full_name": "Amir Al-Mansoor",
+      "email": "amir@kronahealth.test",
+      "role": "Director of Ops",
+      "company_id": "CMP-004",
+      "lead_source": "Inbound",
+      "status": "Engaged"
+    },
+    {
+      "contact_id": "CNT-006",
+      "full_name": "Jonas Berg",
+      "email": "jonas@fjordrobotics.test",
+      "role": "Founder",
+      "company_id": "CMP-005",
+      "lead_source": "Outbound",
+      "status": "Cold"
+    },
+    {
+      "contact_id": "CNT-007",
+      "full_name": "Clara Nyström",
+      "email": "clara@borealmedia.test",
+      "role": "Operations Lead",
+      "company_id": "CMP-006",
+      "lead_source": "Referral",
+      "status": "Champion"
+    }
+  ],
+  "deals_and_leads": [
+    {
+      "deal_id": "DL-001",
+      "deal_name": "NordicFin Enterprise Platform License",
+      "company_id": "CMP-001",
+      "contact_id": "CNT-001",
+      "stage": "Closed Won",
+      "deal_value": 120000,
+      "win_probability_pct": 100,
+      "expected_close_date": "2026-11-15",
+      "proposal_pdf": "s3://ymer-crm/proposals/DL-001_nordicfin.pdf",
+      "weighted_value": 120000.0,
+      "last_touch_date": "2026-11-15"
+    },
+    {
+      "deal_id": "DL-002",
+      "deal_name": "NordicFin AI Module Add-On",
+      "company_id": "CMP-001",
+      "contact_id": "CNT-002",
+      "stage": "Proposal",
+      "deal_value": 45000,
+      "win_probability_pct": 50,
+      "expected_close_date": "2026-12-20",
+      "proposal_pdf": "s3://ymer-crm/proposals/DL-002_nordicfin_ai.pdf",
+      "weighted_value": 22500.0,
+      "last_touch_date": "2026-12-04"
+    },
+    {
+      "deal_id": "DL-003",
+      "deal_name": "CloudMesh Team Rollout (50 Seats)",
+      "company_id": "CMP-002",
+      "contact_id": "CNT-003",
+      "stage": "Negotiation",
+      "deal_value": 64000,
+      "win_probability_pct": 80,
+      "expected_close_date": "2026-12-18",
+      "proposal_pdf": "s3://ymer-crm/proposals/DL-003_cloudmesh.pdf",
+      "weighted_value": 51200.0,
+      "last_touch_date": "2026-12-09"
+    },
+    {
+      "deal_id": "DL-004",
+      "deal_name": "Valkyrie Global Ops Workspace",
+      "company_id": "CMP-003",
+      "contact_id": "CNT-004",
+      "stage": "Qualified",
+      "deal_value": 95000,
+      "win_probability_pct": 30,
+      "expected_close_date": "2027-01-30",
+      "proposal_pdf": null,
+      "weighted_value": 28500.0,
+      "last_touch_date": "2026-12-02"
+    },
+    {
+      "deal_id": "DL-005",
+      "deal_name": "Krona Health Compliance Hub",
+      "company_id": "CMP-004",
+      "contact_id": "CNT-005",
+      "stage": "Proposal",
+      "deal_value": 38000,
+      "win_probability_pct": 50,
+      "expected_close_date": "2027-01-15",
+      "proposal_pdf": "s3://ymer-crm/proposals/DL-005_krona.pdf",
+      "weighted_value": 19000.0,
+      "last_touch_date": "2026-12-08"
+    },
+    {
+      "deal_id": "DL-006",
+      "deal_name": "Fjord Robotics Starter Pack",
+      "company_id": "CMP-005",
+      "contact_id": "CNT-006",
+      "stage": "New",
+      "deal_value": 15000,
+      "win_probability_pct": 10,
+      "expected_close_date": "2027-02-10",
+      "proposal_pdf": null,
+      "weighted_value": 1500.0,
+      "last_touch_date": "2026-12-10"
+    },
+    {
+      "deal_id": "DL-007",
+      "deal_name": "Boreal Media Annual Subscription",
+      "company_id": "CMP-006",
+      "contact_id": "CNT-007",
+      "stage": "Closed Won",
+      "deal_value": 24000,
+      "win_probability_pct": 100,
+      "expected_close_date": "2026-11-28",
+      "proposal_pdf": "s3://ymer-crm/proposals/DL-007_boreal.pdf",
+      "weighted_value": 24000.0,
+      "last_touch_date": "2026-11-28"
+    },
+    {
+      "deal_id": "DL-008",
+      "deal_name": "CloudMesh Legacy Migration Services",
+      "company_id": "CMP-002",
+      "contact_id": "CNT-003",
+      "stage": "Closed Lost",
+      "deal_value": 20000,
+      "win_probability_pct": 0,
+      "expected_close_date": "2026-11-10",
+      "proposal_pdf": null,
+      "weighted_value": 0.0,
+      "last_touch_date": null
+    }
+  ],
+  "activities_and_calls": [
+    {
+      "activity_id": "ACT-001",
+      "subject": "Signed MSA & Kickoff Call",
+      "deal_id": "DL-001",
+      "contact_id": "CNT-001",
+      "type": "Call",
+      "date": "2026-11-15",
+      "outcome": "Completed",
+      "notes": "Contract countersigned."
+    },
+    {
+      "activity_id": "ACT-002",
+      "subject": "AI Module Architecture Demo",
+      "deal_id": "DL-002",
+      "contact_id": "CNT-002",
+      "type": "Demo",
+      "date": "2026-12-04",
+      "outcome": "Positive",
+      "notes": "Requested security whitepaper."
+    },
+    {
+      "activity_id": "ACT-003",
+      "subject": "Redline Review with Procurement",
+      "deal_id": "DL-003",
+      "contact_id": "CNT-003",
+      "type": "Call",
+      "date": "2026-12-09",
+      "outcome": "Positive",
+      "notes": "Pricing agreed; legal reviewing DPA."
+    },
+    {
+      "activity_id": "ACT-004",
+      "subject": "Discovery & BANT Qualification",
+      "deal_id": "DL-004",
+      "contact_id": "CNT-004",
+      "type": "Call",
+      "date": "2026-12-02",
+      "outcome": "Qualified",
+      "notes": "Budget approved for Q1 2027."
+    },
+    {
+      "activity_id": "ACT-005",
+      "subject": "Sent Proposal & Pricing Deck",
+      "deal_id": "DL-005",
+      "contact_id": "CNT-005",
+      "type": "Email",
+      "date": "2026-12-08",
+      "outcome": "Sent",
+      "notes": "Follow up scheduled for Dec 14."
+    },
+    {
+      "activity_id": "ACT-006",
+      "subject": "Initial Outbound Intro",
+      "deal_id": "DL-006",
+      "contact_id": "CNT-006",
+      "type": "Email",
+      "date": "2026-12-10",
+      "outcome": "No Reply",
+      "notes": "Queued for sequence step 2."
+    },
+    {
+      "activity_id": "ACT-007",
+      "subject": "Final Contract Countersign",
+      "deal_id": "DL-007",
+      "contact_id": "CNT-007",
+      "type": "Email",
+      "date": "2026-11-28",
+      "outcome": "Completed",
+      "notes": "Annual invoice issued."
+    }
+  ]
+}

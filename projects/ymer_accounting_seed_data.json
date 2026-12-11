@@ -1,0 +1,270 @@
+{
+  "chart_of_accounts": [
+    {
+      "account_code": "1010",
+      "account_name": "Operating Cash",
+      "category": "Asset",
+      "total_debits": 25000.0,
+      "total_credits": 1500.0,
+      "net_balance": 23500.0
+    },
+    {
+      "account_code": "1200",
+      "account_name": "Accounts Receivable",
+      "category": "Asset",
+      "total_debits": 10000.0,
+      "total_credits": 0.0,
+      "net_balance": 10000.0
+    },
+    {
+      "account_code": "2010",
+      "account_name": "Accounts Payable",
+      "category": "Liability",
+      "total_debits": 0.0,
+      "total_credits": 1000.0,
+      "net_balance": 1000.0
+    },
+    {
+      "account_code": "2200",
+      "account_name": "VAT Payable",
+      "category": "Liability",
+      "total_debits": 500.0,
+      "total_credits": 7000.0,
+      "net_balance": 6500.0
+    },
+    {
+      "account_code": "4000",
+      "account_name": "SaaS & Consulting Revenue",
+      "category": "Revenue",
+      "total_debits": 0.0,
+      "total_credits": 28000.0,
+      "net_balance": 28000.0
+    },
+    {
+      "account_code": "6100",
+      "account_name": "Cloud & Software Subscriptions",
+      "category": "Expense",
+      "total_debits": 2000.0,
+      "total_credits": 0.0,
+      "net_balance": 2000.0
+    },
+    {
+      "account_code": "6200",
+      "account_name": "Office & Operations",
+      "category": "Expense",
+      "total_debits": 0,
+      "total_credits": 0,
+      "net_balance": 0
+    }
+  ],
+  "transactions_journal": [
+    {
+      "entry_id": "JRN-001",
+      "date": "2026-11-10",
+      "description": "Payment received INV-2026-101 (NordicFin)",
+      "account_code": "1010",
+      "debit": 25000.0,
+      "credit": 0.0,
+      "linked_doc_id": "INV-2026-101",
+      "reconciled": true
+    },
+    {
+      "entry_id": "JRN-002",
+      "date": "2026-11-10",
+      "description": "Revenue recognized INV-2026-101",
+      "account_code": "4000",
+      "debit": 0.0,
+      "credit": 20000.0,
+      "linked_doc_id": "INV-2026-101",
+      "reconciled": true
+    },
+    {
+      "entry_id": "JRN-003",
+      "date": "2026-11-10",
+      "description": "Output VAT INV-2026-101",
+      "account_code": "2200",
+      "debit": 0.0,
+      "credit": 5000.0,
+      "linked_doc_id": "INV-2026-101",
+      "reconciled": true
+    },
+    {
+      "entry_id": "JRN-004",
+      "date": "2026-11-01",
+      "description": "A/R booked INV-2026-102 (Boreal Media)",
+      "account_code": "1200",
+      "debit": 10000.0,
+      "credit": 0.0,
+      "linked_doc_id": "INV-2026-102",
+      "reconciled": false
+    },
+    {
+      "entry_id": "JRN-005",
+      "date": "2026-11-01",
+      "description": "Revenue booked INV-2026-102",
+      "account_code": "4000",
+      "debit": 0.0,
+      "credit": 8000.0,
+      "linked_doc_id": "INV-2026-102",
+      "reconciled": false
+    },
+    {
+      "entry_id": "JRN-006",
+      "date": "2026-11-01",
+      "description": "Output VAT INV-2026-102",
+      "account_code": "2200",
+      "debit": 0.0,
+      "credit": 2000.0,
+      "linked_doc_id": "INV-2026-102",
+      "reconciled": false
+    },
+    {
+      "entry_id": "JRN-007",
+      "date": "2026-11-14",
+      "description": "Cloud hosting expense BILL-2026-201 (Hetzner)",
+      "account_code": "6100",
+      "debit": 1200.0,
+      "credit": 0.0,
+      "linked_doc_id": "BILL-2026-201",
+      "reconciled": true
+    },
+    {
+      "entry_id": "JRN-008",
+      "date": "2026-11-14",
+      "description": "Input VAT offset BILL-2026-201",
+      "account_code": "2200",
+      "debit": 300.0,
+      "credit": 0.0,
+      "linked_doc_id": "BILL-2026-201",
+      "reconciled": true
+    },
+    {
+      "entry_id": "JRN-009",
+      "date": "2026-11-14",
+      "description": "Cash outflow BILL-2026-201",
+      "account_code": "1010",
+      "debit": 0.0,
+      "credit": 1500.0,
+      "linked_doc_id": "BILL-2026-201",
+      "reconciled": true
+    },
+    {
+      "entry_id": "JRN-010",
+      "date": "2026-11-15",
+      "description": "Software expense BILL-2026-202 (GitHub)",
+      "account_code": "6100",
+      "debit": 800.0,
+      "credit": 0.0,
+      "linked_doc_id": "BILL-2026-202",
+      "reconciled": false
+    },
+    {
+      "entry_id": "JRN-011",
+      "date": "2026-11-15",
+      "description": "Input VAT offset BILL-2026-202",
+      "account_code": "2200",
+      "debit": 200.0,
+      "credit": 0.0,
+      "linked_doc_id": "BILL-2026-202",
+      "reconciled": false
+    },
+    {
+      "entry_id": "JRN-012",
+      "date": "2026-11-15",
+      "description": "A/P booked BILL-2026-202",
+      "account_code": "2010",
+      "debit": 0.0,
+      "credit": 1000.0,
+      "linked_doc_id": "BILL-2026-202",
+      "reconciled": false
+    }
+  ],
+  "invoices_ar": [
+    {
+      "invoice_id": "INV-2026-101",
+      "client": "NordicFin AB",
+      "issue_date": "2026-10-15",
+      "due_date": "2026-11-14",
+      "subtotal": 20000.0,
+      "vat_pct": 25.0,
+      "vat_amount": 5000.0,
+      "total": 25000.0,
+      "status": "Paid",
+      "pdf_s3": "s3://ymer-acct/ar/INV-2026-101.pdf"
+    },
+    {
+      "invoice_id": "INV-2026-102",
+      "client": "Boreal Media",
+      "issue_date": "2026-11-01",
+      "due_date": "2026-12-01",
+      "subtotal": 8000.0,
+      "vat_pct": 25.0,
+      "vat_amount": 2000.0,
+      "total": 10000.0,
+      "status": "Overdue",
+      "pdf_s3": "s3://ymer-acct/ar/INV-2026-102.pdf"
+    },
+    {
+      "invoice_id": "INV-2026-103",
+      "client": "CloudMesh Systems",
+      "issue_date": "2026-11-25",
+      "due_date": "2026-12-25",
+      "subtotal": 12000.0,
+      "vat_pct": 25.0,
+      "vat_amount": 3000.0,
+      "total": 15000.0,
+      "status": "Sent",
+      "pdf_s3": "s3://ymer-acct/ar/INV-2026-103.pdf"
+    },
+    {
+      "invoice_id": "INV-2026-104",
+      "client": "Valkyrie Logistics",
+      "issue_date": "2026-12-10",
+      "due_date": "2027-01-09",
+      "subtotal": 16000.0,
+      "vat_pct": 25.0,
+      "vat_amount": 4000.0,
+      "total": 20000.0,
+      "status": "Draft",
+      "pdf_s3": null
+    }
+  ],
+  "expenses_ap": [
+    {
+      "bill_id": "BILL-2026-201",
+      "vendor": "Hetzner Cloud",
+      "account_code": "6100",
+      "bill_date": "2026-11-02",
+      "due_date": "2026-11-16",
+      "net_amount": 1200.0,
+      "vat_amount": 300.0,
+      "total": 1500.0,
+      "approval_status": "Paid",
+      "receipt_s3": "s3://ymer-acct/ap/BILL-2026-201.pdf"
+    },
+    {
+      "bill_id": "BILL-2026-202",
+      "vendor": "GitHub Enterprise",
+      "account_code": "6100",
+      "bill_date": "2026-11-15",
+      "due_date": "2026-12-15",
+      "net_amount": 800.0,
+      "vat_amount": 200.0,
+      "total": 1000.0,
+      "approval_status": "Approved",
+      "receipt_s3": "s3://ymer-acct/ap/BILL-2026-202.pdf"
+    },
+    {
+      "bill_id": "BILL-2026-203",
+      "vendor": "Solna CoWorking AB",
+      "account_code": "6200",
+      "bill_date": "2026-12-01",
+      "due_date": "2026-12-31",
+      "net_amount": 2400.0,
+      "vat_amount": 600.0,
+      "total": 3000.0,
+      "approval_status": "Pending",
+      "receipt_s3": "s3://ymer-acct/ap/BILL-2026-203.pdf"
+    }
+  ]
+}
