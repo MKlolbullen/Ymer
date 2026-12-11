@@ -1,9 +1,19 @@
 # Manage a Ymer server bundle (Docker Compose) on Windows. Run: .\ymerctl.ps1 help
 # No param() block on purpose: with one, PowerShell takes -v, -d or -c for itself (as
-# -Verbose, -Debug or -Command), so "compose down -v" would keep the volumes. Plain $args
-# passes everything after the command on to docker compose as typed.
-$Command = if ($args.Count) { "$($args[0])" } else { "help" }
-$Rest = @($args | Select-Object -Skip 1)
+# -Verbose, -Debug or -Command), so "compose down -v" would keep the volumes. With plain
+# $args, flags such as -v and -d reach docker compose as typed. One limit stays: PowerShell
+# cuts an argument that starts with a dash at its first colon before the script sees it
+# (-p8080:80 arrives as "-p8080:" and "80", or as "-p8080" and "80" with -File), so a
+# value with a colon has to be its own argument: -p 8080:80. The arguments are copied as
+# plain text because PowerShell 7.4 otherwise drops such a cut flag on the way to docker.
+$Words = @($args | ForEach-Object { "$_" })
+# "menu" before a command is how the Stop and Update shortcuts run it. Their window closes
+# when the script ends, so after an error it waits for Enter, as "launch" does.
+$Pause = $Words.Count -gt 0 -and $Words[0] -eq "menu"
+if ($Pause) { $Words = @($Words | Select-Object -Skip 1) }
+$Command = if ($Words.Count) { $Words[0] } else { "help" }
+$Rest = @($Words | Select-Object -Skip 1)
+if ($Command -eq "launch") { $Pause = $true }
 $ErrorActionPreference = "Stop"
 
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -26,6 +36,7 @@ Usage: ymerctl.ps1 <command>
   launch    Start Ymer, then open it (what the Start menu shortcut runs)
   url       Print the address Ymer is served on
   compose   Run docker compose for this bundle: ymerctl.ps1 compose ps --all
+            (a value with a colon goes in its own argument: -p 8080:80, not -p8080:80)
   help      Show this help
 
 backup, backups, restore, check and https are only in the Linux ymerctl.
@@ -36,7 +47,7 @@ Settings: $EnvFile
 
 function Fail([string] $Message) {
   Write-Host "ymerctl: $Message" -ForegroundColor Red
-  if ($Command -eq "launch") { Read-Host "Press Enter to close" }
+  if ($Pause) { Read-Host "Press Enter to close" }
   exit 1
 }
 
@@ -143,7 +154,7 @@ switch ($Command) {
   "compose" { Test-Docker; Invoke-Compose @Rest }
   { $_ -in "help", "-h", "--help", "/?" } { Show-Usage }
   { $_ -in "backup", "backups", "restore", "check", "https" } {
-    Write-Host "ymerctl: '$Command' is only in the Linux ymerctl; on Windows, use that from WSL (see README.md)." -ForegroundColor Red
+    Write-Host "ymerctl: '$Command' is only in the Linux ymerctl; ymerctl.ps1 on Windows does not have it." -ForegroundColor Red
     exit 2
   }
   default {

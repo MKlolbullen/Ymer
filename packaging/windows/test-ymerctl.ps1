@@ -90,6 +90,7 @@ $env:DOCKER_STUB_LOG = $Log
 $Compose = "compose --project-directory $Bundle -f $(Join-Path $Bundle 'compose.yaml') --env-file $EnvFile"
 $Failures = New-Object System.Collections.Generic.List[string]
 $Checked = 0
+$Passed = New-Object System.Collections.Generic.List[string]
 
 # PowerShell 7 puts its own module folders first in PSModulePath and takes them out again
 # only when its call operator starts powershell.exe, not in Start-Process. With them
@@ -147,7 +148,8 @@ function Read-DockerLog {
 }
 
 function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
-    [string] $Output = "", [int] $InfoExit = 0, [int] $ComposeExit = 0, [switch] $Captured) {
+    [string] $Output = "", [string] $Absent = "", [int] $InfoExit = 0, [int] $ComposeExit = 0,
+    [switch] $Captured) {
   $r = Invoke-Ymerctl $Arguments -InfoExit $InfoExit -ComposeExit $ComposeExit -Captured:$Captured
   $problems = @()
   if ($r.Code -ne $Code) { $problems += "exit code $($r.Code), expected $Code" }
@@ -164,11 +166,13 @@ function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
     $problems += "docker calls:`n    " + ($got -join "`n    ") + "`n  expected:`n    " + ($Calls -join "`n    ")
   }
   if ($Output -and $r.Output -notmatch $Output) { $problems += "output does not match '$Output'" }
+  if ($Absent -and $r.Output -match $Absent) { $problems += "output matches '$Absent'" }
   if ($problems) {
     $Failures.Add("$Name`n  " + ($problems -join "`n  ") + "`n  output:`n$($r.Output)")
     Write-Host "FAIL $Name" -ForegroundColor Red
   } else {
     Write-Host "ok   $Name"
+    if ($Code -eq 0 -and -not $InfoExit -and -not $ComposeExit) { $Passed.Add($Arguments -join " ") }
   }
   $script:Checked++
 }
@@ -196,6 +200,13 @@ try {
   Test-Case "compose up -d web" @("compose", "up", "-d", "web") 0 @("info", "$Compose up -d web")
   Test-Case "compose exec -T api sh -c true" @("compose", "exec", "-T", "api", "sh", "-c", "true") 0 `
     @("info", "$Compose exec -T api sh -c true")
+  # A value with a colon passes as typed when it is its own argument. Glued to its flag
+  # and typed in a session, PowerShell cuts it in two; both parts must still reach docker
+  # (PowerShell 7.4 dropped the flag when the arguments were handed on as they came).
+  Test-Case "compose run -p 8080:80 web" @("compose", "run", "-p", "8080:80", "web") 0 `
+    @("info", "$Compose run -p 8080:80 web")
+  Test-Case "compose run -p8080:80 web, typed in a session" @("compose", "run", "-p8080:80", "web") 0 `
+    @("info", "$Compose run -p8080: 80 web") -Captured
   Test-Case "launch" @("launch") 0 ($up + $Opened)
   Test-Case "url" @("url") 0 @() -Output ([regex]::Escape($OpenUrl))
   Test-Case "help" @("help") 0 @() -Output "Usage"
@@ -205,17 +216,38 @@ try {
     -Output "docker compose ps --all failed"
   foreach ($command in "start", "stop", "status", "update") {
     Test-Case "$command, Docker not running" @($command) 1 @("info") -InfoExit 1 `
-      -Output "Docker Desktop is not running"
+      -Output "Docker Desktop is not running" -Absent "Press Enter"
   }
   # On Windows both shells write the Read-Host prompt to the console itself, never to
   # redirected output, so the prompt can only be checked elsewhere.
   $prompt = if ($OnWindows) { "" } else { "(.|\n)*Press Enter to close" }
   Test-Case "launch, Docker not running" @("launch") 1 @("info") -InfoExit 1 `
     -Output "Docker Desktop is not running$prompt"
-  foreach ($command in "backup", "restore", "check", "https") {
+  # The Stop and Update shortcuts: the same commands, and the same wait after an error.
+  Test-Case "menu stop" @("menu", "stop") 0 @("info", "$Compose stop") -Absent "Press Enter"
+  Test-Case "menu update" @("menu", "update") 0 (@("info", "$Compose pull") + $up) -Absent "Press Enter"
+  Test-Case "menu stop, Docker not running" @("menu", "stop") 1 @("info") -InfoExit 1 `
+    -Output "Docker Desktop is not running$prompt"
+  Test-Case "menu update, compose fails" @("menu", "update") 1 @("info", "$Compose pull") -ComposeExit 1 `
+    -Output "docker compose pull failed$prompt"
+  foreach ($command in "backup", "backups", "restore", "check", "https") {
     Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
   }
   Test-Case "unknown command" @("frobnicate") 2 @() -Output "Unknown command(.|\n)*Usage"
+
+  # The installer's shortcuts and steps must run commands that passed above ("launch" is
+  # looked for to know the pattern still finds them).
+  $installer = Get-Content (Join-Path $PSScriptRoot "ymer.iss") -Raw
+  $used = @([regex]::Matches($installer, 'ymerctl\.ps1"" ([^"]+)"') | ForEach-Object { $_.Groups[1].Value } |
+    Sort-Object -Unique)
+  $untested = @($used | Where-Object { $_ -notin $Passed })
+  if ("launch" -notin $used -or $untested) {
+    $Failures.Add("ymer.iss runs: $($used -join ', ')`n  not among the passed cases: $($untested -join ', ')")
+    Write-Host "FAIL ymer.iss commands" -ForegroundColor Red
+  } else {
+    Write-Host "ok   ymer.iss commands ($($used -join ', '))"
+  }
+  $Checked++
 
   # Without docker on PATH. Nothing else stays on PATH either: GitHub's Windows runners
   # have a docker.exe in System32, and both shells start by full path without it.
@@ -233,5 +265,5 @@ if ($Failures.Count) {
   Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
   exit 1
 }
-if ($Checked -lt 26) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 34) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"
