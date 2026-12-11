@@ -629,6 +629,8 @@ class Engine:
         self.scope = scope
         self.session: Session = scope.session
         self._props: dict[uuid.UUID, list[DatabaseProperty]] = {}
+        self._by_id: dict[uuid.UUID, dict[uuid.UUID, DatabaseProperty]] = {}
+        self._by_name: dict[uuid.UUID, tuple[dict[str, DatabaseProperty], ...]] = {}
         self._rows: dict[uuid.UUID, list[DatabaseRow]] = {}
         self._links: dict[uuid.UUID, dict[uuid.UUID, list[uuid.UUID]]] = {}
         self._columns: dict[uuid.UUID, dict[uuid.UUID, Any]] = {}
@@ -653,13 +655,33 @@ class Engine:
 
     def use_props(self, database_id: uuid.UUID, props: list[DatabaseProperty]) -> None:
         self._props[database_id] = props
+        self._by_id.pop(database_id, None)
+        self._by_name.pop(database_id, None)
 
     def prop(self, database_id: uuid.UUID | None, prop_id: Any) -> DatabaseProperty | None:
         try:
             wanted = uuid.UUID(str(prop_id))
         except ValueError:
             return None
-        return next((p for p in self.props(database_id) if p.id == wanted), None)
+        if database_id is None:
+            return None
+        # Found by id and by name (below) without reading through the properties each
+        # time: every rollup and formula looks some up, and a database can have
+        # thousands of them.
+        if database_id not in self._by_id:
+            self._by_id[database_id] = {p.id: p for p in self.props(database_id)}
+        return self._by_id[database_id].get(wanted)
+
+    def prop_named(self, database_id: uuid.UUID, name: str) -> DatabaseProperty | None:
+        """The property a formula means by ``name``: that name, or else whatever the case."""
+        if database_id not in self._by_name:
+            props = self.props(database_id)
+            self._by_name[database_id] = (
+                {p.name: p for p in props},
+                {p.name.lower(): p for p in props},
+            )
+        by_name, by_lower = self._by_name[database_id]
+        return by_name.get(name) or by_lower.get(name.lower())
 
     def rows(self, database_id: uuid.UUID) -> list[DatabaseRow]:
         if database_id not in self._rows:
@@ -988,12 +1010,9 @@ class Engine:
             tree = compile_formula(str(prop.config.get("expression") or ""))
         except FormulaError:
             return {row.id: None for row in rows}
-        props = self.props(prop.database_id)
-        by_name = {p.name: p for p in props}
-        by_lower = {p.name.lower(): p for p in props}
         columns: dict[str, dict[uuid.UUID, Any]] = {}
         for name in references(tree):
-            ref = by_name.get(name) or by_lower.get(name.lower())
+            ref = self.prop_named(prop.database_id, name)
             columns[name] = self.plain_column(ref) if ref is not None else {}
         out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:

@@ -16,6 +16,7 @@ from tests.test_databases import (  # noqa: F401
     rows,
     schema,
     team,
+    title_id,
 )
 from ymer.databases import ITEM_SIZE, MAX_COMPUTED, ROLLUP_FUNCTIONS, computed_size, rollup
 from ymer.formulas import LIST_ITEM, STEP
@@ -540,6 +541,32 @@ def test_a_long_loop_of_formulas_comes_back_empty(client, team, db, monkeypatch)
     db.commit()
     (row,) = rows(client, team, team.tasks, who=team.viewer)
     assert [row["values"][prop] for prop in chain] == list(range(1, 31))
+
+
+def test_thousands_of_computed_properties_are_not_looked_up_one_by_one(client, team, db):
+    # Every formula listed all the properties of its database by name to find the ones
+    # it reads: with 3 000 formulas a read took three seconds, with 10 000 half a minute.
+    add_row(client, team, team.tasks)
+    tasks = db.get(Page, uuid.UUID(team.tasks))
+    for i in range(3000):
+        db.add(
+            DatabaseProperty(
+                workspace_id=tasks.workspace_id,
+                database_id=tasks.id,
+                name=f"N{i}",
+                type=PropertyType.FORMULA,
+                config={"expression": 'prop("name") + "!"'},
+                position=i + 1,
+            )
+        )
+    db.commit()
+    title = title_id(client, team, team.tasks)
+    started = time.process_time()
+    (row,) = rows(client, team, team.tasks, who=team.viewer)
+    took = time.process_time() - started
+    assert took < 1.5, took  # of this process's own time: a fifth of a second now
+    assert len(row["values"]) == 3001 and set(row["values"].values()) == {None, "!"}
+    assert row["values"][title] is None
 
 
 def test_rollups_filter_follow_two_relations_and_build_on_formulas(client, team, projects):
