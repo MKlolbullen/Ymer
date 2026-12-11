@@ -41,6 +41,9 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+# First in this table: an older uv then says which version it needs instead of failing
+# on the build constraints below, whose format it cannot read.
+required-version = ">=0.13.12"
 build-constraint-dependencies = [
   { requirement = "setuptools==84.2.1", hashes = ["sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"] },
 ]
