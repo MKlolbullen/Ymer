@@ -44,6 +44,8 @@ describe("payments", () => {
     // ISK is stored in hundredths, like the server does, though shown whole.
     expect(money(10000, "isk")).toMatch(/100/);
     expect(money(10000, "isk")).not.toMatch(/10,?000/);
+    // A fraction the server accepted is shown, not rounded away.
+    expect(money(10050, "isk")).toMatch(/100[.,]50/);
   });
 
   it("names payment events from the reader's side", () => {

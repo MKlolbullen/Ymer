@@ -81,11 +81,14 @@ const ZERO_DECIMAL = new Set([
 /** A whole amount in a currency's smallest unit (as the server stores it), shown the reader's way. */
 export function money(amount: number, currency: string): string {
   const code = currency.toUpperCase();
-  const value = amount / (ZERO_DECIMAL.has(currency.toLowerCase()) ? 1 : 100);
+  const digits = ZERO_DECIMAL.has(currency.toLowerCase()) ? 0 : 2;
+  const value = amount / 10 ** digits;
+  // Keep the server's precision: Intl shows ISK without decimals, and would round 100.50.
+  const exact = Number.isInteger(value) ? {} : { minimumFractionDigits: digits, maximumFractionDigits: digits };
   try {
-    return new Intl.NumberFormat(undefined, { style: "currency", currency: code }).format(value);
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: code, ...exact }).format(value);
   } catch {
-    return `${value.toFixed(2)} ${code}`;
+    return `${value.toFixed(digits)} ${code}`;
   }
 }
 

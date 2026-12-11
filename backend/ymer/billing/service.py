@@ -14,7 +14,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.orm import Session
 
 from ymer import audit, mail
@@ -187,7 +187,10 @@ def start_checkout(
 
     The request row stays locked until the caller commits, so two clicks at once share
     one checkout instead of opening two that could both be paid."""
-    session.refresh(request, with_for_update=True)
+    try:
+        session.refresh(request, with_for_update=True)
+    except InvalidRequestError as exc:  # deleted with its factory while we waited
+        raise BillingError("This payment is not open.") from exc
     if request.status != PaymentStatus.OPEN.value:
         raise BillingError("This payment is not open.")
     if (
@@ -719,7 +722,22 @@ def running_subscriptions(
     session: Session, *, page_ids=None, workspace_id: uuid.UUID | None = None
 ) -> int:
     """Subscriptions that will bill customers of these factories (pages, or a whole
-    workspace) again. Deleting them would lose the only handle to stop them."""
+    workspace) again. Deleting them would lose the only handle to stop them.
+
+    Locks the scope's recurring requests first: a checkout being opened right now holds
+    its request's lock (``start_checkout``), so this waits for it and then counts the
+    page it opened, and a checkout asked for after this sees the request gone."""
+    lock = (
+        select(PaymentRequest.id)
+        .join(CustomerProject, CustomerProject.id == PaymentRequest.customer_id)
+        .where(PaymentRequest.kind == PaymentKind.RECURRING.value)
+        .with_for_update(of=PaymentRequest)
+    )
+    if page_ids is not None:
+        lock = lock.where(CustomerProject.factory_id.in_(list(page_ids)))
+    if workspace_id is not None:
+        lock = lock.where(PaymentRequest.workspace_id == workspace_id)
+    session.execute(lock).all()
     query = (
         select(func.count())
         .select_from(PaymentRequest)

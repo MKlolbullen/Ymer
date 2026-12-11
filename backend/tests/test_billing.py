@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qsl
 
 import pytest
+from sqlalchemy import event
 
 from tests.factories import make_user, make_workspace
 from ymer import billing, mail
@@ -934,7 +935,21 @@ def test_a_running_subscription_keeps_its_factory_from_being_deleted(client, sho
     page = shop.factory.replace("/factories/", "/pages/")
     # A subscription checkout is open: paying it could start a subscription any moment.
     client.post(f"{shop.portal}/payments/{made['id']}/checkout")
-    assert client.delete(page, headers=shop.owner.headers).status_code == 409
+    statements = []
+    engine = db_session.get_bind().engine
+
+    def seen(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", seen)
+    try:
+        assert client.delete(page, headers=shop.owner.headers).status_code == 409
+        assert client.delete(shop.base, headers=shop.owner.headers).status_code == 409
+    finally:
+        event.remove(engine, "before_cursor_execute", seen)
+    # Both checks lock the requests first, so a checkout being opened is waited for.
+    locks = [s for s in statements if "payment_requests" in s and "FOR UPDATE" in s]
+    assert len(locks) >= 2
     _stripe(client, "invoice.paid", invoice, "evt_b")
     resp = client.delete(page, headers=shop.owner.headers)
     assert resp.status_code == 409 and "subscription" in resp.get_json()["message"]
