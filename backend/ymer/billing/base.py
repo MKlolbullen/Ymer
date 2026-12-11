@@ -109,7 +109,9 @@ class PaymentProvider(Protocol):
 # --- money ---------------------------------------------------------------------------------
 
 # Currencies whose smallest unit is the whole unit (Stripe's list; Paddle agrees on the
-# ones it supports). Three-decimal currencies are not offered.
+# ones it supports). Three-decimal currencies are not offered. Stripe names UGX both
+# here and, like ISK, among its special cases (amounts in hundredths); it stays as this
+# list has it until a test-mode charge settles which one holds.
 ZERO_DECIMAL = frozenset(
     [
         "bif",
@@ -131,6 +133,10 @@ ZERO_DECIMAL = frozenset(
     ]
 )
 THREE_DECIMAL = frozenset(["bhd", "jod", "kwd", "omr", "tnd"])
+# Counted in hundredths like most currencies, but charged in whole units only (Stripe:
+# "represent it as a two-decimal value, where the decimal amount is always 00"). Paddle
+# does not offer it.
+WHOLE_ONLY = frozenset(["isk"])
 # Stripe's ceiling for one charge, in the smallest unit.
 MAX_AMOUNT = 99_999_999
 
@@ -169,11 +175,12 @@ def parse_amount(text: str, currency: str) -> int:
     if value > Decimal(MAX_AMOUNT).scaleb(-places):
         raise ValueError("The amount is too large for one payment.")
     # The fraction check on the exact digits, so no rounding hides a fractional cent.
+    fraction = 0 if currency in WHOLE_ONLY else places
     _sign, digits, exponent = value.as_tuple()
     trailing = len(digits) - len("".join(map(str, digits)).rstrip("0"))
-    if isinstance(exponent, int) and exponent + min(trailing, -exponent) + places < 0:
+    if isinstance(exponent, int) and exponent + min(trailing, -exponent) + fraction < 0:
         raise ValueError(
-            "This currency has no fractions." if places == 0 else "Use at most 2 decimals."
+            "This currency has no fractions." if fraction == 0 else "Use at most 2 decimals."
         )
     minor_int = int(value.scaleb(places, context=Context(prec=40)))
     if minor_int <= 0:

@@ -175,5 +175,10 @@ Known limits:
 - Partial refunds are summed per payment. A one-time request turns `refunded` (and holds
   its step back again) only when every payment has been refunded in full; subscription
   refunds and partial refunds never restore a gate by themselves.
+- Amounts are kept in the currency's smallest unit as Stripe counts it. Icelandic krónur
+  are asked for whole (Stripe charges no fractions of ISK) and sent in hundredths.
+  Ugandan shillings are sent as whole units, as Stripe's zero-decimal list has them, but
+  Stripe's "special cases" table says UGX is sent in hundredths like ISK: try one
+  test-mode charge before asking a customer for UGX.
 - Prices are sent as one-off ("non-catalog") prices, so nothing has to be set up in either
   provider's product catalog. Coupons, trials and quantity changes are out of scope.

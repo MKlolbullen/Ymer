@@ -264,6 +264,9 @@ def _paddle(client, kind, obj, event_id, *, secret=PADDLE_WHSEC):
         ("1 250,50", "sek", 125050),
         ("1,250.00", "usd", 125000),
         ("5000", "jpy", 5000),
+        # Whole krónur, counted in hundredths as Stripe wants them.
+        ("5", "isk", 500),
+        ("1 250,00", "isk", 125000),
     ],
 )
 def test_amounts_are_read_as_people_write_them(text, currency, minor):
@@ -277,6 +280,8 @@ def test_amounts_are_read_as_people_write_them(text, currency, minor):
         ("-5", "usd"),
         ("1.234", "usd"),
         ("12.5", "jpy"),
+        ("100.50", "isk"),
+        ("0.5", "isk"),
         ("abc", "usd"),
         ("1", "kwd"),
         ("Infinity", "usd"),
@@ -432,6 +437,25 @@ def test_a_payment_request_reaches_the_customer(client, shop, outbox):
         {"title": " ", "amount": "10"},
     ):
         assert client.post(shop.payments, json=body, headers=shop.owner.headers).status_code == 400
+
+
+def test_icelandic_kronur_are_asked_for_whole_and_sent_in_hundredths(client, shop, api):
+    # Stripe charges no fractions of ISK: asking for one would only fail at checkout.
+    resp = client.post(
+        shop.payments,
+        json={"title": "Deposit", "amount": "100.50", "currency": "ISK"},
+        headers=shop.owner.headers,
+    )
+    assert resp.status_code == 400 and "no fractions" in resp.get_json()["message"]
+    assert db_session.query(PaymentRequest).count() == 0
+
+    made = _ask(client, shop, amount="100", currency="ISK")
+    assert made["amount"] == 10000 and made["amount_text"] == "100.00 ISK"
+    client.post(f"{shop.portal}/payments/{made['id']}/checkout")
+    (call,) = [c for c in api.calls if c.path == "/v1/checkout/sessions"]
+    # Stripe: "to charge 5 ISK, provide an amount value of 500".
+    assert call.body["line_items[0][price_data][unit_amount]"] == "10000"
+    assert call.body["line_items[0][price_data][currency]"] == "isk"
 
 
 def test_stripe_one_time_payment_end_to_end(client, shop, api, outbox):
