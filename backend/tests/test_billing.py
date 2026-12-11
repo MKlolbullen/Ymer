@@ -69,6 +69,10 @@ class FakeApi:
         self.calls: list[SimpleNamespace] = []
         # Set to "open" or "complete"/"completed" to make closing a checkout fail.
         self.refuse_close: str | None = None
+        # Stripe: the invoice a PaymentIntent paid, as GET /v1/invoice_payments tells it.
+        self.invoice_of: dict[str, str] = {}
+        # Set to an HTTP status to make that lookup fail.
+        self.refuse_lookup: int | None = None
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -115,6 +119,21 @@ class FakeApi:
             return 200, {"id": path.split("/")[4], "status": self.refuse_close or "expired"}
         if path == "/v1/billing_portal/sessions":
             return 200, {"url": "https://billing.stripe.com/p/session/test"}
+        if path.startswith("/v1/invoice_payments?") and method == "GET":
+            if self.refuse_lookup:
+                return self.refuse_lookup, {"error": {"message": "Not now."}}
+            intent = dict(parse_qsl(path.split("?", 1)[1])).get("payment[payment_intent]", "")
+            found = [
+                {
+                    "id": f"inpay_test_{n}",
+                    "object": "invoice_payment",
+                    "invoice": self.invoice_of[intent],
+                    "payment": {"type": "payment_intent", "payment_intent": intent},
+                    "status": "paid",
+                }
+                for _ in range(intent in self.invoice_of)
+            ]
+            return 200, {"object": "list", "url": "/v1/invoice_payments", "data": found}
         if path.startswith("/v1/subscriptions/"):
             return 200, {
                 "id": path.rsplit("/", 1)[1],
@@ -1186,3 +1205,132 @@ def test_another_customers_payment_cannot_be_waived(client, shop):
     )
     assert resp.status_code == 404
     assert db_session.get(PaymentRequest, made["id"]).gate == "delivery"
+
+
+# --- Stripe refunds of subscription payments, whose charge names no invoice -----------------------
+
+
+def _paid_subscription(client, shop):
+    """A Stripe subscription whose first payment Ymer recorded, under its invoice in_9."""
+    made, _sub, invoice = _stripe_subscription(client, shop)
+    session = {
+        "id": "cs_sub",
+        "mode": "subscription",
+        "payment_status": "paid",
+        "subscription": "sub_9",
+        "invoice": "in_9",
+        "customer": "cus_9",
+        "amount_total": 4900,
+        "currency": "usd",
+        "metadata": {"payment_request_id": made["id"]},
+    }
+    assert _stripe(client, "checkout.session.completed", session, "evt_cs").status_code == 200
+    assert _stripe(client, "invoice.paid", invoice, "evt_inv").status_code == 200
+    return made
+
+
+def _lookups(api):
+    return [c for c in api.calls if c.path.startswith("/v1/invoice_payments")]
+
+
+# Since API version 2025-03-31.basil a charge names its PaymentIntent but no invoice, and
+# a subscription's charge carries none of Ymer's metadata.
+SUBSCRIPTION_CHARGE = {
+    "id": "ch_9",
+    "payment_intent": "pi_9",
+    "amount": 4900,
+    "currency": "usd",
+    "metadata": {},
+}
+
+
+def test_a_refunded_subscription_payment_is_found_through_its_invoice(client, shop, api):
+    made = _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+
+    part = {**SUBSCRIPTION_CHARGE, "amount_refunded": 1900}
+    resp = _stripe(client, "charge.refunded", part, "evt_ref1")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
+    # Ymer asked Stripe which invoice that PaymentIntent paid.
+    (call,) = _lookups(api)
+    asked = dict(parse_qsl(call.path.split("?", 1)[1]))
+    assert call.method == "GET" and call.headers["Authorization"] == "Bearer sk_test_123"
+    assert asked["payment[type]"] == "payment_intent"
+    assert asked["payment[payment_intent]"] == "pi_9"
+    # The endpoint exists from this version on, whatever the account's default is.
+    assert call.headers["Stripe-Version"] == "2025-03-31.basil"
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.provider_payment_id == "in_9"
+    assert payment.refunded_amount == 1900 and payment.status == "succeeded"
+
+    full = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    assert _stripe(client, "charge.refunded", full, "evt_ref2").get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.refunded_amount == 4900 and payment.status == "refunded"
+    # One refunded payment does not end the subscription.
+    assert db_session.get(PaymentRequest, made["id"]).status == "active"
+    summary = client.get(f"{shop.base}/billing", headers=shop.owner.headers).get_json()
+    (usd,) = summary["totals"]
+    assert usd["received"] == 0 and usd["refunded"] == 4900
+
+    # A delivery sent again is answered before anything is asked.
+    assert _stripe(client, "charge.refunded", full, "evt_ref2").get_json()["outcome"] == (
+        "duplicate"
+    )
+    assert len(_lookups(api)) == 2
+
+
+def test_a_refund_that_names_its_payment_asks_stripe_nothing(client, shop, api):
+    _paid_subscription(client, shop)
+    # Older API versions: the charge names its invoice.
+    old = {**SUBSCRIPTION_CHARGE, "invoice": "in_9", "amount_refunded": 4900}
+    assert _stripe(client, "charge.refunded", old, "evt_ref1").get_json()["outcome"] == "applied"
+    # A one-time payment is recorded under its PaymentIntent.
+    once = _ask(client, shop)
+    _pay_once(client, once, 1)
+    charge = {"id": "ch_1", "payment_intent": "pi_1", "amount_refunded": once["amount"]}
+    assert _stripe(client, "charge.refunded", charge, "evt_ref2").get_json()["outcome"] == (
+        "applied"
+    )
+    db_session.expire_all()
+    assert {p.status for p in db_session.query(BillingPayment)} == {"refunded"}
+    assert _lookups(api) == []
+
+
+def test_a_refund_of_something_ymer_did_not_sell_is_ignored(client, shop, api):
+    _paid_subscription(client, shop)
+    # A charge that paid no invoice, and one that paid an invoice Ymer never recorded.
+    api.invoice_of["pi_else"] = "in_else"
+    for n, intent in enumerate(("pi_other", "pi_else")):
+        charge = {**SUBSCRIPTION_CHARGE, "payment_intent": intent, "amount_refunded": 4900}
+        resp = _stripe(client, "charge.refunded", charge, f"evt_ref{n}")
+        assert resp.status_code == 200 and resp.get_json()["outcome"] == "ignored"
+    assert len(_lookups(api)) == 2
+    # A charge with no PaymentIntent leaves nothing to ask about.
+    bare = {"id": "ch_old", "amount_refunded": 4900, "metadata": {}}
+    assert _stripe(client, "charge.refunded", bare, "evt_bare").get_json()["outcome"] == "ignored"
+    assert len(_lookups(api)) == 2
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.refunded_amount == 0 and payment.status == "succeeded"
+
+
+def test_a_refund_comes_again_when_stripe_cannot_be_asked(client, shop, api):
+    _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    charge = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    # A restricted key that may not read invoices, say: the refund is not kept, so Stripe
+    # delivers it again, and it counts once the key is put right.
+    api.refuse_lookup = 403
+    assert _stripe(client, "charge.refunded", charge, "evt_ref").status_code == 503
+    db_session.expire_all()
+    assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+    assert db_session.query(BillingPayment).one().refunded_amount == 0
+
+    api.refuse_lookup = None
+    resp = _stripe(client, "charge.refunded", charge, "evt_ref")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    assert db_session.query(BillingPayment).one().status == "refunded"

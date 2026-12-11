@@ -96,6 +96,11 @@ goes live; one stopped that way is deployed again by hand once paid.
 - An event is matched to its request by Ymer's id in the provider's metadata (Stripe
   `metadata.payment_request_id`, Paddle `custom_data`), then by checkout, subscription or
   payment id. Paddle renewals carry no custom data and are matched by subscription.
+- A Stripe refund names the PaymentIntent of its charge. A one-time payment is recorded
+  under that id. A subscription's payment is recorded under its invoice, which the charge
+  names only on API versions before `2025-03-31.basil`. On later versions Ymer asks Stripe
+  which invoice the PaymentIntent paid (`GET /v1/invoice_payments`). If Stripe cannot be
+  asked, the refund is answered 503 and not kept, so it comes again later.
 - A subscription the provider ended stays ended, even when its first payment arrives
   later; a failed attempt of an invoice that was paid is ignored; an older Stripe refund
   total never lowers a newer one.
@@ -141,6 +146,8 @@ Audit events: `billing.request`, `billing.cancel`, `billing.waive`, `billing.pai
    `https://<your domain>/api/billing/webhooks/stripe`. Select the events listed above,
    and copy its signing secret into `YMER_STRIPE_WEBHOOK_SECRET`. To allow
    self-service, turn on the customer portal under Settings → Billing → Customer portal.
+   A restricted key must also be allowed to read invoices: Ymer asks Stripe which
+   invoice a refunded subscription payment belongs to.
 3. **Paddle:** Developer tools → Notifications → new destination at
    `https://<your domain>/api/billing/webhooks/paddle`, with the events above. Copy its
    secret key into `YMER_PADDLE_WEBHOOK_SECRET`. Create a client-side token for
@@ -160,11 +167,11 @@ was tested with the fake provider. Before taking real money:
   real webhooks.
 - Check the Paddle.js overlay on `/pay/paddle/<id>`.
 - Check the customer portals of both providers.
+- Refund one subscription payment in Stripe test mode and check that Ymer shows it as
+  refunded.
 
 Known limits:
 
-- A refund of a Stripe *subscription* payment is matched only on API versions whose charge
-  still names its invoice. One-time payments are always matched.
 - Partial refunds are summed per payment. A one-time request turns `refunded` (and holds
   its step back again) only when every payment has been refunded in full; subscription
   refunds and partial refunds never restore a gate by themselves.

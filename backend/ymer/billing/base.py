@@ -1,10 +1,11 @@
 """What every payment provider gives Ymer, and the small helpers they share.
 
 A provider (``ymer.billing.stripe``, ``ymer.billing.paddle``, ``ymer.billing.fake``)
-does four things: opens a hosted checkout for one payment request, reads and verifies
+does five things: opens a hosted checkout for one payment request, reads and verifies
 its webhooks into a ``ProviderEvent``, gives a paying customer a link to manage a
-subscription (card, invoices, cancel), and stops a subscription at the end of its
-period. Everything else (which request an event belongs to, what it changes, who is
+subscription (card, invoices, cancel), stops a subscription at the end of its
+period, and says which payment a refund is of when the refund names it by an id Ymer
+never saw. Everything else (which request an event belongs to, what it changes, who is
 told) is the same for all of them and lives in ``ymer.billing.service``.
 """
 
@@ -96,6 +97,12 @@ class PaymentProvider(Protocol):
 
     def cancel_subscription(self, request: Any) -> tuple[datetime | None, bool]:
         """Stop the subscription. Answers (when it ends, whether it ended right away)."""
+        ...
+
+    def refund_aliases(self, event: ProviderEvent) -> list[str]:
+        """Other ids the payment a refund names may be recorded under, asked of the
+        provider when the event itself names none Ymer knows. Raises BillingError when
+        the provider cannot be asked."""
         ...
 
 

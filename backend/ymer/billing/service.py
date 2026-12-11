@@ -49,8 +49,9 @@ log = logging.getLogger(__name__)
 
 
 class RetryLater(Exception):
-    """The event cannot be applied yet (a refund ahead of its payment). Nothing of it is
-    kept, and the webhook answers so the provider delivers it again later."""
+    """The event cannot be applied yet (a refund ahead of its payment, or one the
+    provider could not be asked about). Nothing of it is kept, and the webhook answers
+    so the provider delivers it again later."""
 
 
 # session.info key: deployments a cleared delivery gate queued, started after commit.
@@ -347,6 +348,8 @@ def apply_event(
     if event.action == IGNORE:
         return "ignored"
     request = find_request(session, provider, event)
+    if request is None and event.action == REFUND:
+        request = _find_refunded(session, provider, event, settings)
     if request is None:
         log.info("%s event %s (%s) matches no payment request", provider, event.id, event.type)
         return "ignored"
@@ -365,6 +368,24 @@ def apply_event(
     if changed and waited and not blockers(session, request.customer_id, "delivery"):
         _resume_delivery(session, request, settings)
     return record.outcome
+
+
+def _find_refunded(
+    session: Session, provider: str, event: ProviderEvent, settings: Settings
+) -> PaymentRequest | None:
+    """A refund that names its payment by an id Ymer never saw: Stripe names the
+    PaymentIntent, and a subscription's payment is recorded under its invoice. The
+    provider says which other ids the payment goes by."""
+    try:
+        aliases = get_provider(provider, settings).refund_aliases(event)
+    except BillingError as exc:
+        # Not ignored: it would never be counted. The provider delivers it again.
+        log.warning("Could not ask %s which payment refund %s is of: %s", provider, event.id, exc)
+        raise RetryLater(f"refund {event.id} waits for {provider} to say what it refunds") from exc
+    if not aliases:
+        return None
+    event.payment_aliases.extend(aliases)
+    return find_request(session, provider, event)
 
 
 def _remember_ids(request: PaymentRequest, event: ProviderEvent) -> None:
