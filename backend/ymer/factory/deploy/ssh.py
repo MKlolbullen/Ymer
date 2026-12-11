@@ -258,7 +258,9 @@ class SshTarget:
             except BaseException as exc:
                 # From the stop on, whatever failed: remove the new release and start the
                 # one before it again, and say so only when that worked.
-                restored = self._restore(target, remote, container, previous, had_previous)
+                restored = self._restore(
+                    target, remote, container, previous, had_previous, str(job.deployment.id)
+                )
                 if isinstance(exc, DeployError):
                     raise DeployError(f"{exc}\n{restored}") from exc
                 raise
@@ -346,13 +348,14 @@ class SshTarget:
         container: str,
         previous: str,
         had: bool,
+        generation: str,
     ) -> str:
-        """Remove the new release and start the one set aside again, looking at what is
-        on the server first (a command that timed out may still have taken effect). Uses
-        a new connection when the old one was lost. Returns what happened, for the log;
-        never raises."""
+        """Remove the new release (the container labelled ``generation``) and start the
+        one set aside again, looking at what is on the server first (a command that timed
+        out may still have taken effect). Uses a new connection when the old one was
+        lost. Returns what happened, for the log; never raises."""
         try:
-            return self._restore_on(remote, container, previous, had)
+            return self._restore_on(remote, container, previous, had, generation)
         except DeployError:
             pass
         try:
@@ -364,7 +367,7 @@ class SshTarget:
                 f"or {container}; deploy again, or start it with docker start."
             )
         try:
-            return self._restore_on(fresh, container, previous, had)
+            return self._restore_on(fresh, container, previous, had, generation)
         except DeployError as exc:
             return (
                 f"Starting the release before it again failed ({exc}); it is kept on the "
@@ -374,7 +377,9 @@ class SshTarget:
         finally:
             fresh.close()
 
-    def _restore_on(self, remote: Remote, container: str, previous: str, had: bool) -> str:
+    def _restore_on(
+        self, remote: Remote, container: str, previous: str, had: bool, generation: str
+    ) -> str:
         q = shlex.quote
 
         def exists(name: str) -> bool:
@@ -388,6 +393,16 @@ class SshTarget:
             return (
                 f"Starting the release before it again failed; it is kept on the server as "
                 f"{container}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
+            )
+        found = inspect_generation(remote, container)
+        if found is not None and found.generation != generation:
+            # Someone else put it there during the cutover. It is not this deploy's to
+            # remove, and the name is taken, so the release before cannot be put back.
+            return (
+                f"A container that this deploy did not start is on the server as "
+                f"{container}; it was left as it is"
+                + (f", and the release before it is kept as {previous}" if had else "")
+                + ". Look at the server, then reconcile the deployment."
             )
         code, out = remote.run(f"docker rm -f {q(container)}", timeout=60)
         if code != 0 and "No such container" not in out:

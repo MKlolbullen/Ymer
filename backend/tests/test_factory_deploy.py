@@ -626,6 +626,39 @@ def test_ssh_brings_it_back_when_the_new_release_fails_its_last_check(app, clien
     assert server.identities[container][1] == str(first.id)  # the release before it
 
 
+class ReplacedAfterReady(BrokenServer):
+    """A server where, once armed, someone else puts a container of their own under the
+    app's name right after the new release has answered."""
+
+    def answer(self, command):
+        words = command.split()
+        result = super().answer(command)
+        if self.armed and command.startswith("docker run"):
+            self.identities[words[words.index("--name") + 1]] = ("other:latest", "not-ours")
+        return result
+
+
+def test_ssh_leaves_a_container_it_did_not_start_when_the_last_check_fails(app, client, team):
+    server = ReplacedAfterReady()
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "could not be verified" in second.error
+    assert second.stop_reason == deploy.RECONCILE_REQUIRED
+    # Not this deploy's to remove: the server is left as it is, and the error says so.
+    assert f"docker rm -f {container}" not in server.commands
+    assert server.identities[container] == ("other:latest", "not-ours")
+    assert server.containers == {container: True, f"{container}-previous": False}
+    assert server.identities[f"{container}-previous"][1] == str(first.id)
+    assert "did not start" in second.error and f"{container}-previous" in second.error
+    assert "running again" not in second.error
+    # Reconciling is still the way on, and it clears both names as before.
+    server.armed = False
+    response = client.delete(
+        f"{team.url}/deploy?confirm_reconcile=true", headers=team.editor.headers
+    )
+    assert response.status_code == 200
+    assert server.containers == {}
+
+
 def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
     server = BrokenServer(raises="docker run", fails="docker start")
     container, (_first, second) = _live_then_armed(app, client, team, server)
