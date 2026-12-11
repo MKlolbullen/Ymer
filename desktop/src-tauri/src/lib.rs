@@ -12,6 +12,9 @@
 
 #[cfg(desktop)]
 mod desktop {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
     use tauri::menu::{Menu, MenuItem, Submenu};
     use tauri::webview::NewWindowResponse;
     use tauri::{Manager, Runtime, Url, WebviewWindowBuilder};
@@ -32,14 +35,33 @@ mod desktop {
     /// default browser; anything else (blob:, data:, file:, other schemes) is refused.
     fn open_in_browser<R: Runtime>(url: Url) -> NewWindowResponse<R> {
         if matches!(url.scheme(), "http" | "https") {
-            // The launcher can take a moment; keep it off the window's event loop.
-            std::thread::spawn(move || {
-                if let Err(e) = launch_browser(url.as_str()) {
-                    eprintln!("Could not open {url} in the browser: {e}");
-                }
-            });
+            if opened_just_now() {
+                eprintln!("Not opening {url}: another link was opened less than a second ago");
+            } else {
+                // The launcher can take a moment; keep it off the window's event loop.
+                std::thread::spawn(move || {
+                    if let Err(e) = launch_browser(url.as_str()) {
+                        eprintln!("Could not open {url} in the browser: {e}");
+                    }
+                });
+            }
         }
         NewWindowResponse::Deny
+    }
+
+    /// One link a second. The web views on macOS and Windows let a page call
+    /// window.open without a click, so a page in the window (or an app preview
+    /// framed in one) could otherwise fill the browser with tabs. A person is not
+    /// held back: a double click opens one tab instead of two.
+    fn opened_just_now() -> bool {
+        static LAST_OPENED: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST_OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+            return true;
+        }
+        *last = Some(now);
+        false
     }
 
     fn launch_browser(url: &str) -> std::io::Result<()> {

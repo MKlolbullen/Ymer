@@ -9,7 +9,8 @@
 # the file cannot be opened at all. This starts the built app on a virtual display
 # with a stand-in browser (xdg-open) first on PATH, connects it to a test page,
 # clicks a target="_blank" link and a window.open button, and expects both
-# addresses in the stand-in browser, and a blob: window.open refused.
+# addresses in the stand-in browser, a second window.open in the same click held
+# back, and a blob: window.open refused.
 #
 # The browser must also get the environment the app was started with. The AppImage
 # points GTK, GIO and GSettings at its own copies before it starts the app; a
@@ -49,7 +50,7 @@ work = pathlib.Path(sys.argv[1])
 FULL = "position:fixed;inset:0;font:40px sans-serif"
 PAGES = {
     "blank": f'<a href="/opened-blank?a=1&b=2" target="_blank" rel="noopener noreferrer" style="{FULL}">open in a new tab</a>',
-    "winopen": f'<button style="{FULL}" onclick="window.open(\'/opened-winopen\', \'_blank\', \'noopener,noreferrer\')">window.open</button>',
+    "winopen": f'<button style="{FULL}" onclick="window.open(\'/opened-winopen\', \'_blank\', \'noopener,noreferrer\'); window.open(\'/opened-second\', \'_blank\', \'noopener,noreferrer\'); fetch(\'/clicked-winopen\')">window.open</button>',
     "blob": f'<button style="{FULL}" onclick="fetch(\'/clicked-blob\'); window.open(URL.createObjectURL(new Blob([\'x\'])), \'_blank\')">blob</button>',
 }
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -169,7 +170,10 @@ for mode in winopen blob; do
 done
 wait_for 15 grep -qx "http://127.0.0.1:$port/opened-winopen" "$work/browser.log" ||
   fail "window.open did not reach the browser"
-echo "new-window-smoke: window.open opened in the browser"
+wait_for 10 grep -q '^/clicked-winopen ' "$work/requests.log" || fail "the window.open click did not finish"
+sleep 1
+if grep -q '/opened-second$' "$work/browser.log"; then fail "a second window.open in the same click reached the browser"; fi
+echo "new-window-smoke: window.open opened in the browser, one tab for one click"
 wait_for 10 grep -q '^/clicked-blob ' "$work/requests.log" || fail "the blob button was not clicked"
 sleep 2
 if grep -qv '^http' "$work/browser.log"; then fail "something other than a web address reached the browser"; fi
