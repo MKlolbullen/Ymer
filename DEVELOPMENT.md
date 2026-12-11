@@ -1383,8 +1383,9 @@ GitHub generates the release notes instead. Alpha, beta and rc versions are mark
 yourself on the Releases page is treated the same way: the workflow adds the files and the "Installing" section
 (the rest of your text stays; a draft without a description gets the changelog section) and sets the
 pre-release flag from the version. A later run on the same draft replaces the "Installing" section rather than
-adding a second one. Publish the draft once it looks right. Pull requests that touch the backend, frontend, collab, desktop, packaging, `infra/factory/`, the version
-files, the release scripts or these workflows run every job except the push and the release.
+adding a second one. Publish the draft once it looks right. Pull requests that touch the backend, frontend,
+collab, desktop, packaging, `infra/factory/`, the version files, the release scripts or these workflows run
+every job except the push and the release.
 
 **Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
 creates a draft. An existing draft may be retried; an already published release is refused before image
@@ -1458,11 +1459,15 @@ another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
    repeats what rc.1 and rc.3 already had). Running the workflow on `v1.0.3` again does not repair this: a run
    on a tag uses the workflow file of that tag, and it would add a second "Installing" section with the old
    text. So choose one:
-   - **Publish 1.0.3.** First edit the draft's notes on the Releases page. Replace the four lines under
-     `## Installing` with the lines below, and replace everything from `## What's Changed` to the end with
-     the `## [1.0.3]` section of `CHANGELOG.md` (its three bullets, without the heading). Then publish with
-     **Set as the latest release** ticked. From then on the installer on `main` installs 1.0.3 instead of
-     1.0.0-rc.3. 1.0.3 does not have the fixes listed under `[Unreleased]` in `CHANGELOG.md`.
+   - **Publish 1.0.3.** First edit the draft's notes on the Releases page, in this order, so that they read
+     like the notes the workflow writes now (what changed first, "Installing" last):
+     1. Delete everything from `## What's Changed` to the end.
+     2. At the very top, above `## Installing`, paste the three bullets of the `## [1.0.3]` section of
+        `CHANGELOG.md` (without that heading), then an empty line.
+     3. Replace the four lines under `## Installing` with the lines below.
+
+     Then publish with **Set as the latest release** ticked. From then on the installer on `main` installs
+     1.0.3 instead of 1.0.0-rc.3. 1.0.3 does not have the fixes listed under `[Unreleased]` in `CHANGELOG.md`.
    - **Skip 1.0.3.** Release the next version instead, with those fixes merged; the workflow now writes its
      notes correctly. Publish that one and delete the 1.0.3 draft (the tag and the images stay).
 
