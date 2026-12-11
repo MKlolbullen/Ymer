@@ -63,6 +63,7 @@ log = logging.getLogger(__name__)
 LOG_LIMIT = 16_000
 CUTOVER_PENDING = "cutover pending"
 RECONCILE_REQUIRED = "reconcile required"
+ABANDONED = "abandoned"  # closed by the owner without contacting its server (take_down)
 IN_PROGRESS = (DeployStatus.QUEUED.value, DeployStatus.DEPLOYING.value)
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,40}[a-z0-9])$")
 # Names a hosted app may not take: they look like the server's own or mislead visitors.
@@ -1017,10 +1018,17 @@ def take_down(
     reason: str = "stopped",
     *,
     confirm_reconcile: bool = False,
+    abandon_remote: bool = False,
 ) -> list[FactoryDeployment]:
     """Stop the factory's live deployment and cancel a queued one. While a deploy is
     running it is refused (the deploy and the take-down would both act on the same
-    container); the deploy finishes within YMER_FACTORY_DEPLOY_TIMEOUT."""
+    container); the deploy finishes within YMER_FACTORY_DEPLOY_TIMEOUT.
+
+    ``abandon_remote`` is the way out when an SSH server no longer exists or can no
+    longer be reached, where a take-down (or the reconciliation of an uncertain
+    cutover) can never succeed: the deployments are closed without asking the server
+    anything. It is refused like any take-down while a worker holds a deploy, so it
+    never takes one from under a worker; what ran on the server may still be there."""
     target = session.scalars(
         select(FactoryDeployTarget)
         .where(FactoryDeployTarget.factory_id == factory_id)
@@ -1044,6 +1052,13 @@ def take_down(
             "A deploy is running. Take the app down once it has finished (the page shows when)."
         )
     uncertain = next((r for r in rows if r.stop_reason == RECONCILE_REQUIRED), None)
+    if abandon_remote:
+        if not confirm_reconcile:
+            raise DeployError(
+                "Giving up a server leaves what runs there untouched. Confirm the old "
+                "worker and remote commands have stopped first."
+            )
+        return _abandon_remote(session, rows, target)
     if uncertain is not None:
         if not confirm_reconcile:
             raise DeployError(
@@ -1067,6 +1082,38 @@ def take_down(
             _append(row, "Operator reconciled the remote containers; data volume retained.")
         else:
             row.status, row.stopped_at, row.stop_reason = DeployStatus.STOPPED.value, moment, reason
+    session.commit()
+    return list(rows)
+
+
+def _abandon_remote(
+    session: Session, rows: list[FactoryDeployment], target: FactoryDeployTarget | None
+) -> list[FactoryDeployment]:
+    """Close ``rows`` (locked by ``take_down``, none of them deploying) without remote
+    work. Only for SSH: a hosted app runs on Ymer's own app host, which can be asked."""
+    if any(r.kind != DeployKind.SSH.value for r in rows) or (
+        target is not None and target.kind != DeployKind.SSH.value
+    ):
+        session.rollback()
+        raise DeployError(
+            "Only an app on a server reached over SSH can be given up. Take this one down."
+        )
+    if not rows:
+        session.rollback()
+        return []
+    base = f"ymer-{rows[0].factory_id.hex[:12]}"  # as ssh.names gives them
+    where = f"the server {target.ssh_host}" if target is not None else "its server"
+    note = (
+        f"Given up without contacting {where}. If that server still exists, the "
+        f"containers {base} and {base}-previous and the data volume {base}-data may "
+        "still be on it; remove them there by hand."
+    )
+    moment = now()
+    for row in rows:
+        if row.stop_reason != RECONCILE_REQUIRED:  # live or queued; a failed one stays so
+            row.status, row.stopped_at = DeployStatus.STOPPED.value, moment
+        row.stop_reason = ABANDONED
+        _append(row, note)
     session.commit()
     return list(rows)
 

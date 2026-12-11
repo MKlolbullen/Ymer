@@ -592,6 +592,32 @@ export function DeployPanel({
           {errorText(actions.takeDown.error, "The app could not be taken down.")}
         </p>
       )}
+      {/* A server that no longer exists can never be asked to stop the app, which
+          would leave the factory locked for good. Offered only once asking has failed. */}
+      {actions.takeDown.isError && t?.kind === "ssh" && page.my_role === "owner" && (
+        <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
+          Is the server gone for good?{" "}
+          <button
+            onClick={() => {
+              if (!window.confirm(`Stop tracking the app on ${t.host}? Ymer will not contact the server: if it still exists, the app's containers and data volume stay on it until you remove them there. Confirm that the old deployment worker and its Docker commands have stopped.`)) return;
+              actions.abandon.mutate(undefined, {
+                onSuccess: () => actions.takeDown.reset(),
+              });
+            }}
+            disabled={actions.abandon.isPending}
+            className={quiet}
+          >
+            {actions.abandon.isPending
+              ? "Closing…"
+              : "Stop tracking the app there"}
+          </button>
+        </p>
+      )}
+      {actions.abandon.isError && (
+        <p role="alert" className="mt-2 text-sm text-rose-600">
+          {errorText(actions.abandon.error, "The server could not be given up.")}
+        </p>
+      )}
       <History rows={state.history} />
     </div>
   );

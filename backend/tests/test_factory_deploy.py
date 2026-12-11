@@ -22,7 +22,7 @@ from ymer.factory.deploy.hosted import HostedTarget
 from ymer.factory.deploy.ssh import SshTarget, names
 from ymer.factory.packs import get_pack
 from ymer.factory.runner import work_deploys_once, work_once
-from ymer.models import FactoryDeployment, FactoryDeployTarget
+from ymer.models import AuditEvent, FactoryDeployment, FactoryDeployTarget
 
 DEPLOY_URL = "http://*.app.test"
 
@@ -985,6 +985,154 @@ def test_uncertain_ssh_cutover_blocks_queue_and_deletion(app, client, team):
     assert not response.get_json()["reconciliation_required"]
     assert not server.running
     assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 202
+
+
+def _gone(app, server: FakeServer) -> None:
+    """The server no longer exists: every connection to it fails."""
+
+    def refuse(target, settings):
+        raise deploy.DeployError("Could not connect to the server: No route to host")
+
+    server.connect = refuse
+    _ssh(app, server)
+
+
+def test_an_owner_can_give_up_an_uncertain_cutover_on_a_server_that_is_gone(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    container, (first, failed) = _live_then_armed(app, client, team, server)
+    assert failed.stop_reason == deploy.RECONCILE_REQUIRED
+    first_id, failed_id = first.id, failed.id
+    _gone(app, server)
+    editor, owner = team.editor.headers, team.owner.headers
+    url = f"{team.url}/deploy"
+    page_url = f"{team.base}/pages/{team.factory['id']}"
+    # Reconciling still means removing the containers, which nothing can do now.
+    assert client.delete(f"{url}?confirm_reconcile=true", headers=editor).status_code == 409
+    assert client.delete(page_url, headers=owner).status_code == 409
+    # Giving the server up is the workspace owner's call, and asked for in so many words.
+    give_up = f"{url}?confirm_reconcile=true&abandon_remote=true"
+    assert client.delete(give_up, headers=editor).status_code == 403
+    assert client.delete(f"{url}?abandon_remote=true", headers=owner).status_code == 409
+    asked = len(server.commands)
+    response = client.delete(give_up, headers=owner)
+    assert response.status_code == 200, response.get_json()
+    state = response.get_json()
+    assert not state["reconciliation_required"] and state["live"] is None
+    assert len(server.commands) == asked  # the server was not asked anything
+    failed = db_session.get(FactoryDeployment, failed_id)
+    first = db_session.get(FactoryDeployment, first_id)
+    assert failed.status == "failed" and failed.stop_reason == deploy.ABANDONED
+    assert first.status == "stopped" and first.stop_reason == deploy.ABANDONED
+    # The record says what may be left behind, and where.
+    assert container in failed.log and f"{container}-data" in failed.log
+    assert "8.8.8.8" in failed.log
+    event = db_session.query(AuditEvent).filter_by(action="factory.deploy_abandon").one()
+    assert event.actor_id == team.owner.id and event.details["host"] == "8.8.8.8"
+    # Nothing is locked any more: the app can move to another server, or be deleted.
+    moved = client.put(
+        f"{url}/target", headers=editor, json={"kind": "ssh", "host": "8.8.4.4", "user": "deploy"}
+    )
+    assert moved.status_code == 200
+    assert client.delete(page_url, headers=owner).status_code in (200, 204)
+
+
+def test_an_operator_can_give_a_server_up_from_the_command_line(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _live_then_armed(app, client, team, server)
+    _gone(app, server)
+    factory_id = team.factory["id"]
+    runner = app.test_cli_runner()
+    unsure = runner.invoke(args=["deploy-abandon", factory_id], input="n\n")
+    assert unsure.exit_code != 0
+    assert deploy.reconciliation_required(db_session, uuid.UUID(factory_id))
+    done = runner.invoke(args=["deploy-abandon", factory_id, "--yes"])
+    assert done.exit_code == 0, done.output
+    assert "Closed 2 deployment(s)" in done.output and "8.8.8.8" in done.output
+    assert not deploy.reconciliation_required(db_session, uuid.UUID(factory_id))
+    event = db_session.query(AuditEvent).filter_by(action="factory.deploy_abandon").one()
+    assert event.actor_id is None and event.details["by"] == "cli"
+    again = runner.invoke(args=["deploy-abandon", factory_id, "--yes"])
+    assert again.exit_code == 0 and "nothing changed" in again.output
+    missing = runner.invoke(args=["deploy-abandon", str(uuid.uuid4()), "--yes"])
+    assert missing.exit_code != 0 and "no factory" in missing.output
+    page_url = f"{team.base}/pages/{factory_id}"
+    assert client.delete(page_url, headers=team.owner.headers).status_code in (200, 204)
+
+
+def test_giving_a_server_up_waits_for_a_running_deploy_and_needs_ssh(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    owner = team.owner.headers
+    give_up = f"{team.url}/deploy?confirm_reconcile=true&abandon_remote=true"
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    held = deploy.claim_next(db_session)
+    # A worker holds the deploy: its claim is not taken from under it.
+    running = client.delete(give_up, headers=owner)
+    assert running.status_code == 409 and "running" in running.get_json()["message"]
+    row = db_session.get(FactoryDeployment, held.deployment_id)
+    assert row.status == "deploying" and row.lease_token == held.token
+    from ymer.factory.runner import deploy_targets_for
+
+    deploy.execute(db_session, held, deploy_targets_for(app), app.extensions["ymer_settings"])
+    assert db_session.get(FactoryDeployment, held.deployment_id).status == "live"
+    # A live app on a server that is gone is the same dead end, and has the same way out.
+    _gone(app, server)
+    assert client.delete(f"{team.url}/deploy", headers=owner).status_code == 409
+    assert client.delete(give_up, headers=owner).status_code == 200
+    assert deploy.live_deployment(db_session, uuid.UUID(team.factory["id"])) is None
+
+
+def test_a_hosted_app_cannot_be_given_up(app, client, team):
+    _use(app)
+    _released(app, client, team, stack="static-web")
+    h = team.owner.headers
+    target = client.put(
+        f"{team.url}/deploy/target", json={"kind": "hosted", "name": "kept"}, headers=h
+    )
+    assert target.status_code == 200, target.get_json()
+    assert client.post(f"{team.url}/releases/1/deploy", headers=h).status_code == 202
+    work_deploys_once(app)
+    factory_id = uuid.UUID(team.factory["id"])
+    assert deploy.live_deployment(db_session, factory_id) is not None
+    refused = client.delete(
+        f"{team.url}/deploy?confirm_reconcile=true&abandon_remote=true", headers=h
+    )
+    assert refused.status_code == 409
+    assert deploy.live_deployment(db_session, factory_id) is not None
+
+
+def test_a_rekeyed_server_is_reconciled_after_its_host_key_is_forgotten(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _live_then_armed(app, client, team, server)
+    h = team.editor.headers
+    same = {"kind": "ssh", "host": "8.8.8.8", "user": "deploy"}
+
+    def target():
+        return db_session.get(FactoryDeployTarget, uuid.UUID(team.factory["id"]))
+
+    assert target().ssh_host_key == FakeRemote.host_key
+    key = target().ssh_key_encrypted
+    # The app may not move while its cutover is uncertain, with or without a new key.
+    moved = client.put(
+        f"{team.url}/deploy/target", headers=h, json={**same, "host": "8.8.4.4", "new_key": True}
+    )
+    assert moved.status_code == 409
+    # How Ymer reaches the same server may change, so that it can be reconciled at all.
+    forgot = client.put(
+        f"{team.url}/deploy/target", headers=h, json={**same, "forget_host_key": True}
+    )
+    assert forgot.status_code == 200, forgot.get_json()
+    assert forgot.get_json()["reconciliation_required"]
+    assert target().ssh_host_key is None and target().ssh_key_encrypted == key
+    rekeyed = client.put(f"{team.url}/deploy/target", headers=h, json={**same, "new_key": True})
+    assert rekeyed.status_code == 200
+    assert target().ssh_key_encrypted != key
+    server.armed = False
+    response = client.delete(f"{team.url}/deploy?confirm_reconcile=true", headers=h)
+    assert response.status_code == 200
+    assert not response.get_json()["reconciliation_required"] and not server.running
 
 
 def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):

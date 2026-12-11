@@ -347,6 +347,59 @@ def register_cli(app: Flask) -> None:
         done, bad = rekey(db_session, settings_for(current_app))
         click.echo(f"Saved {done} deploy keys again; {bad} could not be read.")
 
+    @app.cli.command("deploy-abandon")
+    @click.argument("factory_id", type=click.UUID)
+    @click.option("--yes", is_flag=True, help="Do not ask first.")
+    def deploy_abandon(factory_id, yes: bool) -> None:
+        """Give up the SSH server of one factory's app (FACTORY_ID is its page id, the
+        last part of the factory's address). For a server that no longer exists or can
+        no longer be reached, where taking the app down or reconciling an uncertain
+        cutover can never succeed and the factory, its page and its workspace stay
+        locked. The deployments are closed without contacting the server; containers
+        and the data volume still on it are not removed."""
+        from ymer import audit
+        from ymer.db import db_session
+        from ymer.factory import deploy
+        from ymer.factory.runner import deploy_targets_for
+        from ymer.models import Page
+
+        page = db_session.get(Page, factory_id)
+        if page is None:
+            raise click.ClickException("There is no factory with this id.")
+        if not yes:
+            click.confirm(
+                f"Give up the server of '{page.title}'? Stop the old deploy worker and "
+                "make sure no Docker command of it still runs there first",
+                abort=True,
+            )
+        try:
+            rows = deploy.take_down(
+                db_session,
+                factory_id,
+                deploy_targets_for(current_app._get_current_object()),
+                confirm_reconcile=True,
+                abandon_remote=True,
+            )
+        except deploy.DeployError as exc:
+            db_session.rollback()
+            raise click.ClickException(str(exc)) from exc
+        if not rows:
+            click.echo("Nothing is deployed for this factory; nothing changed.")
+            return
+        target = deploy.target_for(db_session, factory_id)
+        host = target.ssh_host if target is not None else None
+        audit.record(
+            "factory.deploy_abandon",
+            workspace_id=page.workspace_id,
+            target=("page", page.id),
+            details={"deployments": [str(r.id) for r in rows], "host": host, "by": "cli"},
+            commit=True,
+        )
+        click.echo(
+            f"Closed {len(rows)} deployment(s) of '{page.title}' without contacting "
+            f"{host or 'the server'}. The factory can deploy elsewhere or be deleted now."
+        )
+
     @app.cli.command("factory-eval")
     @click.option("--ideas", "only", help="Comma-separated idea ids (default: all of them).")
     @click.option(

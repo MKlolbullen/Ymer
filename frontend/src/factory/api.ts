@@ -1065,6 +1065,15 @@ export function useDeployActions(workspaceId: string, pageId: string) {
       mutationFn: (confirmReconcile?: boolean) => api<DeployState>(`${base(workspaceId, pageId)}/deploy${confirmReconcile ? "?confirm_reconcile=true" : ""}`, { method: "DELETE" }),
       onSuccess: set,
     }),
+    /** The SSH server is gone: close the deployments without contacting it (owners). */
+    abandon: useMutation({
+      mutationFn: () =>
+        api<DeployState>(
+          `${base(workspaceId, pageId)}/deploy?confirm_reconcile=true&abandon_remote=true`,
+          { method: "DELETE" },
+        ),
+      onSuccess: set,
+    }),
   };
 }
 

@@ -14,7 +14,8 @@ import type { DeployState, Deployment, Factory, FactoryRelease } from "./api";
 import { DeployPanel } from "./DeployPanel";
 
 const api = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/api", () => ({ api }));
+// errorText tells an ApiError (shown as it is) from anything else (a fallback text).
+vi.mock("@/lib/api", () => ({ api, ApiError: class ApiError extends Error {} }));
 
 afterEach(() => {
   cleanup();
@@ -198,6 +199,61 @@ describe("deploy panel", () => {
         "/workspaces/ws/factories/page/deploy?confirm_reconcile=true",
         { method: "DELETE" },
       ));
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("lets an owner stop tracking an app whose server is gone, once asking it failed", async () => {
+    const target = {
+      kind: "ssh" as const,
+      auto_on_accept: false,
+      problem: "Remote state is uncertain.",
+      host: "203.0.113.7",
+      user: "deploy",
+      port: 22,
+      public_port: 8080,
+      url: "http://203.0.113.7:8080",
+    };
+    const uncertain = state({ target, reconciliation_required: true });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      // An editor who is not the owner is not offered it.
+      api.mockRejectedValue(new Error("Could not connect to the server"));
+      show(uncertain);
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile and take down" }));
+      await screen.findByText("The app could not be taken down.");
+      expect(screen.queryByRole("button", { name: "Stop tracking the app there" })).toBeNull();
+      cleanup();
+      api.mockClear();
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+      qc.setQueryData(["factory-deploy", "ws", "page"], uncertain);
+      render(
+        <QueryClientProvider client={qc}>
+          <DeployPanel
+            page={{ ...page, my_role: "owner" } as Page}
+            factory={factory}
+            release={release}
+          />
+        </QueryClientProvider>,
+      );
+      // Nothing is offered before the server was asked.
+      expect(screen.queryByRole("button", { name: "Stop tracking the app there" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Reconcile and take down" }));
+      const giveUp = await screen.findByRole("button", { name: "Stop tracking the app there" });
+      api.mockResolvedValue(state({ target: { ...target, problem: null } }));
+      fireEvent.click(giveUp);
+      await waitFor(() => expect(api).toHaveBeenCalledWith(
+        "/workspaces/ws/factories/page/deploy?confirm_reconcile=true&abandon_remote=true",
+        { method: "DELETE" },
+      ));
+      expect(confirm.mock.calls.at(-1)?.[0]).toContain("203.0.113.7");
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Stop tracking the app there" })).toBeNull(),
+      );
     } finally {
       confirm.mockRestore();
     }
