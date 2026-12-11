@@ -275,7 +275,19 @@ function NewPaymentForm({
   );
 }
 
-function TeamPaymentRow({ p, canEdit, onCancel, busy }: { p: TeamPayment; canEdit: boolean; onCancel: () => void; busy: boolean }) {
+function TeamPaymentRow({
+  p,
+  canEdit,
+  onCancel,
+  onWaive,
+  busy,
+}: {
+  p: TeamPayment;
+  canEdit: boolean;
+  onCancel: () => void;
+  onWaive: () => void;
+  busy: boolean;
+}) {
   const received = p.payments.reduce((sum, x) => sum + x.amount - x.refunded_amount, 0);
   return (
     <li className="py-2">
@@ -308,6 +320,22 @@ function TeamPaymentRow({ p, canEdit, onCancel, busy }: { p: TeamPayment; canEdi
           {p.status === "open" ? "Withdraw" : "Stop subscription"}
         </button>
       )}
+      {canEdit && p.can_waive && (
+        // Refunded or ended: no payment can clear it, so only an owner lets its step go on.
+        <button
+          className={quiet}
+          disabled={busy}
+          onClick={() =>
+            window.confirm(
+              `Stop waiting for this payment? It was ${p.status === "refunded" ? "refunded" : "stopped"}, so the customer cannot pay it. ${
+                p.gate === "approve" ? "Approving the brief, the download and going live" : "The download and going live"
+              } no longer wait for it.`,
+            ) && onWaive()
+          }
+        >
+          Stop waiting for it
+        </button>
+      )}
     </li>
   );
 }
@@ -315,23 +343,31 @@ function TeamPaymentRow({ p, canEdit, onCancel, busy }: { p: TeamPayment; canEdi
 /** Payments on the team's customer panel: what was asked, what came in, and a form. */
 export function TeamPayments({ workspaceId, pageId }: { workspaceId: string; pageId: string }) {
   const data = useTeamPayments(workspaceId, pageId);
-  const { cancel } = useTeamPaymentActions(workspaceId, pageId);
+  const { cancel, waive } = useTeamPaymentActions(workspaceId, pageId);
   const [adding, setAdding] = useState(false);
+  const error = cancel.error ?? waive.error;
   const d = data.data;
   if (!d) return null;
   const off = d.providers.length === 0;
   if (off && d.payments.length === 0 && !d.can_request) return null;
   return (
-    <details className="mt-4" open={d.payments.some((p) => p.status === "open" || p.status === "past_due")}>
+    <details className="mt-4" open={d.payments.some((p) => p.status === "open" || p.status === "past_due" || p.can_waive)}>
       <summary className="cursor-pointer text-sm font-medium">Payments ({d.payments.length})</summary>
       {d.payments.length > 0 && (
         <ul className="mt-2 divide-y divide-zinc-200 dark:divide-zinc-800">
           {d.payments.map((p) => (
-            <TeamPaymentRow key={p.id} p={p} canEdit={d.can_request} busy={cancel.isPending} onCancel={() => cancel.mutate(p.id)} />
+            <TeamPaymentRow
+              key={p.id}
+              p={p}
+              canEdit={d.can_request}
+              busy={cancel.isPending || waive.isPending}
+              onCancel={() => cancel.mutate(p.id)}
+              onWaive={() => waive.mutate(p.id)}
+            />
           ))}
         </ul>
       )}
-      {!!cancel.error && <p className="text-sm text-rose-600">{errorText(cancel.error, "That did not work.")}</p>}
+      {!!error && <p className="text-sm text-rose-600">{errorText(error, "That did not work.")}</p>}
       {d.can_request && off && (
         <p className="mt-2 text-xs text-zinc-500">
           Payments are not set up on this server. Your administrator adds Stripe or Paddle keys to the server's settings (see the Customer portal page).

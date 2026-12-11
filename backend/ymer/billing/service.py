@@ -255,6 +255,21 @@ def cancel_request(session: Session, request: PaymentRequest, settings: Settings
     raise BillingError("Only open requests and running subscriptions can be stopped.")
 
 
+def waive_gate(session: Session, request: PaymentRequest) -> str:
+    """Stop waiting for a request the customer can no longer pay (refunded in full, or a
+    subscription that ended), so it no longer holds its step back. Answers the gate it
+    held. The request keeps its status and its payments: only the gate goes."""
+    session.refresh(request, with_for_update=True)
+    if not can_waive(request):
+        raise BillingError(
+            "Only a refunded payment or an ended subscription that still holds a step back "
+            "can be let go."
+        )
+    gate = request.gate
+    request.gate = PaymentGate.NONE.value
+    return gate
+
+
 # --- webhook events ---------------------------------------------------------------------------
 
 
@@ -524,16 +539,26 @@ def _refund(session: Session, request: PaymentRequest, event: ProviderEvent, set
 # --- gates ------------------------------------------------------------------------------------
 
 
+def _spent(request: PaymentRequest) -> bool:
+    """Paid once and now over, so the customer cannot pay it again."""
+    if request.status == PaymentStatus.REFUNDED.value:
+        return True
+    # A subscription that ran and then ended (not one withdrawn before it was paid).
+    return request.status == PaymentStatus.CANCELED.value and request.paid_at is not None
+
+
 def _blocks(request: PaymentRequest) -> bool:
     if request.status in (PaymentStatus.OPEN.value, PaymentStatus.PAST_DUE.value):
         return True
     if request.status in SETTLED and request.paid_at is None:
         return True  # running, says the provider, but no money came in yet
+    return _spent(request)
 
-    if request.status == PaymentStatus.REFUNDED.value:
-        return True
-    # A subscription that ran and then ended (not one withdrawn before it was paid).
-    return request.status == PaymentStatus.CANCELED.value and request.paid_at is not None
+
+def can_waive(request: PaymentRequest) -> bool:
+    """A spent request would hold its step back for good: no payment can clear it, so
+    the team may let it go (``waive_gate``)."""
+    return request.gate != PaymentGate.NONE.value and _spent(request)
 
 
 def blockers(session: Session, customer_id: uuid.UUID, step: str) -> list[PaymentRequest]:
@@ -547,10 +572,29 @@ def gate_problem(session: Session, customer_id: uuid.UUID, step: str) -> str | N
     waiting = blockers(session, customer_id, step)
     if not waiting:
         return None
-    names = ", ".join(f"“{r.title}”" for r in waiting[:3])
-    if step == "approve":
-        return f"The customer has not paid {names} yet, which approving the brief waits for."
-    return f"Delivery waits for the customer to pay {names}."
+    unpaid = [r for r in waiting if not _spent(r)]
+    spent = [r for r in waiting if _spent(r)]
+    parts = []
+    if unpaid:
+        names = ", ".join(f"“{r.title}”" for r in unpaid[:3])
+        if step == "approve":
+            parts.append(
+                f"The customer has not paid {names} yet, which approving the brief waits for."
+            )
+        else:
+            parts.append(f"Delivery waits for the customer to pay {names}.")
+    if spent:
+        # Nothing the customer does clears these; say so, and who can.
+        names = ", ".join(
+            f"“{r.title}” ({'refunded' if r.status == PaymentStatus.REFUNDED.value else 'ended'})"
+            for r in spent[:3]
+        )
+        what = "Approving the brief" if step == "approve" else "Delivery"
+        parts.append(
+            f"{what} waits for {names}, which the customer can no longer pay. An owner can "
+            "stop waiting for it under the customer's payments."
+        )
+    return " ".join(parts)
 
 
 # --- JSON ---------------------------------------------------------------------------------------
@@ -591,6 +635,7 @@ def request_json(
             and request.status in (PaymentStatus.ACTIVE.value, PaymentStatus.PAST_DUE.value)
             and not request.cancel_at_period_end
         )
+        out["can_waive"] = can_waive(request)
         out["provider_ids"] = {
             "customer": request.provider_customer_id,
             "subscription": request.subscription_id,

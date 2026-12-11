@@ -20,6 +20,7 @@ from sqlalchemy import event
 from tests.factories import make_user, make_workspace
 from ymer import billing, mail
 from ymer.billing import paddle as paddle_mod
+from ymer.billing import service
 from ymer.billing import stripe as stripe_mod
 from ymer.billing.base import WebhookError, format_amount, parse_amount
 from ymer.db import db_session
@@ -1059,3 +1060,129 @@ def test_a_refund_during_a_hosted_deploy_stops_it_going_live(app, client, shop, 
     db_session.expire_all()
     row = db_session.query(FactoryDeployment).one()
     assert row.status == "failed" and row.live_at is None and "Final invoice" in row.error
+
+
+# --- a payment that can no longer be paid: the team stops waiting for it --------------------------
+
+
+def _pay_once(client, made, n):
+    """The customer pays a one-time Stripe request; answers the metadata its charge carries."""
+    meta = {"payment_request_id": made["id"]}
+    session = {
+        "id": f"cs_{n}",
+        "mode": "payment",
+        "payment_status": "paid",
+        "payment_intent": f"pi_{n}",
+        "customer": "cus_1",
+        "amount_total": made["amount"],
+        "currency": "usd",
+        "metadata": meta,
+    }
+    assert _stripe(client, "checkout.session.completed", session, f"evt_pay{n}").status_code == 200
+    return meta
+
+
+def _refund_once(client, made, n, meta):
+    charge = {
+        "id": f"ch_{n}",
+        "payment_intent": f"pi_{n}",
+        "amount_refunded": made["amount"],
+        "metadata": meta,
+    }
+    assert _stripe(client, "charge.refunded", charge, f"evt_refund{n}").status_code == 200
+
+
+def test_the_team_stops_waiting_for_a_refunded_payment(client, shop):
+    first = _ask(client, shop, gate="delivery")
+    _refund_once(client, first, 1, _pay_once(client, first, 1))
+    # The team asks again (the right amount, say) and the customer pays that.
+    second = _ask(client, shop, title="Deposit again", gate="delivery")
+    _pay_once(client, second, 2)
+    db_session.expire_all()
+    customer_id = db_session.query(CustomerProject).one().id
+
+    # The refund holds delivery back, as the docs say, and the reason says what happened.
+    problem = service.gate_problem(db_session, customer_id, "delivery")
+    assert problem and "“Deposit” (refunded)" in problem and "Deposit again" not in problem
+    assert "An owner" in problem
+    assert client.get(shop.portal).get_json()["project"]["delivery_waits_for_payment"]
+    listed = client.get(shop.payments, headers=shop.owner.headers).get_json()["payments"]
+    by_id = {p["id"]: p for p in listed}
+    assert by_id[first["id"]]["can_waive"] and not by_id[first["id"]]["can_cancel"]
+    assert not by_id[second["id"]]["can_waive"]
+
+    # Only an owner lets it go; a paid request has nothing to let go of.
+    waive = f"{shop.payments}/{first['id']}/waive"
+    assert client.post(waive, headers=shop.editor.headers).status_code == 409
+    resp = client.post(f"{shop.payments}/{second['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 409
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "delivery")
+
+    resp = client.post(waive, headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    after = {p["id"]: p for p in resp.get_json()["payments"]}[first["id"]]
+    # It stays refunded in the books; it only holds nothing back any more.
+    assert after["status"] == "refunded" and after["gate"] == "none" and not after["can_waive"]
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "delivery") is None
+    assert not client.get(shop.portal).get_json()["project"]["delivery_waits_for_payment"]
+    (audited,) = db_session.query(AuditEvent).filter_by(action="billing.waive").all()
+    assert audited.details == {"request": first["id"], "gate": "delivery"}
+    # Nothing is left to let go of.
+    assert client.post(waive, headers=shop.owner.headers).status_code == 409
+    assert db_session.query(AuditEvent).filter_by(action="billing.waive").count() == 1
+
+
+def test_the_team_stops_waiting_for_a_subscription_that_ended(client, shop):
+    made, sub, invoice = _stripe_subscription(client, shop)
+    row = db_session.get(PaymentRequest, made["id"])
+    row.gate = "approve"
+    db_session.commit()
+    waive = f"{shop.payments}/{made['id']}/waive"
+    customer_id = row.customer_id
+
+    # Open, then running: the customer can still pay, so there is nothing to waive.
+    assert client.post(waive, headers=shop.owner.headers).status_code == 409
+    problem = service.gate_problem(db_session, customer_id, "approve")
+    assert (
+        problem == "The customer has not paid “Hosting” yet, which approving the brief waits for."
+    )
+    _stripe(client, "invoice.paid", invoice, "evt_a")
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "approve") is None
+    assert client.post(waive, headers=shop.owner.headers).status_code == 409
+
+    # It ran and then ended: it holds the brief back again, and now the team can let go.
+    _stripe(client, "customer.subscription.deleted", {**sub, "status": "canceled"}, "evt_b")
+    db_session.expire_all()
+    for step in ("approve", "delivery"):
+        problem = service.gate_problem(db_session, customer_id, step)
+        assert problem and "“Hosting” (ended)" in problem
+    assert client.post(waive, headers=shop.owner.headers).status_code == 200
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "approve") is None
+    assert service.gate_problem(db_session, customer_id, "delivery") is None
+    assert db_session.get(PaymentRequest, made["id"]).status == "canceled"
+
+
+def test_a_gate_names_what_the_customer_can_still_pay_and_what_they_cannot(client, shop):
+    first = _ask(client, shop, title="Deposit", gate="delivery")
+    _refund_once(client, first, 1, _pay_once(client, first, 1))
+    _ask(client, shop, title="Final invoice", gate="delivery")
+    db_session.expire_all()
+    customer_id = db_session.query(CustomerProject).one().id
+    problem = service.gate_problem(db_session, customer_id, "delivery")
+    assert problem.startswith("Delivery waits for the customer to pay “Final invoice”.")
+    assert "“Deposit” (refunded)" in problem
+
+
+def test_another_customers_payment_cannot_be_waived(client, shop):
+    made = _ask(client, shop, gate="delivery")
+    _refund_once(client, made, 1, _pay_once(client, made, 1))
+    other = _second_customer(client, shop)
+    resp = client.post(
+        f"{other.factory}/customer/payments/{made['id']}/waive", headers=shop.owner.headers
+    )
+    assert resp.status_code == 404
+    assert db_session.get(PaymentRequest, made["id"]).gate == "delivery"

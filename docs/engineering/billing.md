@@ -70,6 +70,14 @@ payment refunded in full, an overdue subscription, or a subscription that ran an
 ended holds it back again. A partial refund, or a refund of one subscription payment,
 does not.
 
+A payment refunded in full and a subscription that ended can no longer be paid, so
+nothing the customer does clears them, and a later payment with the same gate does not
+either (it may be for another amount or purpose). The gate's message says so, and an
+owner lets the payment go with **Stop waiting for it** on the payment
+(`POST .../payments/<id>/waive`). The request keeps its status and its payments; it only
+stops holding its step back. Nothing is deployed by that alone: a release the customer
+accepted meanwhile is deployed by hand.
+
 A subscription counts as paid once its first payment arrives, not when the provider first
 reports it running. If the customer accepted a release while delivery waited, the payment
 that clears the way deploys it, when the team turned automatic deploys on. A deploy that
@@ -116,12 +124,12 @@ Events handled:
 
 ## Who can do what
 
-- Workspace owners ask for payments, stop subscriptions, and change the provider and
-  currency.
+- Workspace owners ask for payments, stop subscriptions, stop waiting for a payment that
+  can no longer be paid, and change the provider and currency.
 - Members who can see the factory see its payments.
 - The customer sees their own payments, but never provider ids or error details.
 
-Audit events: `billing.request`, `billing.cancel`, `billing.paid` and
+Audit events: `billing.request`, `billing.cancel`, `billing.waive`, `billing.paid` and
 `billing.settings`.
 
 ## Setting it up
