@@ -58,6 +58,33 @@ export type FactoryRun = {
   checkpoint?: { tasks: number[]; files: string; event_seq: number | null; at: string } | null;
   limits?: { max_seconds: number | null; max_tokens: number; max_steps: number };
   last_event?: number;
+  /** What its model calls used and cost, from the usage ledger. Missing on older servers. */
+  usage?: UsageSummary;
+};
+
+/** Model calls from the usage ledger. ``cost_usd`` counts priced calls only: it is null
+ * when none had a price, and ``cost_complete`` is false when some had none. */
+export type UsageSummary = {
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  tokens: number;
+  cost_usd: number | null;
+  unpriced_calls: number;
+  cost_complete: boolean;
+  estimated_calls: number;
+  reserved_open: number;
+};
+
+export type ModelUsage = UsageSummary & {
+  provider: string;
+  model: string;
+  catalog_id: string | null;
+  versions: string[];
+  price_sources: string[];
+  roles: string[];
 };
 
 /** An outside change (a connector tool that writes) a build asked for. */
@@ -229,6 +256,9 @@ export type FactoryBudget = {
   custom: boolean;
   default_limit: number;
   can_edit: boolean;
+  /** Held by model calls that are out right now. Missing on older servers. */
+  reserved?: number;
+  usage?: UsageSummary & { period_start: string; models: ModelUsage[] };
 };
 
 export type Delivery = {
@@ -433,16 +463,29 @@ export type AiModelOption = {
   model?: string;
   /** The factory picked a model the server no longer offers. */
   missing?: boolean;
+  /** False for a model that cannot call tools: it can plan, not build or review. */
+  tools?: boolean;
+  /** What its driver can do: tools, parallel_tools, streaming, prompt_cache, thinking, usage. */
+  capabilities?: string[];
+  /** "responses" for OpenAI's Responses API (the Codex models); absent for chat. */
+  api?: string;
+  /** US dollars per million tokens and where the figures came from; null when unknown. */
+  price?: { input: number; output: number; cache_read: number; cache_write: number; source: string } | null;
+  /** The review roles follow the build model (no pick of their own). */
+  same_as_build?: boolean;
 };
 
-export type AiRole = "plan" | "build";
+/** The factory-wide default, then the roles that can each override it. */
+export type AiKey = "default" | "plan" | "build" | "review";
+export type AiRole = "plan" | "build" | "review";
 
 export type FactoryAi = {
-  /** Catalog ids per role; null follows the person's model or the server default. */
-  models: Record<AiRole, string | null>;
+  /** Catalog ids per key; null follows the project default, else the person's model
+   * or the server default. Older servers send plan and build only. */
+  models: Partial<Record<AiKey, string | null>>;
   options: AiModelOption[];
   /** The model each role would use now, for the person looking. */
-  effective: Record<AiRole, AiModelOption | null>;
+  effective: Partial<Record<AiRole, AiModelOption | null>>;
 };
 
 export type ModelCheck = {
@@ -485,6 +528,27 @@ export const plannedChanges = (f: Factory) => f.changes.filter((c) => c.status =
 
 /** Share of the month's budget used, 0..1 (0 when there is no limit). */
 export const budgetShare = (b: FactoryBudget) => (b.limit > 0 ? Math.min(1, b.used / b.limit) : 0);
+
+/** "$0.42", or "cost unknown" when no call had a price; "at least" when some had none. */
+export function costText(u: Pick<UsageSummary, "cost_usd" | "cost_complete" | "calls">): string {
+  if (u.calls === 0) return "$0";
+  if (u.cost_usd === null) return "cost unknown";
+  const money = u.cost_usd > 0 && u.cost_usd < 0.01 ? "under $0.01" : `$${u.cost_usd.toFixed(2)}`;
+  return u.cost_complete ? money : `at least ${money} (some models have no price)`;
+}
+
+/** A tooltip on what the calls used: input, cached, output, and what was estimated. */
+export function usageTitle(u: UsageSummary): string {
+  const parts = [
+    `${u.calls} model call${u.calls === 1 ? "" : "s"}`,
+    `${u.input_tokens.toLocaleString()} input`,
+    `${u.cache_read_tokens.toLocaleString()} cached`,
+    `${u.output_tokens.toLocaleString()} output tokens`,
+  ];
+  if (u.estimated_calls) parts.push(`${u.estimated_calls} without usage from the provider (estimated by size)`);
+  if (u.unpriced_calls) parts.push(`${u.unpriced_calls} on a model with no price`);
+  return parts.join(", ");
+}
 
 /** "1.2M", "850k", "900": short token counts for the budget line. */
 export function tokens(n: number): string {
@@ -681,7 +745,7 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
       onSuccess: () => void qc.invalidateQueries({ queryKey: factoryKey(workspaceId, pageId) }),
     }),
     setAiModels: useMutation({
-      mutationFn: (models: Record<AiRole, string | null>) =>
+      mutationFn: (models: Partial<Record<AiKey, string | null>>) =>
         api<{ factory: Factory }>(`${url}/ai-models`, { method: "PUT", json: models }),
       ...opts,
     }),

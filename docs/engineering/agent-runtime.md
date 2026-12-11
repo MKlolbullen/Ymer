@@ -15,10 +15,18 @@ produces when nothing new is turned on.
 | YM-06-01 Canonical skill registry | Versioned `SKILL.md` playbooks with a contract in front matter (trigger, inputs, outputs, stop condition) and an `evals.json` of trigger cases each. Six ship with Ymer: planning, implementation, architecture, security-review, test-gaps, handoff. | `backend/ymer/factory/skills/` |
 | YM-06-05 / 06-06, client side | Admin-approved MCP servers (`YMER_MCP_SERVERS`) that a factory can turn on for its builds. Tool allowlists, untrusted-output wrapping, an audit line per call, and revocation that applies to the next call of a running build. | `backend/ymer/factory/mcp/` |
 
-Not in this slice, and still open on the roadmap: a Codex or other harness driver
-(YM-03-03/04), usage accounting with price provenance and budget reservations (YM-03-06),
-vendor packaging of the skills for Claude Code and Codex (YM-06-02), Ymer as an MCP
-server for outside agents (YM-06-03/04), and workspace-written skills.
+The second slice finishes YM-03:
+
+| Roadmap ticket | What exists now | Where |
+|---|---|---|
+| YM-03-03 Codex adapter spike | ADR: Codex builds go through the managed Responses API with Ymer's own tools; the Codex CLI harness is not used (it runs its own tools past Ymer's policy and signs in with account tokens). | `docs/engineering/adr/0001-codex-driver.md` |
+| YM-03-04 Second driver | `ResponsesAgent`: function calling over `/responses` with `store: false` and encrypted reasoning sent back, usage and model version per call, cut-off, refusal and failure handling. Tool calls go through the same toolbox as every driver. The same frozen plan builds alike on Chat Completions and Responses; a tool never offered is refused on both. | `backend/ymer/factory/agent.py`, `tests/test_factory_drivers.py` |
+| YM-03-05 Provider configuration | A project default (`default`) and per-role overrides for `plan`, `build` and `review`. Catalog entries gain `api`, `tools` (false: plans only) and `price`. The picker shows each model's capabilities and price and will not offer a model without tools for build or review; that is also refused when saved. Keys stay named by environment variable and are never sent to the browser. | `backend/ymer/factory/ai_choice.py`, `backend/ymer/ai/catalog.py`, `frontend/src/factory/Models.tsx` |
+| YM-03-06 Usage accounting | The `ai_usage` ledger: every model call of a build or review role reserves tokens against the run's cap and the workspace's monthly budget under a row lock, then is settled with input, cached and output tokens, the model version, the cost at the catalog's price and that price's source. Unknown prices are NULL and reported as unknown. | `backend/ymer/factory/usage.py`, migration 0037 |
+
+Still open on the roadmap: vendor packaging of the skills for Claude Code and Codex
+(YM-06-02), Ymer as an MCP server for outside agents (YM-06-03/04), and workspace-written
+skills.
 
 ## How a build uses it
 
@@ -118,3 +126,56 @@ The fake-model eval in CI is unchanged (22/22, same token counts).
   factory that had it on simply no longer gets it.
 - Migration 0029 only adds the nullable `factory_projects.agent_tools` column; its
   downgrade drops it.
+
+## Models per role (YM-03-05)
+
+`PUT /api/workspaces/<ws>/factories/<id>/ai-models` takes
+`{"default": id|null, "plan": id|null, "build": id|null, "review": id|null}` (editor).
+
+- `default` is the project's own default: every role without a pick of its own uses it.
+- With nothing picked, roles behave as before: the person's own model, else the server
+  default; the review roles use `YMER_FACTORY_REVIEW_MODEL`, else the build's model.
+- A factory's `review` pick (or its project default) now comes before
+  `YMER_FACTORY_REVIEW_MODEL`.
+- A catalog model with `"tools": false` can be picked for `plan` only. Saving it for
+  `default`, `build` or `review` answers 422, so a build never finds out at start.
+- `GET /api/ai/models` and the factory's `ai.options` list, per model, `capabilities`
+  (from its driver: tools, parallel_tools, prompt_cache, thinking, usage, streaming),
+  `tools`, `api` (when `responses`) and `price` (or null). Never a key, a variable name
+  or a self-hosted URL.
+
+## Usage ledger and reservations (YM-03-06)
+
+Each model call of a build task or a review role:
+
+1. **Reserves** before it is sent: at least `YMER_FACTORY_CALL_RESERVE_TOKENS` (20,000),
+   or 1.25 times what the conversation's last turn cost, capped at what is left. The
+   reservation takes a row lock on the workspace, adds up this month's used tokens and
+   every open reservation, and refuses when nothing is left (the build ends
+   out-of-budget, the review role gives no verdict). The run's own cap is checked the
+   same way against the run's tokens and its open reservations, so parallel tasks of one
+   run cannot overshoot it either.
+2. **Settles** when the model answers, in the same transaction that adds the tokens to the
+   run: input, cached input, output, the weighted total the budgets count, whether the
+   provider reported usage (estimated by size when not, never zero), the model version
+   that answered, and `cost_usd` at the catalog's price with its `price_source`.
+3. **Releases** when the call fails. A run that ends releases what it still holds; a
+   reservation a crashed worker left stops counting after
+   `YMER_FACTORY_RESERVATION_TTL_SECONDS` (1,800).
+
+The last call before a limit gets only what is left and can overrun it by at most its own
+excess; no two calls can hold the same tokens. Prices: catalog `price` per model, and
+`YMER_AI_DEFAULT_PRICE` for the server's default model (same JSON). A person's own key,
+and any model without a price, has an unknown cost: `cost_usd` is null, and totals with
+such calls say `cost_complete: false` ("at least $X" in the UI).
+
+Where it shows: `run.usage` on every build (calls, tokens, cost, unpriced and estimated
+calls), and `budget.reserved` plus `budget.usage` (per model: calls, tokens, cost,
+versions, price sources, roles) on the factory's budget line, under
+**Usage by model this month**. Planning answers (brief, architecture, change requests)
+are single requests outside the build budgets and are not in the ledger.
+
+Rollback: there is no switch for the ledger itself; it only adds rows and checks budgets
+that already existed. Raising `YMER_FACTORY_CALL_RESERVE_TOKENS`'s floor makes builds stop
+earlier near a limit, lowering it makes the last call's possible overrun larger.
+Migration 0037 only adds the `ai_usage` table; its downgrade drops it.

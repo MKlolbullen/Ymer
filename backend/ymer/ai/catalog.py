@@ -21,6 +21,21 @@ The server's default chat model (``YMER_AI_PROVIDER``) is always offered as ``de
 - ``local`` is a first-class administrator-configured inference endpoint using the
   OpenAI-compatible API. Optional ``embed_model`` names a model for the shared index.
 - ``effort`` (Claude only) and ``max_output_tokens`` (per model reply) are optional.
+- ``api`` (``openai`` and ``openai-compatible`` only): ``chat`` (the default) talks
+  ``/chat/completions``; ``responses`` talks OpenAI's Responses API (``/responses``), which
+  the Codex models need (docs/engineering/adr/0001-codex-driver.md).
+- ``tools``: ``false`` marks a model that cannot call tools. It can still plan, but is
+  never offered for builds or the review roles.
+- ``price``: US dollars per million tokens, with where the figures came from, for the
+  usage ledger's cost estimates (``ymer.factory.usage``)::
+
+      "price": {"input": 2, "output": 8, "cache_read": 0.2,
+                "source": "the provider's pricing page, read 2026-12-11"}
+
+  (illustrative figures: copy the real ones from the provider).
+
+  ``cache_read`` and ``cache_write`` default to the input price. A model without a price
+  has an unknown cost: reports say so instead of counting it as free.
 
 Builds need a model that calls tools; ``POST /api/ai/models/<id>/check`` asks the model
 for one tool call, so an admin can see a model works before a project relies on it.
@@ -58,7 +73,12 @@ _FIELDS = {
     "effort",
     "max_output_tokens",
     "embed_model",
+    "api",
+    "tools",
+    "price",
 }
+APIS = ("chat", "responses")
+_PRICE_FIELDS = ("input", "output", "cache_read", "cache_write")
 PROVIDER_LABELS = {
     "anthropic": "Anthropic",
     "openai": "OpenAI",
@@ -76,6 +96,63 @@ class CatalogError(ValueError):
 
 
 @dataclass(frozen=True)
+class Price:
+    """US dollars per million tokens, and where the figures came from."""
+
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float
+    source: str
+
+    def cost(self, *, input: int, output: int, cache_read: int, cache_write: int) -> float:
+        return (
+            input * self.input
+            + output * self.output
+            + cache_read * self.cache_read
+            + cache_write * self.cache_write
+        ) / 1_000_000
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "input": self.input,
+            "output": self.output,
+            "cache_read": self.cache_read,
+            "cache_write": self.cache_write,
+            "source": self.source,
+        }
+
+
+def parse_price(raw: Any, where: str) -> Price:
+    """A ``price`` object, checked. Raises :class:`CatalogError`."""
+    if not isinstance(raw, dict):
+        raise CatalogError(f"{where}: price must be an object.")
+    unknown = sorted(set(raw) - {*_PRICE_FIELDS, "source"})
+    if unknown:
+        raise CatalogError(f"{where}: price has unknown field(s): {', '.join(unknown)}.")
+    values: dict[str, float] = {}
+    for key in _PRICE_FIELDS:
+        value = raw.get(key)
+        if value is None and key in ("cache_read", "cache_write"):
+            continue
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value < 10_000:
+            raise CatalogError(
+                f"{where}: price.{key} must be US dollars per million tokens (0-10000)."
+            )
+        values[key] = float(value)
+    source = raw.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise CatalogError(f"{where}: price needs a source (where the figures came from).")
+    return Price(
+        input=values["input"],
+        output=values["output"],
+        cache_read=values.get("cache_read", values["input"]),
+        cache_write=values.get("cache_write", values["input"]),
+        source=source.strip()[:200],
+    )
+
+
+@dataclass(frozen=True)
 class ModelEntry:
     id: str
     label: str
@@ -86,6 +163,9 @@ class ModelEntry:
     effort: str | None = None
     max_output_tokens: int | None = None
     embed_model: str | None = None
+    api: str = "chat"
+    tools: bool = True
+    price: Price | None = None
 
     def public(self) -> dict[str, Any]:
         """What the browser may see: no key, no variable name, no internal URL."""
@@ -96,6 +176,9 @@ class ModelEntry:
             "provider_label": PROVIDER_LABELS.get(self.provider, self.provider),
             "model": self.model,
             **({"embed_model": self.embed_model} if self.provider == LOCAL else {}),
+            **({"api": self.api} if self.api != "chat" else {}),
+            "tools": self.tools,
+            "price": self.price.public() if self.price else None,
         }
 
 
@@ -164,6 +247,17 @@ def parse_catalog(raw: str | None, environ: dict[str, str] | None = None) -> lis
             raise CatalogError(f"{where}: max_output_tokens must be 256-256000.")
         if item.get("effort") is not None and provider != "anthropic":
             raise CatalogError(f"{where}: effort only applies to Claude.")
+        api = item.get("api", "chat")
+        if api not in APIS:
+            raise CatalogError(f"{where}: api must be chat or responses.")
+        if api == "responses" and provider not in ("openai", COMPATIBLE):
+            raise CatalogError(
+                f"{where}: the Responses API is only offered for openai and openai-compatible."
+            )
+        tools = item.get("tools", True)
+        if not isinstance(tools, bool):
+            raise CatalogError(f"{where}: tools must be true or false.")
+        price = parse_price(item["price"], where) if item.get("price") is not None else None
         label = (item.get("label") or "").strip() or (
             f"{item['model'].strip()} ({PROVIDER_LABELS[provider]})"
         )
@@ -178,6 +272,9 @@ def parse_catalog(raw: str | None, environ: dict[str, str] | None = None) -> lis
                 effort=(item.get("effort") or "").strip() or None,
                 max_output_tokens=limit,
                 embed_model=embed_model,
+                api=api,
+                tools=tools,
+                price=price,
             )
         )
     return entries
@@ -222,11 +319,44 @@ def chat_for_entry(entry: ModelEntry, settings: Settings) -> ChatProvider:
             api_key=key,
             timeout=settings.ai_timeout,
             hosted=hosted,
+            api=entry.api,
         )
     chat.catalog_id = entry.id  # type: ignore[attr-defined]
     # Every request to this model (planning answers and build steps) stays within it.
     chat.max_output_tokens = entry.max_output_tokens  # type: ignore[attr-defined]
+    # A model marked "tools": false never gets a build agent (ymer.factory.agent).
+    chat.tools = entry.tools  # type: ignore[attr-defined]
     return chat
+
+
+def default_price(settings: Settings) -> Price | None:
+    """``YMER_AI_DEFAULT_PRICE``: the price of the server's default model, if known."""
+    raw = getattr(settings, "ai_default_price", None)
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CatalogError(f"YMER_AI_DEFAULT_PRICE is not valid JSON: {exc}") from exc
+    return parse_price(data, "YMER_AI_DEFAULT_PRICE")
+
+
+def price_for(chat: Any, settings: Settings) -> Price | None:
+    """What one model costs, or None when nobody said (never taken as free)."""
+    if getattr(chat, "name", None) == "fake":
+        return Price(0, 0, 0, 0, "demo model, no charge")
+    catalog_id = getattr(chat, "catalog_id", None)
+    if catalog_id:
+        entry = find(settings, catalog_id)
+        return entry.price if entry is not None and entry.model == chat.model else None
+    if getattr(chat, "personal", False):
+        return None  # a person's own key and model: Ymer has no price for it
+    if getattr(chat, "model", None) == settings.ai_model:
+        try:
+            return default_price(settings)
+        except CatalogError:
+            return None
+    return None
 
 
 def default_entry(chat: ChatProvider | None) -> dict[str, Any] | None:

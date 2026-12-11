@@ -181,6 +181,7 @@ class Scheduler:
 
     def execute(self, chat: Any, toolbox: Any, context: str) -> None:
         self.chat, self.toolbox, self.context = chat, toolbox, context
+        self.meter = self._meter(chat)
         app = current_app._get_current_object() if has_app_context() else None
         running: dict[Future, Attempt] = {}
         with ThreadPoolExecutor(
@@ -404,6 +405,27 @@ class Scheduler:
                 return self._work_on(attempt)
         return self._work_on(attempt)
 
+    def _meter(self, chat: Any) -> Any:
+        """Reserves and records every model call of this run (ymer.factory.usage)."""
+        from ymer.factory.usage import Meter
+        from ymer.models import Page
+
+        page = self.session.get(Page, self.run.factory_id)
+        if page is None:
+            return None
+        run = self.run
+        return Meter(
+            self.session,
+            self.settings,
+            page.workspace_id,
+            chat,
+            "build",
+            factory_id=run.factory_id,
+            run_id=run.id,
+            run_cap=self.bench.budgets.max_tokens,
+            spent=lambda: run.tokens,
+        )
+
     def _work_on(self, attempt: Attempt) -> TaskEnd:
         self.local.bench = attempt.bench
         try:
@@ -451,6 +473,7 @@ class Scheduler:
                 guard=self.guard,
                 cancelled=self.cancel.is_set,
                 call_tool=self._call_tool,
+                meter=getattr(self, "meter", None),
             )
         finally:
             self.local.bench = None

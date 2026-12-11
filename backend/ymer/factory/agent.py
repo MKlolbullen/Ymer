@@ -8,11 +8,13 @@ and the files written so far, and works with these tools until it calls ``finish
   in the sandbox, never in Ymer's own process.
 
 The conversation is provider specific (:class:`AgentSession`): Claude uses tool use over
-the Messages API (``AnthropicAgent``), every other provider uses function calling over
-OpenAI-style Chat Completions (``ChatCompletionsAgent``: OpenAI, xAI, Gemini, Venice and
-self-hosted servers such as Ollama or vLLM), and the fake provider follows a script
-(``ymer.factory.fake_agent``). Everything a model sends back is untrusted: tool inputs are
-checked against their schema here before anything runs.
+the Messages API (``AnthropicAgent``), models marked ``"api": "responses"`` use function
+calling over OpenAI's Responses API (``ResponsesAgent``: the Codex models), every other
+provider uses function calling over OpenAI-style Chat Completions
+(``ChatCompletionsAgent``: OpenAI, xAI, Gemini, Venice and self-hosted servers such as
+Ollama or vLLM), and the fake provider follows a script (``ymer.factory.fake_agent``).
+Everything a model sends back is untrusted: tool inputs are checked against their schema
+here before anything runs.
 
 Each provider is a *driver* (``ymer.factory.runtime.protocol``): it opens sessions from a
 :class:`SessionSpec` whose tool list comes from the run's toolbox, so skills and
@@ -31,6 +33,7 @@ from ymer.ai.providers import (
     ChatProvider,
     OpenAICompatibleProvider,
     capped,
+    response_text,
 )
 from ymer.factory.runtime import schema
 from ymer.factory.runtime.protocol import (
@@ -256,7 +259,12 @@ class AnthropicAgent:
                 error = "Your reply was cut off. Write smaller files, or one file per call."
             calls.append(ToolCall(block.id, block.name, data, error))
         return AgentTurn(
-            text, calls, message.stop_reason or "end_turn", usage.weighted, usage=usage
+            text,
+            calls,
+            message.stop_reason or "end_turn",
+            usage.weighted,
+            usage=usage,
+            model_version=getattr(message, "model", None) or None,
         )
 
     def add_results(self, results: list[ToolResult]) -> None:
@@ -419,7 +427,10 @@ class ChatCompletionsAgent:
             # No usage from the server: estimate it, so an unknown count is never free.
             usage = Usage(input=_estimate_tokens(self.messages, self.tools), reported=False)
         stop = {"length": "max_tokens", "tool_calls": "tool_use"}.get(finish, "end_turn")
-        return AgentTurn(text or "", calls, stop, usage.weighted, usage=usage)
+        version = data.get("model") if isinstance(data.get("model"), str) else None
+        return AgentTurn(
+            text or "", calls, stop, usage.weighted, usage=usage, model_version=version
+        )
 
     def add_results(self, results: list[ToolResult]) -> None:
         for r in results:
@@ -432,13 +443,178 @@ class ChatCompletionsAgent:
         self.messages.append({"role": "user", "content": text})
 
 
+# --- OpenAI Responses API (the Codex models) ---------------------------------------------
+
+
+def response_tools(tools: list[dict]) -> list[dict]:
+    """Tools in the Responses API format (flat, not nested under ``function``)."""
+    return [
+        {
+            "type": "function",
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["input_schema"],
+            # Strict mode needs every property required; Ymer's schemas have optional
+            # ones, and every input is checked against its schema here anyway.
+            "strict": False,
+        }
+        for t in tools
+    ]
+
+
+def read_response_usage(raw: Any) -> Usage | None:
+    """Usage from a Responses API answer, or None when it has none."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("input_tokens"), int):
+        return None
+    total = raw["input_tokens"]
+    details = raw.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else 0
+    cached = min(cached, total) if isinstance(cached, int) and cached > 0 else 0
+    output = raw.get("output_tokens")
+    return Usage(
+        input=total - cached,
+        output=output if isinstance(output, int) else 0,
+        cache_read=cached,
+    )
+
+
+class ResponsesAgent:
+    """Function calling over OpenAI's Responses API (``/responses``), one request a step.
+
+    This is the driver for the Codex models (docs/engineering/adr/0001-codex-driver.md).
+    Nothing is kept at the provider between steps (``store: false``): each request sends
+    the whole conversation, and the model's reasoning comes back encrypted
+    (``reasoning.encrypted_content``) so it can be sent back without being stored there.
+    Tools are Ymer's own: the model asks for a call, the run's toolbox decides and runs
+    it, exactly as for the other drivers. Hosted tools of the provider (shell, web
+    search, code interpreter) are never offered.
+    """
+
+    capabilities = frozenset(
+        {
+            Capability.TOOLS,
+            Capability.PARALLEL_TOOLS,
+            Capability.PROMPT_CACHE,
+            Capability.THINKING,
+            Capability.USAGE,
+        }
+    )
+
+    def __init__(
+        self, provider: OpenAICompatibleProvider, spec: SessionSpec | None = None, **legacy: Any
+    ) -> None:
+        spec = spec or _legacy_spec(**legacy)
+        self.provider = provider
+        self.validate = _validator(spec)
+        # Instructions stay the same for every step, so the provider can cache them.
+        self.instructions = f"{spec.system}\n\n{spec.context}"
+        self.input: list[dict] = [{"role": "user", "content": spec.first}]
+        self.tools = response_tools(spec.tools)
+        self.max_tokens = getattr(provider, "max_output_tokens", None) or 32_000
+
+    def step(self) -> AgentTurn:
+        body = {
+            "instructions": self.instructions,
+            "input": self.input,
+            "tools": self.tools,
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            "include": ["reasoning.encrypted_content"],
+        }
+        data = self.provider.respond(body, self.max_tokens, retries=2)
+        if not isinstance(data, dict):
+            raise AiError("The AI provider sent an answer Ymer could not read.")
+        status = data.get("status") or "completed"
+        if status == "failed":
+            raise AiError("The AI provider could not finish the answer.")
+        details = data.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, dict) else None
+        text, refused = response_text(data)
+        if refused or reason == "content_filter":
+            raise AiRefused("The model declined to continue this build.")
+        cut = status == "incomplete" and reason == "max_output_tokens"
+
+        calls: list[ToolCall] = []
+        echoed: list[dict] = []
+        for item in data["output"]:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "reasoning":
+                echoed.append(item)  # sent back as it came, encrypted
+                continue
+            if kind == "message":
+                echoed.append(item)
+                continue
+            if kind != "function_call":
+                continue  # nothing else was offered, so nothing else is acted on
+            call_id = str(item.get("call_id") or f"call_{uuid.uuid4().hex[:24]}")
+            name = str(item.get("name") or "")
+            arguments = item.get("arguments")
+            try:
+                data_in = json.loads(arguments or "{}") if isinstance(arguments, str) else arguments
+            except json.JSONDecodeError:
+                data_in = None
+            error = (
+                self.validate(name, data_in)
+                if isinstance(data_in, dict)
+                else "The arguments were not a JSON object."
+            )
+            if cut:
+                error = "Your reply was cut off. Write smaller files, or one file per call."
+            calls.append(
+                ToolCall(call_id, name, data_in if isinstance(data_in, dict) else {}, error)
+            )
+            echoed.append(
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments
+                    if isinstance(arguments, str)
+                    else json.dumps(arguments or {}),
+                }
+            )
+        self.input.extend(echoed)
+
+        usage = read_response_usage(data.get("usage"))
+        if usage is None:
+            usage = Usage(
+                input=_estimate_tokens(self.instructions, self.input, self.tools), reported=False
+            )
+        stop = "max_tokens" if cut else ("tool_use" if calls else "end_turn")
+        version = data.get("model") if isinstance(data.get("model"), str) else None
+        return AgentTurn(text, calls, stop, usage.weighted, usage=usage, model_version=version)
+
+    def add_results(self, results: list[ToolResult]) -> None:
+        for r in results:
+            content = f"Error: {r.content}" if r.is_error else r.content
+            self.input.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": r.call_id,
+                    "output": content or "(no output)",
+                }
+            )
+
+    def nudge(self, text: str) -> None:
+        self.input.append({"role": "user", "content": text})
+
+
 class ProviderDriver:
     """A :class:`~ymer.factory.runtime.protocol.Driver` for one chat provider."""
 
     def __init__(self, chat: ChatProvider) -> None:
         self.chat = chat
-        if chat.name == "anthropic":
-            self.kind: Any = AnthropicAgent
+        if getattr(chat, "tools", True) is False:
+            self.kind: Any = None  # the catalog marks this model as unable to call tools
+        elif chat.name == "anthropic":
+            self.kind = AnthropicAgent
+        elif (
+            isinstance(chat, OpenAICompatibleProvider)
+            and getattr(chat, "api", "chat") == "responses"
+        ):
+            self.kind = ResponsesAgent
         elif isinstance(chat, OpenAICompatibleProvider):
             self.kind = ChatCompletionsAgent
         elif chat.name == "fake":
@@ -456,7 +632,8 @@ class ProviderDriver:
     def open(self, spec: SessionSpec) -> AgentSession:
         if self.kind is None:
             raise AiError(
-                f"Builds cannot use the {self.chat.name} provider: it has no tool calling here."
+                f"Builds cannot use {self.chat.model} ({self.chat.name}): "
+                "it has no tool calling here."
             )
         require(f"the {self.chat.name} provider", self.capabilities, spec.requires)
         return self.kind(self.chat, spec)
@@ -508,7 +685,12 @@ def check_tools(chat: ChatProvider) -> dict[str, Any]:
     Returns ``{"ok", "message", "tokens"}``; provider errors are raised as :class:`AiError`.
     """
     if not can_build(chat):
-        return {"ok": False, "message": "This provider has no build agent.", "tokens": 0}
+        message = (
+            "This model is marked as unable to call tools, so it can plan but not build."
+            if getattr(chat, "tools", True) is False
+            else "This provider has no build agent."
+        )
+        return {"ok": False, "message": message, "tokens": 0}
     agent = start_session(
         chat,
         context="This is a connection check, not a build.",
@@ -522,6 +704,9 @@ def check_tools(chat: ChatProvider) -> dict[str, Any]:
         agent.system[0]["text"] = CHECK_SYSTEM
     elif isinstance(agent, ChatCompletionsAgent):
         agent.messages[0]["content"] = CHECK_SYSTEM
+        agent.max_tokens = min(agent.max_tokens, 2_000)
+    elif isinstance(agent, ResponsesAgent):
+        agent.instructions = CHECK_SYSTEM
         agent.max_tokens = min(agent.max_tokens, 2_000)
     else:
         return {"ok": True, "message": "The demo model always works.", "tokens": 0}

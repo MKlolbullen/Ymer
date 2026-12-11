@@ -96,6 +96,7 @@ from ymer.factory.side_effects import effect_json, root_run_id
 from ymer.factory.side_effects import resolve as resolve_effect
 from ymer.factory.stacks import STACKS, stacks_json
 from ymer.factory.states import EndReason, move
+from ymer.factory.usage import usage_json
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
     DatabaseProperty,
@@ -883,6 +884,8 @@ def run_json(run: FactoryRun) -> dict:
         },
         "last_event": run.event_seq,
         "agent": run_agent_json(run),
+        # What its model calls used and cost, from the ledger (ymer.factory.usage).
+        "usage": usage_json(db_session, run_id=run.id),
     }
 
 

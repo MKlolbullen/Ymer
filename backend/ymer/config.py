@@ -130,6 +130,9 @@ class Settings(BaseSettings):
     # More chat models a Factory project can pick, besides the default above: a JSON list
     # (see ymer/ai/catalog.py). Keys are named by environment variable, never written here.
     ai_models: str | None = None
+    # What the default model costs, for the usage ledger's estimates: JSON like a catalog
+    # entry's "price" (US dollars per million tokens, with its source). Unset: unknown.
+    ai_default_price: str | None = None
     # Embeddings for semantic search and Q&A. Claude has no embeddings API, so this is
     # separate: "fake" (hashed bag of words, no network) or "openai" (an OpenAI-compatible
     # /embeddings endpoint, e.g. Ollama with nomic-embed-text).
@@ -230,6 +233,13 @@ class Settings(BaseSettings):
     # Tokens all Factory builds in one workspace may use per calendar month (UTC), unless
     # the workspace's owner sets its own limit. 0 means no limit.
     factory_workspace_monthly_tokens: int = 20_000_000
+    # Every model call of a build or review role reserves tokens against the run's and
+    # the workspace's budgets before it is sent (ymer.factory.usage), so builds running
+    # at the same time cannot spend past a limit. A call reserves at least this many, or
+    # more when the conversation's last turn cost more. A reservation a crashed worker
+    # never settled stops counting after the TTL.
+    factory_call_reserve_tokens: int = Field(default=20_000, ge=1_000, le=1_000_000)
+    factory_reservation_ttl_seconds: int = Field(default=1_800, ge=60)
     # Delivery (F4). Releases are pushed over HTTPS to these hosts only, with a token the
     # person types in for that push (never stored).
     factory_git_hosts: str = "github.com,gitlab.com,bitbucket.org,codeberg.org"
