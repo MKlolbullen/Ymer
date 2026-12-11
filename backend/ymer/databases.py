@@ -799,11 +799,11 @@ class Engine:
         if limit not in self._warned:
             self._warned.add(limit)
             log.warning(
-                "Reading database %s computed more than one read may (%s, at property %s): "
-                "the formula and rollup values after that are empty.",
-                prop.database_id,
+                "A read computed more than one read may (%s), at property %s of database "
+                "%s: the formula and rollup values after that are empty.",
                 limit,
                 prop.id,
+                prop.database_id,
             )
 
     # rollups

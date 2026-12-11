@@ -226,7 +226,7 @@ def test_the_work_of_one_read_is_bounded(client, team, projects, monkeypatch, ca
     got = by_title(client, team, team.tasks, p.t_title)
     assert [got[t][double] for t in titles] == [6, 10, None]
     assert [got[t][after] for t in titles] == [None, None, None]
-    assert caplog.text.count("computed more than one read may (work") == 1
+    assert caplog.text.count("computed more than one read may (work)") == 1
 
     # A rollup: a step for each row it reaches and a list item for each value it reads.
     monkeypatch.setattr("ymer.databases.MAX_READ_WORK", 2 * (STEP + LIST_ITEM) + 1)
@@ -280,7 +280,7 @@ def test_what_rollups_return_is_bounded_with_what_formulas_return(
     got = by_title(client, team, p.projects, p.p_title)
     assert got["Alpha"][every] == ["one" + w, "two" + w] and got["Beta"][every] is None
     assert (got["Alpha"][last], got["Alpha"][count]) == (None, 2)  # numbers are not text
-    assert caplog.text.count("computed more than one read may (size") == 1
+    assert caplog.text.count("computed more than one read may (size)") == 1
 
     # One value is not computed from more values than a read could return.
     monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 2 * ITEM_SIZE - 1)
