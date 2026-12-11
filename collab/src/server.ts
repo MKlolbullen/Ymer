@@ -5,7 +5,7 @@ import { Logger } from "@hocuspocus/extension-logger";
 import { Server, type Connection, type Hocuspocus } from "@hocuspocus/server";
 
 import { AccessDenied, Backend, DocumentGone, StoreRejected } from "./backend.ts";
-import type { Config } from "./config.ts";
+import { MAX_TIMER_MS, type Config } from "./config.ts";
 import { newCounters, renderMetrics } from "./metrics.ts";
 
 /** What each connection carries after authentication. */
@@ -69,10 +69,21 @@ function validSecret(value: unknown, expected: string): boolean {
 }
 
 /**
- * A document whose last save failed: how often, how to try again, and whether Flask
- * refused the document itself, in which case no retry is waiting.
+ * A save Flask refuses is tried again after this many times the longest pause between
+ * the retries of an outage (5 minutes with the defaults). The same bytes get the same
+ * answer, so there is no hurry, but the cause may be put right without the document
+ * changing: a collab secret that did not match, a size limit that was raised.
  */
-type Unsaved = { failures: number; timer: NodeJS.Timeout | null; again: () => unknown; refused: boolean };
+const REFUSED_RETRY_FACTOR = 10;
+
+/** A document whose last save failed. */
+type Unsaved = {
+  failures: number;
+  timer: NodeJS.Timeout | null;
+  again: () => unknown;
+  /** Flask refused the document itself, so it is tried again only now and then. */
+  refused: boolean;
+};
 
 /**
  * When a connection must next prove its access, since when it owes us a fresh token,
@@ -110,22 +121,24 @@ export function createServer(config: Config, backend = new Backend(config.backen
     entry.failures += 1;
     entry.again = again;
     entry.timer = null;
+    let delay: number;
     if (error instanceof StoreRejected) {
-      // Flask said no to the document as it is, and would say so again. No timer: the
-      // next attempt is the save Hocuspocus runs when the document changes, or the one
-      // at shutdown. The document stays in memory and counts as unsaved meanwhile.
+      // Flask said no to the document as it is, and would say so again right away. It
+      // stays in memory and counts as unsaved. It is tried again when it changes (the
+      // save Hocuspocus runs then), at a stop, and at long intervals in between.
+      delay = Math.min(REFUSED_RETRY_FACTOR * config.saveRetryMax, MAX_TIMER_MS);
       if (!entry.refused) {
         console.error(
-          `ymer-collab: Flask refuses to store document ${documentName} (HTTP ${error.status}). ` +
-            "It is kept in memory and tried again when it changes or the service stops.",
+          `ymer-collab: Flask refuses to store document ${documentName} (HTTP ${error.status}). It is kept in memory ` +
+            `and tried again every ${Math.round(delay / 1000)} seconds, when it changes and when the service stops.`,
         );
       }
       entry.refused = true;
-      return;
+    } else {
+      entry.refused = false;
+      delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax);
     }
-    entry.refused = false;
     if (stopped) return;
-    const delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax);
     entry.timer = setTimeout(() => {
       entry.timer = null;
       void again();

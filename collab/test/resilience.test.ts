@@ -306,8 +306,9 @@ test("a page that Flask says is gone is dropped instead of being retried for eve
 });
 
 for (const status of [400, 401, 413]) {
-  test(`a save Flask refuses with ${status} is not repeated on a timer, and the document is kept`, async () => {
-    const { server, ws, http: base } = await start({ saveRetry: 20, saveRetryMax: 40 });
+  test(`a save Flask refuses with ${status} is not repeated at the pace of an outage, and the document is kept`, async () => {
+    // An outage would be retried after 20, 40, 80 and 100 ms; a refusal only after a second.
+    const { server, ws, http: base } = await start({ saveRetry: 20, saveRetryMax: 100 });
     const errors: string[] = [];
     const logged = console.error;
     console.error = (...args: unknown[]) => void errors.push(args.join(" "));
@@ -342,6 +343,41 @@ for (const status of [400, 401, 413]) {
     }
   });
 }
+
+test("a refused save is tried again by itself now and then, so it is saved once the cause is fixed", async () => {
+  // A wrong collab secret (401) says nothing about the document. Once it is put right
+  // the document must be saved without anyone having to edit it again.
+  const { server, ws, http: base } = await start({ saveRetry: 20, saveRetryMax: 30 });
+  const errors: string[] = [];
+  const logged = console.error;
+  console.error = (...args: unknown[]) => void errors.push(args.join(" "));
+  try {
+    const alice = await connect(ws, "alice-token");
+    flask.putStatus = 401;
+    alice.doc.getText("t").insert(0, "written while the secret was wrong");
+    await until(() => flask.puts.length > 0, "the refused save");
+    alice.provider.destroy();
+    await until(() => server.hocuspocus.getConnectionsCount() === 0, "the client to leave");
+
+    // Ten times the longest pause of an outage: 300 ms here.
+    const first = Date.now();
+    await until(() => flask.puts.length >= 3, "two slow retries");
+    assert.ok(Date.now() - first >= 500, `two retries took ${Date.now() - first} ms`);
+    assert.equal(errors.filter((line) => line.includes("refuses to store")).length, 1, "said once, not on every attempt");
+    assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 1);
+
+    flask.putStatus = 204;
+    await until(() => flask.stored.has(DOC), "the save after the cause is fixed");
+    assert.equal(textOf(flask.stored.get(DOC)!), "written while the secret was wrong");
+    await until(() => server.hocuspocus.getDocumentsCount() === 0, "the saved document to unload");
+    assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 0);
+    const attempts = flask.puts.length;
+    await sleep(400);
+    assert.equal(flask.puts.length, attempts, "nothing is retried once the document is saved");
+  } finally {
+    console.error = logged;
+  }
+});
 
 test("a save Flask is too busy for is still repeated", async () => {
   const { ws } = await start();
