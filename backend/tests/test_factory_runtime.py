@@ -774,6 +774,7 @@ def test_connector_check_reports_approved_tools(app, client, team):
         client.post("/api/ai/connectors/nope/check", headers=team.editor.headers).status_code == 404
     )
 
+
 @pytest.mark.parametrize("path", ["/write-error", "/write-bad-content"])
 def test_ambiguous_write_stops_build_and_hides_arguments(app, client, team, monkeypatch, path):
     _planned(client, team)

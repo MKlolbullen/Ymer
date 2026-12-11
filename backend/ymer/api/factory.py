@@ -935,14 +935,17 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         raise Conflict("Approve the architecture and its tasks before building.")
     if _active_run(project) is not None:
         raise Conflict("A build is already running.")
-    if db_session.scalar(
-        select(FactorySideEffect.id)
-        .where(
-            FactorySideEffect.factory_id == project.page_id,
-            FactorySideEffect.status.in_(UNRESOLVED_STATUSES),
+    if (
+        db_session.scalar(
+            select(FactorySideEffect.id)
+            .where(
+                FactorySideEffect.factory_id == project.page_id,
+                FactorySideEffect.status.in_(UNRESOLVED_STATUSES),
+            )
+            .limit(1)
         )
-        .limit(1)
-    ) is not None:
+        is not None
+    ):
         raise Conflict("Reconcile unresolved connector changes before starting another build.")
     chat = factory_ai(project, "build").chat
     if chat is None:
