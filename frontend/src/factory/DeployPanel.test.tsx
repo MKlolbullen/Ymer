@@ -204,6 +204,65 @@ describe("deploy panel", () => {
     }
   });
 
+  it("offers a new login key for the same server while reconciliation is pending", async () => {
+    const target = {
+      kind: "ssh" as const,
+      auto_on_accept: true,
+      problem: "Remote state is uncertain.",
+      host: "203.0.113.7",
+      user: "deploy",
+      port: 2222,
+      public_port: 8080,
+      public_url: "https://shop.example.com",
+      url: "https://shop.example.com",
+      host_key: "ssh-ed25519 AAAAhost",
+      has_key: true,
+      public_key: "ssh-ed25519 AAAAold ymer-deploy-1",
+    };
+    // Not offered while nothing is wrong: the key is then changed with the form.
+    show(state({ target: { ...target, problem: null } }));
+    expect(screen.queryByRole("button", { name: "Make a new login key" })).toBeNull();
+    cleanup();
+
+    show(state({ target, reconciliation_required: true }));
+    // The form that could move the app stays away; only the repair is offered.
+    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Make a new login key" }));
+      expect(api).not.toHaveBeenCalled();
+      expect(confirm.mock.calls.at(-1)?.[0]).toContain("authorized_keys");
+      confirm.mockReturnValue(true);
+      api.mockResolvedValue(
+        state({
+          target: { ...target, public_key: "ssh-ed25519 AAAAnew ymer-deploy-2" },
+          reconciliation_required: true,
+        }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Make a new login key" }));
+      // Everything but the key is sent as it is stored: the app does not move.
+      await waitFor(() =>
+        expect(api).toHaveBeenCalledWith("/workspaces/ws/factories/page/deploy/target", {
+          method: "PUT",
+          json: {
+            kind: "ssh",
+            host: "203.0.113.7",
+            port: 2222,
+            user: "deploy",
+            public_port: 8080,
+            public_url: "https://shop.example.com",
+            auto_on_accept: true,
+            new_key: true,
+          },
+        }),
+      );
+      await screen.findByText("ssh-ed25519 AAAAnew ymer-deploy-2");
+      expect(screen.getByRole("button", { name: "Reconcile and take down" })).toBeTruthy();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
   it("lets an owner stop tracking an app whose server is gone, once asking it failed", async () => {
     const target = {
       kind: "ssh" as const,
