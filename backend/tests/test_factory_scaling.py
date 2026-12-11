@@ -299,14 +299,26 @@ def test_a_build_taken_from_a_stalled_worker_is_finished_once_by_another(live, o
     a = threading.Thread(target=work_once, args=(live,), name="worker-a")
     a.start()
     assert stalled.wait(60)
-    # A's lease runs out (no heartbeat news); B comes along.
-    with SessionLocal() as s:
-        s.execute(
-            update(FactoryRun)
-            .where(FactoryRun.id == run_id)
-            .values(lease_expires_at=func.clock_timestamp())
-        )
-        s.commit()
+    # A's lease runs out (no heartbeat news); B comes along. A's other task thread may
+    # still commit (and so renew the lease) before it too reaches the stall: expire the
+    # lease until it stays expired.
+    for _ in range(40):
+        with SessionLocal() as s:
+            s.execute(
+                update(FactoryRun)
+                .where(FactoryRun.id == run_id)
+                .values(lease_expires_at=func.clock_timestamp())
+            )
+            s.commit()
+        time.sleep(0.25)
+        with SessionLocal() as s:
+            expires = s.scalar(
+                select(FactoryRun.lease_expires_at > func.clock_timestamp()).where(
+                    FactoryRun.id == run_id
+                )
+            )
+        if not expires:
+            break
     done_by_a = _merged_titles(run_id)
     b = threading.Thread(target=lambda: [work_once(live) for _ in range(3)], name="worker-b")
     b.start()
