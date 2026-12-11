@@ -41,3 +41,14 @@ test("in the phone apps no link is built from the relay's address when the serve
   expect(screen.queryByLabelText("Private link")).toBeNull();
   expect(document.body.textContent).not.toContain(window.location.origin);
 });
+
+test("in the phone apps nothing is shown while the relay is still being asked", async () => {
+  app.inApp = true;
+  let answer: (response: Response) => void = () => {};
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+  const { container } = render(<ShareLink path="/portal/secret" />);
+  // Not the "could not find its server" text: that is for when the relay has no answer.
+  expect(container.textContent).toBe("");
+  answer(new Response(JSON.stringify({ server: "https://ymer.example.com" })));
+  await waitFor(() => expect(link()).toBe("https://ymer.example.com/portal/secret"));
+});

@@ -87,6 +87,7 @@ export function CopyLink({ url }: { url: string }) {
 export function ShareLink({ path }: { path: string }) {
   const origin = useShareOrigin();
   if (origin) return <CopyLink url={origin + path} />;
+  if (origin === null) return null;
   return (
     <p className="text-xs text-zinc-500">
       The app could not find its server's address. The link is that address followed by{" "}
