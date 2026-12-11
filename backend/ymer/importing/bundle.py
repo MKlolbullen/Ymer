@@ -41,9 +41,10 @@ MAX_FILES = 3000
 MAX_PAGES = 1000
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
-# Lists and objects inside each other in a JSON file. Tables, their schemas and mind maps
-# need a handful; reading them goes as deep as the file does, and Python only so far.
-MAX_JSON_LEVELS = 50
+# Lists and objects inside each other in a JSON file. Tables and their schemas need a
+# handful and a mind map two for each level of ideas, which other tools write dozens
+# deep; reading them goes as deep as the file does, and Python only some 500 that way.
+MAX_JSON_LEVELS = 200
 _ENCRYPTED = 0x1  # a zip entry's flag bit: its content needs a password
 
 DOC_EXTENSIONS = (".md", ".markdown")

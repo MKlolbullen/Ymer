@@ -1,6 +1,7 @@
 """Templates, imports (Markdown, Notion exports, CSV) and duplicating pages."""
 
 import io
+import json
 import zipfile
 from datetime import date
 
@@ -12,7 +13,7 @@ from tests.factories import make_page, make_user, make_workspace
 from tests.fakes import FakeS3
 from ymer.content import FRAGMENT, outline
 from ymer.documents import save_state
-from ymer.importing.bundle import ImportProblem, build_plan, read_uploads
+from ymer.importing.bundle import MAX_JSON_LEVELS, ImportProblem, build_plan, read_uploads
 from ymer.importing.markdown import Asset, Mention, blocks_preview, markdown_to_state, prepare
 from ymer.importing.tables import csv_spec, parse_date
 from ymer.models import (
@@ -681,3 +682,24 @@ def test_json_nested_without_end_is_not_a_server_error(app, client, team, depth)
     assert sorted(p["title"] for p in resp.get_json()["pages"]) == ["Good", "T"]
     resp = upload(client, team, {"Map.mindmap.json": f'{{"title": "M", "ideas": {deep}}}'})
     assert resp.status_code == 422 and "not a valid mind map" in resp.get_json()["message"]
+
+
+@pytest.mark.db
+def test_a_mind_map_many_levels_deep_is_still_imported(app, client, team):
+    # Other tools write mind maps dozens of levels deep. The first levels are kept, as
+    # they always were, and the file is not refused for the rest: it was from 25 levels
+    # on, while any JSON nested past 50 lists and objects counted as nested without end.
+    app.extensions["s3"] = FakeS3()
+    node: dict = {"label": "leaf"}
+    for level in range(80):
+        node = {"label": f"level {level}", "children": [node]}
+    spec = json.dumps({"title": "Deep", "ideas": [node]})
+    resp = upload(client, team, {"Map.mindmap.json": spec})
+    assert resp.status_code == 201, resp.get_json()
+    assert [(p["title"], p["type"]) for p in resp.get_json()["pages"]] == [("Deep", "mindmap")]
+
+    # As deep as JSON is read at all, a table's cell is still written out.
+    deep = "[" * (MAX_JSON_LEVELS - 2) + '"x"' + "]" * (MAX_JSON_LEVELS - 2)
+    resp = upload(client, team, {"Cells.json": f'[{{"Name": "one", "Cell": {deep}}}]'})
+    assert resp.status_code == 201, resp.get_json()
+    assert [p["title"] for p in resp.get_json()["pages"]] == ["Cells"]
