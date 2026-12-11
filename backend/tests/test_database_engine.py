@@ -147,7 +147,8 @@ def test_an_expensive_formula_is_empty_and_a_deep_one_is_refused(client, team, p
 def test_the_text_formulas_return_in_one_read_is_bounded(client, team, projects, monkeypatch):
     # One formula may build 100 000 characters, for every row and for every formula
     # property: a few thousand rows of that is gigabytes in one response. Past the limit
-    # for one read the text results are empty; numbers are still computed.
+    # for one read the values still to come are empty. Numbers too: a length or a count
+    # of text that was left empty would be a wrong number, not a missing one.
     p = projects
     wide = add_property(
         client,
@@ -175,7 +176,7 @@ def test_the_text_formulas_return_in_one_read_is_bounded(client, team, projects,
         "two" + "w" * 60,
         None,
     ]
-    assert [got[t][count["id"]] for t in ("one", "two", "three")] == [63, 63, 0]
+    assert [got[t][count["id"]] for t in ("one", "two", "three")] == [None, None, None]
 
 
 def formula(client, team, database_id, name, expression):
@@ -390,13 +391,25 @@ def test_what_rollups_return_is_bounded_with_what_formulas_return(
     monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 63 + 63 + 65 + 2 * (ITEM_SIZE + 63))
     got = by_title(client, team, p.projects, p.p_title)
     assert got["Alpha"][every] == ["one" + w, "two" + w] and got["Beta"][every] is None
-    assert (got["Alpha"][last], got["Alpha"][count]) == (None, 2)  # numbers are not text
+    # Nothing after that is computed: a count of values would be of what was left out.
+    assert (got["Alpha"][last], got["Alpha"][count]) == (None, None)
     assert caplog.text.count("computed more than one read may (size)") == 1
 
-    # One value is not computed from more values than a read could return.
+
+def test_a_rollup_does_not_read_more_values_than_a_read_could_return(
+    client, team, projects, monkeypatch, caplog
+):
+    # Also when it only counts them: two relations can lead to the same rows many times
+    # over, each time with all their values.
+    p = projects
+    count = rollup_of(client, team, p.projects, "Count", p.reverse["id"], p.points, "count_values")
+    monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 2 * ITEM_SIZE)
+    got = by_title(client, team, p.projects, p.p_title)
+    assert (got["Alpha"][count], got["Beta"][count]) == (2, 1)
     monkeypatch.setattr("ymer.databases.MAX_COMPUTED", 2 * ITEM_SIZE - 1)
     got = by_title(client, team, p.projects, p.p_title)
-    assert (got["Alpha"][count], got["Beta"][count]) == (None, 1)
+    assert (got["Alpha"][count], got["Beta"][count]) == (None, None)
+    assert caplog.text.count("computed more than one read may (size)") == 1
 
 
 def test_rollups_of_rollups_cannot_multiply_without_end(client, team, monkeypatch):

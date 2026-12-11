@@ -840,6 +840,12 @@ class Engine:
 
     # what one read may compute
 
+    def _stopped(self, prop: DatabaseProperty) -> bool:
+        """True once this read has passed a limit: what is computed after that is empty,
+        numbers as well. A count or a length of values that were left empty would be a
+        wrong number, which is worse than a missing one."""
+        return bool(self._warned) or self._spent(prop) or self._full(prop)
+
     def _spent(self, prop: DatabaseProperty) -> bool:
         """True once this read has done the work it may (MAX_READ_WORK)."""
         if self._work.left > 0:
@@ -925,7 +931,7 @@ class Engine:
         # read. A row that the work runs out on is empty, and so is every row after it.
         out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
-            if self._spent(prop) or (function == "show_original" and self._full(prop)):
+            if self._stopped(prop):
                 break
             reached = [row.id]
             for links, conditions in checks:
@@ -1022,7 +1028,7 @@ class Engine:
             columns[name] = self.plain_column(ref) if ref is not None else {}
         out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
-            if self._spent(prop):
+            if self._stopped(prop):
                 break
             value = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid), self._work)
             out[row.id] = self._kept(prop, value)
