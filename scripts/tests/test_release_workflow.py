@@ -593,6 +593,45 @@ class UploadedAssetsTests(unittest.TestCase):
                 self.assertIn("sha256sum --check --ignore-missing SHA256SUMS", block)
                 self.assertEqual(body.count("## Installing"), 1)
 
+    def test_create_then_retry_leaves_one_installing_section(self):
+        # The real sequence: this job creates the draft, then runs again on it.
+        generated = "\n\n## What's Changed\n* A change\n"
+        for notes in ("### Fixed\n\n- A bug.\n", ""):
+            with self.subTest(notes=notes), tempfile.TemporaryDirectory() as temp:
+                first, second = Path(temp, "first"), Path(temp, "second")
+                first.mkdir()
+                second.mkdir()
+                calls = self.run_release_notes(first, changelog_notes=notes)
+                create = next(call for call in calls if call[:2] == ["release", "create"])
+                # GitHub puts its generated notes after the text given with --notes.
+                created = ((first / "body.md").read_text() if notes
+                           else create[create.index("--notes") + 1] + generated)
+                self.run_release_notes(second, existing=created, changelog_notes=notes)
+                body = (second / "body.md").read_text()
+                self.assertEqual(body.count("## Installing"), 1, body)
+                self.assertEqual(body.count("<!-- ymer-installing -->"), 1)
+                self.assertIn("A bug." if notes else "A change", body)
+                self.assertEqual(body.count("A bug."), 1 if notes else 0)
+
+    def test_draft_without_a_description_gets_the_changelog_notes(self):
+        notes = "### Fixed\n\n- A bug.\n"
+        # Only white space, or nothing but this job's own Installing section.
+        own = "<!-- ymer-installing -->\n## Installing\n\n- Old.\n<!-- /ymer-installing -->\n"
+        for existing in ("\n", own):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self.run_release_notes(root, existing=existing, changelog_notes=notes)
+                body = (root / "body.md").read_text()
+                self.assertTrue(body.startswith(notes), body)
+                self.assertEqual(body.count("## Installing"), 1)
+                self.assertNotIn("- Old.", body)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.run_release_notes(root, existing="My own notes.\n", changelog_notes=notes)
+            body = (root / "body.md").read_text()
+            self.assertTrue(body.startswith("My own notes."))
+            self.assertNotIn("A bug.", body)
+
     def test_retry_replaces_the_installing_section_this_job_wrote(self):
         # WINDOWS_SIGNED is true in these runs: the stale "not code-signed" line must go.
         stale = ("## Installing\n\n- **Windows:** the installers are not code-signed.\n"

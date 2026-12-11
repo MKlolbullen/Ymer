@@ -1525,6 +1525,10 @@ jobs:
                               len(lines))
                   if any("gh attestation verify" in line for line in lines[first:last]):
                       body = "".join(lines[:first] + lines[last:])
+          # A draft saved without a description gets the CHANGELOG section, as a
+          # draft this job creates does. Text the owner wrote is never replaced.
+          if not body.strip():
+              body = Path("notes.md").read_text()
           signing = Path("signing.md").read_text()
           Path("body.md").write_text(body.rstrip() + "\n\n" + start + "\n## Installing\n\n" + signing + end + "\n")
           PYNOTES
