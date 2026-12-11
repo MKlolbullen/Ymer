@@ -289,10 +289,13 @@ def _payment_row(session: Session, provider: str, ids: list[str]) -> BillingPaym
     ids = [i for i in ids if i]
     if not ids:
         return None
+    # Several ids can name several rows (one Stripe PaymentIntent may pay more than one
+    # invoice). The oldest, so every event about that payment lands on the same row.
     return session.scalar(
-        select(BillingPayment).where(
-            BillingPayment.provider == provider, BillingPayment.provider_payment_id.in_(ids)
-        )
+        select(BillingPayment)
+        .where(BillingPayment.provider == provider, BillingPayment.provider_payment_id.in_(ids))
+        .order_by(BillingPayment.created_at, BillingPayment.id)
+        .limit(1)
     )
 
 
@@ -615,9 +618,10 @@ def gate_problem(session: Session, customer_id: uuid.UUID, step: str) -> str | N
             for r in spent[:3]
         )
         what = "Approving the brief" if step == "approve" else "Delivery"
+        it = "it" if len(spent) == 1 else "them"
         parts.append(
             f"{what} waits for {names}, which the customer can no longer pay. An owner can "
-            "stop waiting for it under the customer's payments."
+            f"stop waiting for {it} under the customer's payments."
         )
     return " ".join(parts)
 

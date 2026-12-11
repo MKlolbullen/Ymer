@@ -10,6 +10,7 @@ import json
 import threading
 import time
 import zipfile
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
@@ -1301,6 +1302,51 @@ def test_a_gate_names_what_the_customer_can_still_pay_and_what_they_cannot(clien
     problem = service.gate_problem(db_session, customer_id, "delivery")
     assert problem.startswith("Delivery waits for the customer to pay “Final invoice”.")
     assert "“Deposit” (refunded)" in problem
+    assert problem.endswith("An owner can stop waiting for it under the customer's payments.")
+
+    # Two the customer can no longer pay are "them", not "it".
+    second = _ask(client, shop, title="Design fee", gate="approve")
+    _refund_once(client, second, 2, _pay_once(client, second, 2))
+    db_session.expire_all()
+    problem = service.gate_problem(db_session, customer_id, "delivery")
+    assert "“Deposit” (refunded)" in problem and "“Design fee” (refunded)" in problem
+    assert problem.endswith("An owner can stop waiting for them under the customer's payments.")
+    # Approving the brief waits for one of them only.
+    problem = service.gate_problem(db_session, customer_id, "approve")
+    assert problem == (
+        "Approving the brief waits for “Design fee” (refunded), which the customer can no "
+        "longer pay. An owner can stop waiting for it under the customer's payments."
+    )
+
+
+def test_a_refund_named_by_two_recorded_payments_goes_to_the_older_one(client, shop):
+    # Stripe lets one PaymentIntent pay several invoices. Ymer's own checkouts never do
+    # that, but should both be on record, the refund goes to the same one every time.
+    made, _sub, _invoice = _stripe_subscription(client, shop)
+    request = db_session.get(PaymentRequest, made["id"])
+    now = service._now()
+    # The newer one is stored first and sorts first by id, so only the order asked for
+    # can put the older one ahead.
+    for payment_id, age in (("in_a_newer", 0), ("in_z_older", 1)):
+        db_session.add(
+            BillingPayment(
+                workspace_id=request.workspace_id,
+                request_id=request.id,
+                provider="stripe",
+                provider_payment_id=payment_id,
+                amount=4900,
+                currency="usd",
+                status="succeeded",
+                created_at=now - timedelta(days=age),
+            )
+        )
+        db_session.flush()
+    db_session.commit()
+    for ids in (["in_a_newer", "in_z_older"], ["in_z_older", "in_a_newer"]):
+        assert service._payment_row(db_session, "stripe", ids).provider_payment_id == "in_z_older"
+    only = service._payment_row(db_session, "stripe", ["in_a_newer"])
+    assert only.provider_payment_id == "in_a_newer"
+    assert service._payment_row(db_session, "stripe", ["", "in_none"]) is None
 
 
 def test_another_customers_payment_cannot_be_waived(client, shop):
