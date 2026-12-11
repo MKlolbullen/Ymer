@@ -22,9 +22,13 @@ set -euo pipefail
 app=$(readlink -f -- "${1:?usage: new-window-smoke.sh <ymer-desktop binary or .AppImage>}")
 work=$(mktemp -d)
 pids=()
+window_pid=
+gone() { ! kill -0 "$1" 2>/dev/null; }
 cleanup() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
+  # Started by an AppImage, the app is not this shell's child to wait for.
+  if [[ -n "$window_pid" ]]; then wait_for 10 gone "$window_pid" || true; fi
   # WebKit's helper processes may still be writing the profile for a moment.
   sleep 1
   rm -rf "$work" 2>/dev/null || true
@@ -37,13 +41,17 @@ fail() {
   echo "--- app log"; tail -n 40 "$work/app.log" 2>/dev/null || true
   exit 1
 }
+# Runs the command again on every try, so give it a command that looks afresh:
+# a "$(...)" among the arguments is worked out once, before the first try.
 wait_for() { # <seconds> <command...>
   local seconds=$1; shift
   for _ in $(seq 1 "$((seconds * 5))"); do "$@" && return 0; sleep 0.2; done
   return 1
 }
+requested() { grep -q "^$1 " "$work/requests.log"; } # <path the test server was asked for>
 
-# The test page: one full-window link or button, chosen by the file "mode".
+# The test page: one full-window link or button, chosen by the file "mode". Each
+# page asks for /ready-<mode> once it is there to click.
 cat >"$work/server.py" <<'EOF'
 import http.server, pathlib, sys
 work = pathlib.Path(sys.argv[1])
@@ -60,7 +68,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(work / "requests.log", "a") as log:
             log.write(f"{self.path} {self.headers.get('User-Agent', '')[:40]}\n")
         mode = (work / "mode").read_text().strip()
-        body = f"<!doctype html><meta charset=utf-8><title>test</title><body>{PAGES[mode]}".encode()
+        ready = f"<script>fetch('/ready-{mode}')</script>"
+        body = f"<!doctype html><meta charset=utf-8><title>test</title><body>{PAGES[mode]}{ready}".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -103,8 +112,13 @@ export WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_
 data_dirs=/usr/local/share:/usr/share
 export XDG_DATA_DIRS="$data_dirs"
 unset GTK_THEME
-# CI runners and containers have no FUSE: unpack an AppImage instead of mounting it.
-if [[ "$app" == *.AppImage ]]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
+# CI runners and containers have no FUSE: the AppImage unpacks itself instead of
+# mounting. It unpacks 250 MB under TMPDIR and leaves them there when the app is
+# stopped instead of quit, so that goes in the work folder too.
+if [[ "$app" == *.AppImage ]]; then
+  export APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR="$work/tmp"
+  mkdir -p "$TMPDIR"
+fi
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
@@ -116,11 +130,14 @@ start_app() {
   window=$(xdotool search --onlyvisible --name '^Ymer$' | head -n1)
   # An AppImage starts the app as a child, so ask the window whose it is.
   window_pid=$(xdotool getwindowpid "$window")
+  pids+=("$window_pid")
   sleep 3
 }
+# Stopping only what was started would leave an AppImage's app running.
 stop_app() {
-  kill "$app_pid" 2>/dev/null || true
+  kill "$window_pid" "$app_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
+  wait_for 10 gone "$window_pid" || fail "the app did not stop"
 }
 # Clicks the middle of the window, below the menu bar.
 click_page() {
@@ -128,8 +145,14 @@ click_page() {
   xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT / 2))" click 1
 }
 app_windows() { xdotool search --onlyvisible --pid "$window_pid" 2>/dev/null | wc -l; }
-# grep -c prints 0 itself when nothing matches.
-page_loads() { grep -c '^/ ' "$work/requests.log" 2>/dev/null || true; }
+# Reloads the window as the page for <mode>.
+show_page() {
+  echo "$1" >"$work/mode"
+  xdotool key ctrl+r
+  wait_for 20 requested "/ready-$1" || fail "the page did not reload"
+  # Time to draw. It also keeps the clicks apart: the app opens one link a second.
+  sleep 2
+}
 
 start_app
 eval "$(xdotool getwindowgeometry --shell "$window")"
@@ -137,7 +160,7 @@ xdotool mousemove "$((X + WIDTH / 2))" "$((Y + HEIGHT / 2))"
 xdotool windowfocus --sync "$window" 2>/dev/null || true
 xdotool type --delay 20 "http://127.0.0.1:$port"
 xdotool key Return
-wait_for 20 grep -q '^/ ' "$work/requests.log" || fail "the app did not open the test server from its picker"
+wait_for 20 requested /ready-blank || fail "the app did not open the test server from its picker"
 sleep 2
 windows_at_start=$(app_windows)
 
@@ -160,21 +183,18 @@ grep -qx "XDG_DATA_DIRS=$data_dirs" "$work/browser.env" ||
   fail "the browser got $(grep '^XDG_DATA_DIRS=' "$work/browser.env" || echo 'no XDG_DATA_DIRS'), not XDG_DATA_DIRS=$data_dirs"
 echo "new-window-smoke: the browser got the environment the app was started with${appdir:+ (AppImage unpacked at $appdir)}"
 
-for mode in winopen blob; do
-  echo "$mode" >"$work/mode"
-  loads=$(page_loads)
-  xdotool key ctrl+r
-  wait_for 20 test "$(page_loads)" -gt "$loads" || fail "the page did not reload"
-  sleep 2
-  click_page
-done
+show_page winopen
+click_page
 wait_for 15 grep -qx "http://127.0.0.1:$port/opened-winopen" "$work/browser.log" ||
   fail "window.open did not reach the browser"
-wait_for 10 grep -q '^/clicked-winopen ' "$work/requests.log" || fail "the window.open click did not finish"
+wait_for 10 requested /clicked-winopen || fail "the window.open click did not finish"
 sleep 1
 if grep -q '/opened-second$' "$work/browser.log"; then fail "a second window.open in the same click reached the browser"; fi
 echo "new-window-smoke: window.open opened in the browser, one tab for one click"
-wait_for 10 grep -q '^/clicked-blob ' "$work/requests.log" || fail "the blob button was not clicked"
+
+show_page blob
+click_page
+wait_for 10 requested /clicked-blob || fail "the blob button was not clicked"
 sleep 2
 if grep -qv '^http' "$work/browser.log"; then fail "something other than a web address reached the browser"; fi
 [[ "$(app_windows)" -le "$windows_at_start" ]] || fail "the app opened another window"
