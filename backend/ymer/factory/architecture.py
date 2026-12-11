@@ -38,7 +38,10 @@ chose), and keep the design as small as the brief allows: few components, a plai
 model, and tasks a developer could finish in under a day each (S: an hour or two, M:
 half a day, L: a day). Tasks name the component they belong to, list the tasks they
 depend on by title, and together cover every must-have feature, plus project setup and
-tests. Do not add features the brief does not ask for.
+tests. Independent tasks are built at the same time by separate agents, so list only the
+dependencies a task really has (usually the setup task and the tasks whose code it uses),
+and prefer tasks that touch different files. Do not add features the brief does not ask
+for.
 For a stack with a user interface, also give the design direction, so the app looks made
 for this product rather than generic: its personality in a few words (for example "calm,
 trustworthy, clinical" or "playful and bold"), an accent colour as #rrggbb that fits the

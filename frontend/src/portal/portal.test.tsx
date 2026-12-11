@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 
 import { eventTitle, type CustomerEvent } from "./api";
+import { LostLinkPage } from "./LostLinkPage";
 import { Timeline } from "./PortalPage";
 
 const event = (extra: Partial<CustomerEvent>): CustomerEvent => ({
@@ -36,5 +37,22 @@ describe("customer portal", () => {
     );
     expect(screen.getByText("Looking at it today.")).toBeTruthy();
     expect(screen.getByText(/You sent the request in/)).toBeTruthy();
+  });
+
+  it("asks for a lost link by email without saying whether there are projects", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ sent: true }), { status: 202 }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      render(<LostLinkPage />);
+      fireEvent.change(screen.getByLabelText("Email"), { target: { value: " grace@example.com " } });
+      fireEvent.click(screen.getByRole("button", { name: /Email me a new link/ }));
+      expect(await screen.findByText("Check your inbox")).toBeTruthy();
+      const [url, init] = fetch.mock.calls[0]!;
+      expect(String(url)).toMatch(/\/portal\/lost-link$/);
+      expect(JSON.parse(init.body)).toEqual({ email: "grace@example.com" });
+      expect(init.credentials).toBe("omit");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -2,11 +2,9 @@
  * Stage F4: review a passed build and approve it as a release, then deliver releases:
  * download a zip, preview a web app in an isolated frame, or push to a git repository.
  */
-import { CircleCheck } from "lucide-react";
 import { useState } from "react";
 import { useSearchParams } from "react-router";
 
-import { Icon } from "@/components/icons";
 import { LineagePanel } from "@/lineage/LineagePanel";
 import { apiOrigin, downloadFromApi } from "@/lib/api";
 import { formatDateTime, timeAgo } from "@/lib/format";
@@ -15,6 +13,7 @@ import type { Page } from "@/lib/types";
 import { Checks } from "./Checks";
 import { DeployPanel } from "./DeployPanel";
 import { LivePreviewPanel } from "./LivePreviewPanel";
+import { HandoffChecklist, ImportRepository, Push } from "./Portability";
 import {
   canBuild,
   previewLink,
@@ -241,96 +240,6 @@ function StaticPreview({ page, release }: { page: Page; release: FactoryRelease 
   );
 }
 
-function Push({ page, factory: f, release }: { page: Page; factory: Factory; release: FactoryRelease }) {
-  const { push } = useFactoryMutations(page.workspace_id, page.id);
-  const [remote, setRemote] = useState(f.delivery.git_remote ?? "");
-  const [branch, setBranch] = useState(f.delivery.git_branch ?? "main");
-  const [token, setToken] = useState("");
-  const last = push.data?.push ?? null;
-
-  return (
-    <div className="mt-5">
-      <h3 className="mb-1 text-sm font-medium">Push to a git repository</h3>
-      <p className="mb-2 text-xs text-zinc-500">
-        Ymer adds one commit with this release on top of the branch, or starts the branch. It never force-pushes. The
-        token is used for this push only and is not saved. Allowed hosts: {f.delivery.git_hosts.join(", ") || "none"}.
-      </p>
-      {f.can_edit && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            push.mutate({ number: release.number, remote, branch, token }, { onSuccess: () => setToken("") });
-          }}
-          className="grid gap-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]"
-        >
-          <label className="text-xs">
-            <span className="mb-1 block text-zinc-600 dark:text-zinc-400">Repository URL</span>
-            <input
-              value={remote}
-              onChange={(e) => setRemote(e.target.value)}
-              placeholder="https://github.com/your-team/lunch-vote.git"
-              required
-              className={input}
-            />
-          </label>
-          <label className="text-xs">
-            <span className="mb-1 block text-zinc-600 dark:text-zinc-400">Branch</span>
-            <input value={branch} onChange={(e) => setBranch(e.target.value)} required className={input} />
-          </label>
-          <label className="text-xs sm:col-span-2">
-            <span className="mb-1 block text-zinc-600 dark:text-zinc-400">Access token with write access</span>
-            <input
-              type="password"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              autoComplete="off"
-              placeholder="Used once, never stored"
-              className={input}
-            />
-          </label>
-          <div className="sm:col-span-2">
-            <button type="submit" disabled={push.isPending || !remote.trim()} className={secondary}>
-              {push.isPending ? "Pushing…" : `Push release ${release.number}`}
-            </button>
-          </div>
-        </form>
-      )}
-      {push.isError && (
-        <p role="alert" className="mt-2 text-sm text-rose-600">
-          {errorText(push.error, "The push failed.")}
-        </p>
-      )}
-      {last && last.status !== "failed" && (
-        <p className="mt-2 text-sm text-emerald-700 dark:text-emerald-400">
-          <Icon icon={CircleCheck} className="mr-1 inline-block align-[-3px]" />
-          {last.status === "pushed"
-            ? `Pushed to ${last.branch} as ${last.commit_sha?.slice(0, 7)}.`
-            : `${last.branch} already has this release (${last.commit_sha?.slice(0, 7)}).`}
-        </p>
-      )}
-      {release.pushes.length > 0 && (
-        <ul className="mt-3 space-y-1 text-xs" aria-label="Pushes">
-          {release.pushes.map((p) => (
-            <li key={p.id} className="flex flex-wrap gap-x-2 text-zinc-600 dark:text-zinc-400">
-              <span className={p.status === "failed" ? "text-rose-600" : "text-emerald-700 dark:text-emerald-400"}>
-                {p.status === "pushed" ? "Pushed" : p.status === "unchanged" ? "Up to date" : "Failed"}
-              </span>
-              <span className="font-mono">
-                {p.remote.replace(/^https:\/\//, "")} · {p.branch}
-                {p.commit_sha ? ` · ${p.commit_sha.slice(0, 7)}` : ""}
-              </span>
-              <span title={formatDateTime(p.created_at)}>
-                {p.pushed_by?.display_name ?? "Someone"}, {timeAgo(p.created_at)}
-              </span>
-              {p.error && <span className="basis-full text-rose-600">{p.error}</span>}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) {
   const latest = f.delivery.latest_release;
   const releases = useReleases(page.workspace_id, page.id, f.delivery.release_count > 1);
@@ -385,8 +294,9 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
               </button>
             </div>
             <p className="mt-2 text-xs text-zinc-500">
-              The zip adds RELEASE.md with how to run it, a .gitignore and, for apps that run in a container, a
-              Dockerfile.
+              The zip adds what the customer needs to own the app without Ymer: RELEASE.md, a README, a dev container,
+              architecture docs, a runbook, AGENTS.md, licence notices, an SBOM and the product manifest
+              (.ymer/product.yaml), plus a Dockerfile for apps that run in a container.
             </p>
             {downloadError && (
               <p role="alert" className="mt-2 text-sm text-rose-600">
@@ -394,6 +304,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
               </p>
             )}
           </div>
+          <HandoffChecklist key={`handoff-${latest.id}`} page={page} release={latest} />
           <LineagePanel key={latest.id} workspaceId={page.workspace_id} kind="release" id={latest.id} />
           <Preview key={latest.id} page={page} release={latest} />
           <DeployPanel key={`deploy-${latest.id}`} page={page} factory={f} release={latest} />
@@ -434,6 +345,7 @@ export function Deliver({ page, factory: f }: { page: Page; factory: Factory }) 
           )}
         </>
       )}
+      {(latest || f.can_edit) && <ImportRepository page={page} factory={f} />}
     </Section>
   );
 }

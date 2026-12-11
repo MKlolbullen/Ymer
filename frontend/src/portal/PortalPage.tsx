@@ -1,6 +1,6 @@
 import { Check, Download, ExternalLink, MessageSquare } from "lucide-react";
 import { useState, type FormEvent, type JSX } from "react";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
 
 import { Icon } from "@/components/icons";
 import { LivePreviewPanel } from "@/factory/LivePreviewPanel";
@@ -298,7 +298,13 @@ export function PortalPage() {
     return (
       <PortalShell>
         <h1 className="text-xl font-semibold">This link is not valid</h1>
-        <p className="mt-2 text-sm text-zinc-500">It may have been replaced by a newer one. Ask the team to send you a new link.</p>
+        <p className="mt-2 text-sm text-zinc-500">
+          It may have been replaced by a newer one. Ask the team to send you a new link, or{" "}
+          <Link to="/portal" className="text-brand-600 underline">
+            get one by email
+          </Link>
+          .
+        </p>
       </PortalShell>
     );
   }

@@ -118,7 +118,10 @@ export function IntakePage() {
           {done && (
             <>
               <p className="mt-5 text-sm font-medium">Your private project link</p>
-              <p className="mb-2 text-xs text-zinc-500">Keep it safe: anyone with this link can see and act on your project. It is shown only once.</p>
+              <p className="mb-2 text-xs text-zinc-500">
+                Keep it safe: anyone with this link can see and act on your project.{" "}
+                {info.emails ? `We also emailed it to ${answers.email.trim()}.` : "It is shown only once."}
+              </p>
               <CopyLink url={absolute(done)} />
               <Link to={done} className="mt-4 inline-block rounded-md bg-brand-600 px-4 py-2 text-sm font-medium text-on-brand hover:bg-brand-700">
                 Open your project page

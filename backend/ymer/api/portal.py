@@ -16,13 +16,16 @@ For one factory that came in through the portal, under
 - ``POST   /decline``     {reason}: turn it down, with a reason the customer reads (editor)
 - ``POST   /close``       mark it finished; the customer can still read it (editor)
 - ``POST   /messages``    {body}: write to the customer (commenter)
-- ``POST   /link``        a new private link for the customer, shown once (editor)
+- ``POST   /link``        {email?}: a new private link for the customer, shown once and
+                         emailed to them when email is on (editor)
 - ``DELETE /link``        turn the customer's link off (editor)
 
 Public, with no Ymer account (the link is the credential):
 
 - ``GET  /api/intake/<form token>``                     the form's title and intro
 - ``POST /api/intake/<form token>``                     send in an idea; answers the private link
+- ``POST /api/portal/lost-link``                        {email}: email new links to the
+                                                         projects sent in from that address
 - ``GET  /api/portal/<secret>``                         the customer's project
 - ``POST /api/portal/<secret>/messages``                {body}
 - ``POST /api/portal/<secret>/questions/<id>``          {answer}
@@ -35,6 +38,9 @@ Public, with no Ymer account (the link is the credential):
 The public routes send no cookies' worth of trust: a signed-in member's session is
 ignored there, nothing is cached, and the secret never reaches logs through a referrer.
 They are rate limited per address and per link.
+
+When the server can send email (``ymer.mail``), customers and the team are told about
+each step by email (``ymer.portal_mail``); without it, links are passed on by hand.
 """
 
 import re
@@ -46,7 +52,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from werkzeug.exceptions import BadRequest, Conflict, NotFound, UnprocessableEntity
 
-from ymer import audit, ratelimit
+from ymer import audit, mail, ratelimit
 from ymer.ai.indexing import mark_dirty
 from ymer.api.factory import _factory, ensure_project
 from ymer.api.validation import parse_body
@@ -92,7 +98,9 @@ from ymer.portal import (
     portal_path,
     spec_state,
     team_json,
+    token_hash,
 )
+from ymer.portal_mail import notify_customer, notify_team
 
 portal_admin_bp = Blueprint("intake_portal", __name__, url_prefix="/workspaces/<uuid:workspace_id>")
 customer_bp = Blueprint(
@@ -133,6 +141,9 @@ def portal_json(portal: IntakePortal | None) -> dict | None:
         "enabled": portal.enabled,
         "title": portal.title,
         "intro": portal.intro,
+        "email_customers": portal.email_customers,
+        "email_team": portal.email_team,
+        "team_email": portal.team_email,
         "path": f"/intake/{portal.token}",
         "folder_page_id": str(portal.folder_page_id) if portal.folder_page_id else None,
     }
@@ -168,6 +179,8 @@ def get_portal(workspace_id: uuid.UUID):
         {
             "portal": portal_json(portal),
             "can_edit": scope.is_owner,
+            # Whether this server sends email at all (YMER_SMTP_HOST and YMER_SMTP_FROM).
+            "email": mail.enabled(_limits()),
             "projects": _projects_json(scope),
         }
     )
@@ -177,6 +190,20 @@ class PortalBody(BaseModel):
     enabled: bool | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
     intro: str | None = Field(default=None, max_length=4000)
+    email_customers: bool | None = None
+    email_team: bool | None = None
+    # "" clears it: notices then go to the workspace's owners.
+    team_email: str | None = Field(default=None, max_length=320)
+
+    @field_validator("team_email")
+    @classmethod
+    def _team_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if value and not EMAIL.match(value):
+            raise ValueError("Enter a valid email address.")
+        return value
 
 
 @portal_admin_bp.put("/intake-portal")
@@ -203,6 +230,12 @@ def update_portal(workspace_id: uuid.UUID):
         portal.title = title
     if body.intro is not None:
         portal.intro = body.intro.strip()
+    if body.email_customers is not None:
+        portal.email_customers = body.email_customers
+    if body.email_team is not None:
+        portal.email_team = body.email_team
+    if body.team_email is not None:
+        portal.team_email = body.team_email or None
     if body.enabled is not None and body.enabled != portal.enabled:
         portal.enabled = body.enabled
         # Pages and builds for new requests are attributed to whoever last turned it on.
@@ -285,6 +318,7 @@ def _set_status(
     customer.decline_reason = body if status is CustomerStatus.DECLINED else None
     if kind is not None:
         add_event(db_session, customer, kind, author="team", user_id=current_user().id, body=body)
+        notify_customer(db_session, customer, kind.value, body=body)
     audit.record(
         f"customer.{status.value}",
         actor=current_user(),
@@ -340,18 +374,30 @@ def team_message(workspace_id: uuid.UUID, page_id: uuid.UUID):
         user_id=current_user().id,
         body=text,
     )
+    notify_customer(db_session, customer, "message", body=text)
     return _team_answer(customer, project)
+
+
+class LinkBody(BaseModel):
+    # Email the new link to the customer (when the server sends email).
+    email: bool = True
 
 
 @customer_bp.post("/link")
 @login_required
 def new_link(workspace_id: uuid.UUID, page_id: uuid.UUID):
     _scope, page, project, customer = _customer(workspace_id, page_id, Role.EDITOR)
+    send = parse_body(LinkBody).email
     token = issue_link(customer)
+    emailed = send and notify_customer(db_session, customer, "link", secret=token)
     audit.record(
-        "customer.link", actor=current_user(), workspace_id=workspace_id, target=("page", page.id)
+        "customer.link",
+        actor=current_user(),
+        workspace_id=workspace_id,
+        target=("page", page.id),
+        details={"emailed": emailed},
     )
-    return _team_answer(customer, project, path=portal_path(token))
+    return _team_answer(customer, project, path=portal_path(token), emailed=emailed)
 
 
 @customer_bp.delete("/link")
@@ -404,6 +450,8 @@ def intake_form(token: str):
             "intro": portal.intro,
             "team": workspace.name if workspace else "",
             "platforms": list(PLATFORMS),
+            # Whether the customer's private link will also arrive by email.
+            "emails": mail.enabled(_limits()) and portal.email_customers,
         }
     )
 
@@ -535,6 +583,8 @@ def submit(token: str):
     db_session.flush()
     secret = issue_link(customer)
     add_event(db_session, customer, CustomerEventKind.SUBMITTED, author="customer")
+    notify_customer(db_session, customer, "submitted", secret=secret)
+    notify_team(db_session, customer, "submitted", body=body.idea)
     audit.record(
         "customer.submit",
         workspace_id=portal.workspace_id,
@@ -543,6 +593,69 @@ def submit(token: str):
     )
     db_session.commit()
     return _no_cache({"path": portal_path(secret)}, 201)
+
+
+# --- a lost link ----------------------------------------------------------------------------
+
+
+class LostLinkBody(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not EMAIL.match(value):
+            raise ValueError("Enter a valid email address.")
+        return value
+
+
+MAX_LOST_LINKS = 10
+
+
+@public_bp.post("/portal/lost-link")
+def lost_link():
+    """Email new private links to the projects sent in from an address. The answer is the
+    same whether or not there are any, so it does not tell who is a customer; only the
+    owner of the address gets the links. Each one replaces the project's old link."""
+    limits = _limits()
+    if not mail.enabled(limits):
+        raise NotFound("This server does not send email. Ask the team for a new link.")
+    ratelimit.hit(
+        "lost-link",
+        ratelimit.client_ip(),
+        limits.rate_limit_intake,
+        3600,
+        "Too many requests from here. Try again in an hour.",
+    )
+    address = parse_body(LostLinkBody).email
+    ratelimit.hit(
+        "lost-link-address",
+        token_hash(address),
+        3,
+        3600,
+        "We already sent links to this address. Check your inbox, or try again in an hour.",
+    )
+    customers = db_session.scalars(
+        select(CustomerProject)
+        .where(
+            CustomerProject.email == address,
+            # A link the team turned off stays off: they decide when it comes back.
+            CustomerProject.access_hash.is_not(None),
+        )
+        .order_by(CustomerProject.created_at.desc())
+        .limit(MAX_LOST_LINKS)
+    ).all()
+    for customer in customers:
+        secret = issue_link(customer)
+        notify_customer(db_session, customer, "link", secret=secret)
+        audit.record(
+            "customer.lost_link",
+            workspace_id=customer.workspace_id,
+            target=("page", customer.factory_id),
+        )
+    db_session.commit()
+    return _no_cache({"sent": True}, 202)
 
 
 # --- the customer's project ---------------------------------------------------------------
@@ -591,6 +704,7 @@ def customer_message(secret: str):
     if not text:
         raise BadRequest("Write a message first.")
     add_event(db_session, customer, CustomerEventKind.MESSAGE, author="customer", body=text)
+    notify_team(db_session, customer, "message", body=text)
     return _view(customer, page, project, 201)
 
 
@@ -625,6 +739,7 @@ def customer_answer(secret: str, question_id: uuid.UUID):
         author="customer",
         body=f"{question.question}\n\n{answer}",
     )
+    notify_team(db_session, customer, "answer", body=f"{question.question}\n\n{answer}")
     return _view(customer, page, project)
 
 
@@ -646,6 +761,7 @@ def customer_signoff(secret: str):
     customer.signed_brief_page_id = project.brief_page_id
     customer.signed_at = datetime.now(UTC)
     add_event(db_session, customer, CustomerEventKind.SIGNOFF, author="customer")
+    notify_team(db_session, customer, "signoff")
     audit.record("customer.signoff", workspace_id=customer.workspace_id, target=("page", page.id))
     return _view(customer, page, project)
 
@@ -670,14 +786,16 @@ class AcceptBody(BaseModel):
 def accept_release(secret: str, number: int):
     customer, page, project = _project(secret, write=True)
     release = _customer_release(customer, project, number)
+    comment = parse_body(AcceptBody).comment.strip()
     add_event(
         db_session,
         customer,
         CustomerEventKind.RELEASE_ACCEPTED,
         author="customer",
-        body=parse_body(AcceptBody).comment.strip(),
+        body=comment,
         release_number=release.number,
     )
+    notify_team(db_session, customer, "release_accepted", body=comment, number=release.number)
     audit.record(
         "customer.accept_release",
         workspace_id=customer.workspace_id,
@@ -777,6 +895,13 @@ def request_changes(secret: str, number: int):
         author="customer",
         body=f"{title}\n\n{detail}".strip(),
         release_number=release.number,
+    )
+    notify_team(
+        db_session,
+        customer,
+        "changes_requested",
+        body=f"{title}\n\n{detail}".strip(),
+        number=release.number,
     )
     return _view(customer, page, project, 201)
 

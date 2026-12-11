@@ -475,14 +475,16 @@ def start_session(
     tools: list[dict] | None = None,
     validate: Validator | None = None,
     workspace_tools: bool = False,
+    system: str = AGENT_SYSTEM,
 ) -> AgentSession:
     """A conversation for one task. ``script`` drives the fake provider only; ``tools``
     defaults to the built-in build tools (plus ``propose_document`` with
-    ``workspace_tools``)."""
+    ``workspace_tools``). ``system`` is the builder's prompt unless a review role
+    (``ymer.factory.review``) opens the conversation."""
     if tools is None:
         tools = [*TOOLS, WORKSPACE_TOOL] if workspace_tools else TOOLS
     spec = SessionSpec(
-        system=AGENT_SYSTEM,
+        system=system,
         context=context,
         first=first,
         tools=tools,

@@ -595,11 +595,41 @@ stage after a passing build is `built`.
   images (`infra/factory/`) carry each stack's test tools, because there is no network
   to install anything. `modal` does the same on Modal's hosted sandboxes (see below).
   `fake` runs nothing: it parses Python with `ast` and counts tests.
+- **Parallel builds** (`ymer/factory/plan.py`, `scheduler.py`, `merge.py`): a build runs
+  a frozen, numbered snapshot of the task plan (tasks and their "Depends on" edges, in
+  `factory_plans` / `factory_plan_tasks` / `factory_plan_edges`; the database refuses
+  updates to them). A dependency that names no task, an ambiguous name or a cycle is
+  refused when the build is queued (409, naming the tasks). Every task whose
+  dependencies are Done is ready, and up to `YMER_FACTORY_PARALLEL_TASKS` are built at
+  once, each in its own copy of the files (`factory_task_attempts`), across at most
+  `YMER_FACTORY_WORKSPACE_PARALLEL_TASKS` per workspace (each build may always run one).
+  Until the app has files of its own, one task runs at a time. A finished task's changes
+  are merged into the app's files with a three-way merge (`git merge-file` per file);
+  if other tasks changed the files meanwhile, the merged files are tested again before
+  they are saved. A clash, or failing tests after the merge, starts the task again on the
+  newer files (`YMER_FACTORY_MERGE_RETRIES` times), then stops it for a person with the
+  clashing paths on the attempt. `GET /runs/<id>` returns the plan with each task's level,
+  needs and status (done, building, blocked, conflict, waiting, stopped, to do), which
+  the Build section draws as columns. `YMER_FACTORY_PARALLEL_TASKS=1` builds one task at
+  a time, as before. A task is merged at most once per build (a partial unique index),
+  and `flask --app wsgi factory-bench` measures queue latency, attempt sizes and failure
+  rates with concurrent workers. See [Parallel builds](docs/engineering/parallel-builds.md).
+- **Review roles** (`ymer/factory/review.py`): the build agent is the *builder*; after
+  the other checks pass, a *test evaluator* (read files, run tests and commands in a
+  throwaway sandbox) and an independent *reviewer* (read files) each judge the build in
+  a conversation of their own and submit a verdict with findings. Tools are enforced per
+  role where calls are made, and the builder's toolbox refuses `submit_review`. A
+  rejection fails the checks (so the release gate refuses the files) and the fix task
+  carries the findings. With `YMER_FACTORY_REVIEW` on, a release needs both roles to have
+  approved exactly its files. Details, settings and rollback:
+  [Parallel builds, review roles and scaling](docs/engineering/parallel-builds.md).
 - **Stopping and budgets**: `POST /runs/<id>/stop` stops a queued run at once and a
-  running one after its current step. A run fails at the first blocked task, after
-  `YMER_FACTORY_TASK_STEPS` steps on one task, or when it reaches
-  `YMER_FACTORY_MAX_STEPS` or `YMER_FACTORY_MAX_TOKENS`. A task left In progress goes
-  back to To do. Files written so far are kept, so the next build continues.
+  running one after its current step. A blocked task (or one that used
+  `YMER_FACTORY_TASK_STEPS` steps, or a clash) stops only the tasks that need it; the
+  others carry on and the run fails at the end. Reaching `YMER_FACTORY_MAX_STEPS` or
+  `YMER_FACTORY_MAX_TOKENS`, or a stop, ends the whole run. Tasks left In progress go back
+  to To do. An unfinished task's files stay on its attempt, not in the app's files; the
+  next build of that task picks them up where the app's files have not moved on.
 - **Crash recovery (leases)**: a worker that claims a build or a check run takes a lease
   on it (`ymer/factory/lease.py`): its name, an expiry in database time, and a fencing
   token that goes up on every claim. A heartbeat thread renews the lease every third of
@@ -639,6 +669,9 @@ stage after a passing build is `built`.
   | `YMER_FACTORY_COMMAND_TIMEOUT` | `300` | Seconds per command |
   | `YMER_FACTORY_MAX_STEPS` | `300` | Model steps per build |
   | `YMER_FACTORY_TASK_STEPS` | `30` | Model steps per task |
+  | `YMER_FACTORY_PARALLEL_TASKS` | `3` | Independent tasks of one build built at the same time (1: one at a time) |
+  | `YMER_FACTORY_WORKSPACE_PARALLEL_TASKS` | `6` | Tasks building at once across a workspace's builds (each build may always run one) |
+  | `YMER_FACTORY_MERGE_RETRIES` | `1` | Times a task whose changes clash is started again on the newer files before it stops for a person |
   | `YMER_FACTORY_MAX_TOKENS` | `3000000` | Tokens per build (cache reads count a tenth) |
 
 Assumptions for F3, open to change:
@@ -719,9 +752,10 @@ the first release is `released`; building again stays possible.
   (editor). Only `https://` URLs on `YMER_FACTORY_GIT_HOSTS`, with no credentials in the
   URL; branch names are checked. The token reaches git through `GIT_ASKPASS` in a
   temporary home with system and global config, hooks and credential helpers off, and is
-  scrubbed from any error. Ymer fetches the branch (depth 1), replaces its files with the
-  release, commits as "Ymer Factory" and pushes without force; if the branch already has
-  this release the push is recorded as `unchanged`.
+  scrubbed from any error. Ymer fetches the branch (depth 1), merges the release into it
+  so changes people made there are kept (see "Portability" below), commits as "Ymer
+  Factory" and pushes without force; if the branch already has this release the push is
+  recorded as `unchanged`.
 - **Settings**: `YMER_FACTORY_GIT_HOSTS`, `YMER_FACTORY_GIT_ALLOW_LOCAL` (`file://`
   remotes, for tests only), `YMER_FACTORY_GIT_TIMEOUT` (120 s),
   `YMER_FACTORY_PREVIEW_MINUTES` (60).
@@ -733,8 +767,35 @@ Assumptions for F4, open to change:
   one-step deploy to come).
 - A push runs in the request (up to two minutes). Tokens are never stored, so each push
   asks for one; a stored deploy key per factory could come later.
-- Releases store a full copy of the files in Postgres (JSONB). That is fine for apps of a
-  few hundred files; large apps would move to object storage.
+- Releases store a full copy of the files in Postgres (JSONB) and, from migration 0033,
+  in object storage too (`YMER_FACTORY_RELEASE_STORE`, below).
+
+### Portability: handoff, imports and upgrades (roadmap YM-05)
+
+Code: `ymer/factory/handoff.py`, `upgrade.py`, `artifacts.py`, `git.py`;
+`ymer/api/factory_import.py` and the push routes in `factory_deliver.py`. Migration 0033
+adds `factory_imports`, `factory_pushes.upgrade` and the artifact columns of
+`factory_releases`. Design and evidence: [portability](docs/engineering/portability.md).
+
+- **Every delivery** adds the product manifest `.ymer/product.yaml` (always Ymer's own) and,
+  unless the app has them, a README, `.devcontainer/devcontainer.json`, `compose.yaml` for
+  server apps, `.env.example`, `AGENTS.md`, `docs/ARCHITECTURE.md`, an ADR, a runbook,
+  `THIRD_PARTY_NOTICES.md` and a CycloneDX SBOM. A release whose files look like they hold
+  a credential is not delivered (409). `GET /releases/<n>/handoff` is the checklist the
+  Deliver section shows.
+- **Pushing** is check first: `POST /releases/<n>/push/plan {remote, branch, token?}`
+  shows the three-way merge against what Ymer delivered to that branch last (kept human
+  changes, merges, migrations, conflicts). `POST /releases/<n>/push` takes the same plus
+  `resolutions {path: "repo"|"ymer"}` and `expected_head`; it answers 409 with the plan
+  while a conflict is unresolved or the branch moved.
+- **Importing**: `POST /imports/plan` and `POST /imports {remote, ref, token?,
+  resolutions?, expected_sha?}` (editor, no build running) read a branch or a pinned
+  commit into the working files, keeping unreleased Factory changes; `GET /imports` lists
+  them with their provenance. Text files only; binaries are listed as skipped.
+- **Release artifacts**: `YMER_FACTORY_RELEASE_STORE` is `db`, `dual` (default) or
+  `object`. Before switching to `object`, run `flask --app wsgi factory-artifacts
+  backfill`; `flask --app wsgi factory-artifacts sweep --hours 24` deletes objects no
+  release points at. Tests default to `db` and give the app a fake S3 where needed.
 
 ### Containers and live previews
 
@@ -965,7 +1026,8 @@ means per stack) and `workflows.py` (the delivered CI files).
 
   Tests are the stack's `sandbox_test`. Stacks with a designed UI then get a **Design**
   check (see "Design quality of built apps" below), and stacks that ship a container the
-  container check. Lint selects errors only (syntax, undefined
+  container check. Last come the review roles, **Test evaluation** and **Review** (see
+  "Review roles" above), when everything before them passed. Lint selects errors only (syntax, undefined
   names, broken comparisons), not style. The Python images carry ruff 0.8.4; on an image
   built before that, lint falls back to compiling every file and says so. The demo
   sandbox recognises the scripts: lint, build and smoke pass when every Python file parses.
@@ -1168,6 +1230,36 @@ export YMER_MCP_SERVERS='[{"id": "docs", "url": "https://mcp.example.com/mcp", "
 flask --app wsgi factory-skill-eval --model default   # do models load the right skills?
 flask --app wsgi factory-eval --skills none --out /tmp/no-skills.json
 ```
+
+### Customer portal email
+
+Code: `ymer/mail/` (the outbox and SMTP), `ymer/portal_mail.py` (who hears what), hooks
+in `ymer/api/portal.py`, the brief (`ymer/api/factory.py`), releases
+(`ymer/factory/releases.py`) and deploys (`ymer/factory/deploy/`). Table `email_outbox`
+and the portal's `email_customers`, `email_team` and `team_email` (migration 0032).
+
+- **On or off**: `YMER_EMAIL_BACKEND=auto` (the default) sends over SMTP when
+  `YMER_SMTP_HOST` and `YMER_SMTP_FROM` are set, and is off otherwise. `log` writes each
+  email to the log instead, which is handy in development. With email off nothing is
+  queued and the portal works as before.
+- **Durable**: `mail.queue` adds a row in the caller's transaction, so a rolled-back
+  change sends nothing. After the request, a background thread sends what is due; the
+  factory worker sweeps the outbox every few seconds too (deploys queue mail there, and
+  failed sends are retried after 1, 4, 16 and 64 minutes, then every 4 hours, up to
+  `YMER_EMAIL_MAX_ATTEMPTS`). Rows are locked with `SKIP LOCKED`, so a message is never
+  sent twice. Sent and given-up messages keep no body (it can hold a private link).
+- **Private links**: only the first email and a link asked for again carry the link,
+  because it is never stored. Later emails point to `/portal`, where a customer enters
+  their email and gets new links for the projects sent in from it
+  (`POST /api/portal/lost-link`, always 202, rate limited per address and per email).
+  A link the team turned off is not brought back that way.
+- **Team notices** go to the portal's team address when set, otherwise to the
+  workspace's owners, with a link to the factory page.
+- **Checking SMTP**: `flask --app wsgi send-email --test you@example.com` sends one
+  message now and prints the server's error if it fails; `send-email` alone sends what is
+  due. STARTTLS is used when offered; without it, Ymer refuses to log in
+  (`YMER_SMTP_SECURITY=none` allows a plain relay; `ssl` or port 465 uses TLS from the
+  start).
 
 ## Releasing
 
@@ -1389,7 +1481,7 @@ unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual 
 `YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
 
 
-### Workspace dashboard (YM-05-07)
+### Workspace dashboard (PP-07)
 
 Migration 0019 adds `personal_pages` with a composite page/workspace FK and cascading
 user/page deletion. Favourites (up to 100) and the latest 50 opens are private to the
@@ -1403,7 +1495,7 @@ page metadata, saved CRDT state and existing database row timestamps, not all co
 schema edits or deletions. No telemetry or shared viewing history is introduced.
 
 
-### AI and Factory experience (YM-05-08)
+### AI and Factory experience (PP-08)
 
 Ask supports optional per-request saved provider/model overrides, and explicit context
 page IDs (up to 20). Context selection filters indexed retrieval and omits previous
@@ -1414,7 +1506,7 @@ renameable. Factory build history shows stored logs, not snapshots of old workin
 files; released ZIPs remain the immutable artifact. Live build recovery reuses the
 existing runner and does not change task, approval, budget or release policies.
 
-### Release acceptance (YM-05-09)
+### Release acceptance (PP-09)
 
 The release bundle smoke test now checks the private two-owner workflow, concurrent row changes, personal navigation, public snapshot lifecycle, real WebSocket document convergence and database invalidation. The backup/restore test also checks database rows, row notes, favourites, recent history and public snapshots. See [release candidate acceptance](docs/engineering/release-candidate.md) for platform and deployment gates.
 

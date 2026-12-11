@@ -255,7 +255,9 @@ class FakeAgent:
     capabilities = frozenset({Capability.TOOLS, Capability.PARALLEL_TOOLS, Capability.USAGE})
 
     @classmethod
-    def from_spec(cls, chat: Any, spec: SessionSpec) -> "FakeAgent":
+    def from_spec(cls, chat: Any, spec: SessionSpec) -> "Any":
+        if spec.script.get("role") in ("reviewer", "evaluator"):
+            return FakeReviewer(spec.script)
         return cls(spec.script, spec)
 
     def __init__(self, script: dict[str, Any], spec: SessionSpec | None = None) -> None:
@@ -329,6 +331,79 @@ class FakeAgent:
                 tokens,
             )
         return AgentTurn("Done.", [], "end_turn", 0)
+
+    def add_results(self, results: list[ToolResult]) -> None:
+        self.last = results
+
+    def nudge(self, text: str) -> None:
+        pass
+
+
+# A file holding this marker is rejected by the demo reviewer (for tests and demos).
+REJECT_MARKER = "YMER-REVIEW-REJECT"
+
+
+class FakeReviewer:
+    """The demo model in a review role (``ymer.factory.review``): it lists the files, the
+    test evaluator runs the tests, and both submit a verdict. The evaluator rejects when
+    the tests fail; the reviewer rejects a file that holds :data:`REJECT_MARKER`."""
+
+    capabilities = FakeAgent.capabilities
+
+    def __init__(self, script: dict[str, Any]) -> None:
+        self.role = script["role"]
+        self.files: dict[str, str] = script.get("files") or {}
+        self.phase = 0
+        self.last: list[ToolResult] = []
+        self.tests_ok: bool | None = None
+
+    def step(self) -> AgentTurn:
+        self.phase += 1
+        if self.phase == 1:
+            return AgentTurn(
+                "Looking at the files.", [ToolCall("rv_1", "list_files", {})], "tool_use", 400
+            )
+        if self.phase == 2 and self.role == "evaluator":
+            return AgentTurn(
+                "Running the tests.", [ToolCall("rv_2", "run_tests", {})], "tool_use", 400
+            )
+        if self.role == "evaluator" and self.tests_ok is None:
+            self.tests_ok = bool(self.last) and self.last[-1].content.startswith("Tests passed")
+        findings: list[dict] = []
+        if self.role == "evaluator" and not self.tests_ok:
+            findings.append(
+                {"severity": "blocker", "path": "", "message": "The test suite does not pass."}
+            )
+        if self.role == "reviewer":
+            for path, content in sorted(self.files.items()):
+                for n, line in enumerate(content.splitlines(), 1):
+                    if REJECT_MARKER in line:
+                        findings.append(
+                            {
+                                "severity": "major",
+                                "path": path,
+                                "line": n,
+                                "message": "This line is marked as not ready to ship.",
+                            }
+                        )
+        verdict = "reject" if findings else "approve"
+        summary = (
+            "The demo reviewer found problems."
+            if findings
+            else "The demo reviewer found nothing to stop this release."
+        )
+        return AgentTurn(
+            "",
+            [
+                ToolCall(
+                    "rv_3",
+                    "submit_review",
+                    {"verdict": verdict, "summary": summary, "findings": findings},
+                )
+            ],
+            "tool_use",
+            400,
+        )
 
     def add_results(self, results: list[ToolResult]) -> None:
         self.last = results

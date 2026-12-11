@@ -19,7 +19,7 @@ from ymer.factory.runner import run_now, work_once
 from ymer.factory.sandbox import ExecResult, clip
 from ymer.factory.sandbox.docker import DockerSandbox, safe_path
 from ymer.factory.sandbox.fake import FakeSandbox
-from ymer.models import FactoryFile, FactoryRun, FactoryRunEvent
+from ymer.models import FactoryFile, FactoryRun, FactoryRunEvent, FactoryTaskAttempt
 
 # --- task dependencies ----------------------------------------------------------------
 
@@ -297,8 +297,19 @@ def test_failing_tests_stop_the_build_at_that_task(app, client, team, monkeypatc
     with app.app_context():
         tasks = read_tasks(db_session, uuid.UUID(planned["tasks"]["id"]))
         assert tasks[0]["status"] == "To do"
-        # Files written before the failure are kept for the next attempt.
-        assert db_session.query(FactoryFile).count() > 0
+        # Nothing unfinished reaches the app's files: the work stays on the attempt...
+        assert db_session.query(FactoryFile).count() == 0
+        attempt = db_session.query(FactoryTaskAttempt).one()
+        assert attempt.status == "blocked" and attempt.patch
+        assert all(v is None for v in attempt.before.values())  # all new files
+
+    # ...and the next build of that task starts from it.
+    app.extensions["ymer_factory_sandbox"] = FakeSandbox()
+    again = client.post(f"{team.url}/runs", headers=team.editor.headers).get_json()["run"]
+    work_once(app)
+    data = _events(client, team, again["id"])
+    assert data["run"]["status"] == "passed", data["run"]["error"]
+    assert any("Picked up" in e["title"] for e in data["events"])
 
 
 def test_the_step_budget_stops_a_build(app, client, team):

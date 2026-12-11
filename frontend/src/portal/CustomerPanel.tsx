@@ -26,6 +26,7 @@ export function CustomerPanel({ page, factory }: { page: Page; factory: Factory 
   const customer = useCustomer(page.workspace_id, page.id);
   const actions = useCustomerActions(page.workspace_id, page.id);
   const [link, setLink] = useState<string | null>(null);
+  const [emailed, setEmailed] = useState(false);
   const [declining, setDeclining] = useState(false);
   const [reason, setReason] = useState("");
   const editable = factory.can_edit;
@@ -64,7 +65,14 @@ export function CustomerPanel({ page, factory }: { page: Page; factory: Factory 
           )}
           <button
             className={quiet}
-            onClick={() => actions.newLink.mutate(undefined, { onSuccess: (r) => setLink(r.path ? absolute(r.path) : null) })}
+            onClick={() =>
+              actions.newLink.mutate(undefined, {
+                onSuccess: (r) => {
+                  setLink(r.path ? absolute(r.path) : null);
+                  setEmailed(!!r.emailed);
+                },
+              })
+            }
           >
             <Icon icon={Link2} size={12} className="mr-1 inline-block align-[-1px]" />
             {c.link_active ? "New link for the customer" : "Give the customer a link"}
@@ -103,7 +111,9 @@ export function CustomerPanel({ page, factory }: { page: Page; factory: Factory 
       {link && (
         <div className="mt-3 rounded-md bg-amber-50 p-3 dark:bg-zinc-900">
           <p className="mb-2 text-xs text-zinc-600 dark:text-zinc-300">
-            Send this link to {c.name}. It is shown only now, and the previous link no longer works.
+            {emailed
+              ? `We emailed this link to ${c.email}. It is shown only now, and the previous link no longer works.`
+              : `Send this link to ${c.name}. It is shown only now, and the previous link no longer works.`}
           </p>
           <CopyLink url={link} />
         </div>

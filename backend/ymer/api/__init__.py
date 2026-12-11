@@ -19,6 +19,7 @@ from ymer.api.factory_changes import budget_bp, changes_bp
 from ymer.api.factory_ci import ci_bp
 from ymer.api.factory_deliver import deliver_bp, preview_bp
 from ymer.api.factory_deploy import deploy_bp
+from ymer.api.factory_import import import_bp
 from ymer.api.files import files_bp
 from ymer.api.health import health_bp
 from ymer.api.lineage import lineage_bp
@@ -92,6 +93,7 @@ api_bp.register_blueprint(templates_bp)
 api_bp.register_blueprint(factory_bp)
 api_bp.register_blueprint(deliver_bp)
 api_bp.register_blueprint(preview_bp)
+api_bp.register_blueprint(import_bp)
 api_bp.register_blueprint(deploy_bp)
 api_bp.register_blueprint(preview_host_bp)
 api_bp.register_blueprint(changes_bp)

@@ -27,6 +27,7 @@ from sqlalchemy import func, or_, select
 from ymer.config import Settings
 from ymer.db import db_session
 from ymer.factory.apps import DATA_DIR, AppHost, AppHostError, Deploy, Limits, wait_http
+from ymer.factory.artifacts import release_files
 from ymer.factory.container import ensure_image
 from ymer.factory.deploy import DeployError, Job, Outcome, hosted_url
 from ymer.models import DeployKind, DeployStatus, FactoryDeployment, FactoryDeployTarget
@@ -71,7 +72,7 @@ class HostedTarget:
         spec = job.pack.container
         try:
             built = ensure_image(
-                host, job.release.factory_id, job.release.files, job.pack, self.settings
+                host, job.release.factory_id, release_files(job.release), job.pack, self.settings
             )
         except AppHostError as exc:
             raise DeployError(str(exc)) from exc

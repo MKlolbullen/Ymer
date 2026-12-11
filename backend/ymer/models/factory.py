@@ -10,6 +10,11 @@ the bookkeeping:
   reader's own access, so a source someone cannot open is left out for them.
 - ``factory_questions``: gaps the AI found in the sources, and the answers people gave.
 - ``factory_runs`` / ``factory_run_events``: build runs and their step-by-step log.
+- ``factory_plans`` / ``factory_plan_tasks`` / ``factory_plan_edges``: the task plan a
+  build runs, frozen as a numbered, read-only snapshot (tasks and their dependencies), so
+  independent tasks can be built side by side (``ymer.factory.plan``).
+- ``factory_task_attempts``: each try at one task of a build, in its own copy of the
+  files, and how its changes were merged (``ymer.factory.scheduler``).
 - ``factory_files``: the code the build wrote, one row per file (the current tree).
 - ``factory_releases``: builds an editor reviewed and approved, as numbered snapshots of
   the files; what gets downloaded, previewed and pushed.
@@ -30,8 +35,10 @@ from datetime import UTC, datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -40,6 +47,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -235,6 +243,149 @@ class FactoryRun(Base):
     retry_of_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="SET NULL")
     )
+    # The frozen task plan this run builds (set when it is queued, or when it starts).
+    plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_plans.id", ondelete="SET NULL")
+    )
+
+
+class FactoryPlan(Base):
+    """A frozen version of a factory's task plan. Never changed after it is written
+    (the database refuses updates); a changed plan gets a new version."""
+
+    __tablename__ = "factory_plans"
+    __table_args__ = (
+        UniqueConstraint("factory_id", "version", name="uq_factory_plans_factory_version"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # sha256 of the tasks and edges, so an unchanged plan is not stored twice.
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    # No foreign key: a frozen row is never updated, not even to clear a deleted user.
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class FactoryPlanTask(Base):
+    __tablename__ = "factory_plan_tasks"
+    __table_args__ = (PrimaryKeyConstraint("plan_id", "key"),)
+
+    plan_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_plans.id", ondelete="CASCADE"), nullable=False
+    )
+    # The task's position in the plan (0, 1, ...): edges and attempts point at it.
+    key: Mapped[int] = mapped_column(Integer, nullable=False)
+    # The Tasks database row it came from (rows can be deleted later; the plan stays).
+    row_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    # Done when the plan was frozen (built by an earlier run), else To do.
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    component: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    priority: Mapped[str] = mapped_column(String(20), nullable=False, default="")
+    size: Mapped[str] = mapped_column(String(10), nullable=False, default="")
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+
+class FactoryPlanEdge(Base):
+    """``task`` needs ``needs`` to be built first. Both ends are tasks of the same plan
+    (a composite foreign key), so an edge cannot reach into another plan or factory."""
+
+    __tablename__ = "factory_plan_edges"
+    __table_args__ = (
+        PrimaryKeyConstraint("plan_id", "task_key", "needs_key"),
+        ForeignKeyConstraint(
+            ["plan_id", "task_key"],
+            ["factory_plan_tasks.plan_id", "factory_plan_tasks.key"],
+            ondelete="CASCADE",
+            name="fk_factory_plan_edges_task",
+        ),
+        ForeignKeyConstraint(
+            ["plan_id", "needs_key"],
+            ["factory_plan_tasks.plan_id", "factory_plan_tasks.key"],
+            ondelete="CASCADE",
+            name="fk_factory_plan_edges_needs",
+        ),
+        CheckConstraint("task_key <> needs_key", name="not_self"),
+    )
+
+    plan_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    task_key: Mapped[int] = mapped_column(Integer, nullable=False)
+    needs_key: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class AttemptStatus(enum.StrEnum):
+    RUNNING = "running"  # the agent is working on it in its own copy of the files
+    MERGED = "merged"  # its changes were merged into the build's files; the task is Done
+    BLOCKED = "blocked"  # the agent could not finish it (or ran out of steps)
+    CONFLICT = "conflict"  # its changes clashed with another task's; needs a person
+    RETRIED = "retried"  # clashed, and the task was started again on the newer files
+    STOPPED = "stopped"  # the build ended (stopped, failed or lost) while it worked
+
+
+class FactoryTaskAttempt(Base):
+    """One try at one task of a build run.
+
+    The attempt starts from a fixed copy of the build's files (``base_digest``), works
+    only on that copy, and when it finishes its changes (``patch``) are merged into the
+    build's files, or recorded as a conflict."""
+
+    __tablename__ = "factory_task_attempts"
+    __table_args__ = (
+        UniqueConstraint("run_id", "task_key", "number", name="uq_factory_task_attempts"),
+        ForeignKeyConstraint(
+            ["plan_id", "task_key"],
+            ["factory_plan_tasks.plan_id", "factory_plan_tasks.key"],
+            ondelete="CASCADE",
+            name="fk_factory_task_attempts_plan_task",
+        ),
+        Index("ix_factory_task_attempts_status", "status"),
+        # A task is merged at most once per build, whichever worker gets there first.
+        Index(
+            "uq_factory_task_attempts_merged",
+            "run_id",
+            "task_key",
+            unique=True,
+            postgresql_where=text("status = 'merged'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("factory_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    # Which workspace's build slots it takes (see YMER_FACTORY_WORKSPACE_PARALLEL_TASKS).
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    plan_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    task_key: Mapped[int] = mapped_column(Integer, nullable=False)
+    number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=AttemptStatus.RUNNING.value
+    )
+    base_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    result_digest: Mapped[str | None] = mapped_column(String(64))
+    # Paths it changed: {path: new content, or null for a deleted file}, and what those
+    # paths held in its base (null: the file did not exist), so a later build can pick up
+    # an unfinished attempt's work where the files have not moved on.
+    patch: Mapped[dict | None] = mapped_column(JSONB)
+    before: Mapped[dict | None] = mapped_column(JSONB)
+    conflicts: Mapped[list | None] = mapped_column(JSONB)
+    summary: Mapped[str | None] = mapped_column(Text)
+    steps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class FactoryRunEvent(Base):
@@ -303,6 +454,12 @@ class FactoryRelease(Base):
     approved_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
+    # The files in object storage (ymer.factory.artifacts; None while only in ``files``):
+    # the object's key, "sha256:<hex>" of its bytes, its size, and {path: sha256} per file.
+    artifact_key: Mapped[str | None] = mapped_column(String(500))
+    artifact_digest: Mapped[str | None] = mapped_column(String(80))
+    artifact_size: Mapped[int | None] = mapped_column(Integer)
+    file_manifest: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -328,6 +485,46 @@ class FactoryPush(Base):
     commit_sha: Mapped[str | None] = mapped_column(String(64))
     error: Mapped[str | None] = mapped_column(Text)
     pushed_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    # How the push met the branch (ymer.factory.upgrade): the release it upgraded from,
+    # the branch head it was planned on, the human changes it kept and how conflicts
+    # were resolved. None for pushes before YM-05.
+    upgrade: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        default=lambda: datetime.now(UTC),
+    )
+
+
+class FactoryImport(Base):
+    """A repository read into a factory's working files, pinned to one commit (YM-05-03).
+
+    Tokens are used once and never stored. ``status`` is imported, unchanged or failed."""
+
+    __tablename__ = "factory_imports"
+    __table_args__ = (Index("ix_factory_imports_factory_id", "factory_id"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("factory_projects.page_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    remote: Mapped[str] = mapped_column(String(500), nullable=False)
+    ref: Mapped[str] = mapped_column(String(200), nullable=False)  # as asked: branch or sha
+    commit_sha: Mapped[str | None] = mapped_column(String(64))  # what it resolved to
+    tree_digest: Mapped[str | None] = mapped_column(String(80))  # sha256 of the files read
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    # The release the repository said it came from (its product manifest), if any.
+    base_release: Mapped[int | None] = mapped_column(Integer)
+    # {applied: {added, changed, removed}, kept: [...], skipped: [...], conflicts: [...],
+    #  resolutions: {...}, adapted_from}
+    details: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    imported_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -444,6 +641,8 @@ class FactoryCiRun(Base):
     simulated: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Tokens the review roles used (ymer/factory/review.py); counted in the monthly budget.
+    tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     summary: Mapped[str | None] = mapped_column(Text)
     # The fix request a failure opened (or updated).
     change_id: Mapped[uuid.UUID | None] = mapped_column(

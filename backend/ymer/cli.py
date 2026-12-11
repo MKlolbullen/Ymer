@@ -118,11 +118,28 @@ def register_cli(app: Flask) -> None:
                 if not worked:
                     time.sleep(interval)
 
+        def mail_loop() -> None:
+            from ymer import mail
+            from ymer.db import db_session
+
+            settings = settings_for(flask_app)
+            while True:
+                with flask_app.app_context():
+                    try:
+                        mail.deliver_due(db_session, settings)
+                    except Exception:  # noqa: BLE001 - keep sweeping after any failure
+                        log.exception("Sending queued email failed; trying again")
+                    finally:
+                        db_session.remove()
+                time.sleep(max(interval, 5.0))
+
         if not once:
             # Live previews and deploys have threads of their own, so they never wait for
             # a build (or each other).
             threading.Thread(target=previews_loop, name="factory-previews", daemon=True).start()
             threading.Thread(target=deploys_loop, name="factory-deploys", daemon=True).start()
+            # The email outbox: mail queued outside a request (deploys) and retries.
+            threading.Thread(target=mail_loop, name="ymer-mail", daemon=True).start()
         while True:
             heartbeat("factory-worker")
             worked = work_once(flask_app)
@@ -134,6 +151,39 @@ def register_cli(app: Flask) -> None:
                 return
             if not worked:
                 time.sleep(interval)
+
+    @app.cli.command("send-email")
+    @click.option("--test", "test_to", metavar="ADDRESS", help="Send a test email here, now.")
+    def send_email(test_to: str | None) -> None:
+        """Send the queued email that is due (or, with --test, check the SMTP settings)."""
+        from ymer import mail
+        from ymer.db import db_session
+
+        settings = settings_for(current_app)
+        backend = mail.backend_of(settings)
+        if backend == "off":
+            raise click.ClickException(
+                "Email is off. Set YMER_SMTP_HOST and YMER_SMTP_FROM (and YMER_SMTP_USER and "
+                "YMER_SMTP_PASSWORD when the server needs them), then restart."
+            )
+        if test_to:
+            try:
+                mail.send(
+                    settings,
+                    mail.Outgoing(
+                        to=test_to,
+                        subject="Ymer test email",
+                        body="Ymer can send email. Customers and your team will now hear "
+                        "about customer portal projects.\n",
+                        reply_to=None,
+                        kind="test",
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - show the SMTP error as it is
+                raise click.ClickException(f"Sending failed: {exc}") from exc
+            click.echo(f"Sent a test email to {test_to} ({backend}).")
+            return
+        click.echo(f"Sent {mail.deliver_due(db_session, settings)} email(s).")
 
     @app.cli.command("ai-reindex")
     @click.option("--workspace", "workspace_id", default=None, help="Only this workspace id.")
@@ -156,6 +206,31 @@ def register_cli(app: Flask) -> None:
 
         keep = days if days is not None else settings_for(current_app).audit_retention_days
         click.echo(f"Deleted {prune(keep)} audit event(s) older than {keep} days.")
+
+    @app.cli.command("factory-artifacts")
+    @click.argument("action", type=click.Choice(["backfill", "sweep"]))
+    @click.option("--hours", type=int, default=24, help="sweep: leave objects younger than this.")
+    def factory_artifacts(action: str, hours: int) -> None:
+        """Release artifacts in object storage (YMER_FACTORY_RELEASE_STORE): ``backfill``
+        uploads releases that have no artifact yet (run it before switching to ``object``);
+        ``sweep`` deletes objects no release points at any more."""
+        from datetime import timedelta
+
+        from ymer.db import db_session
+        from ymer.factory.artifacts import backfill, sweep
+
+        if action == "backfill":
+            total = failed = 0
+            while True:
+                stored, bad = backfill(db_session)
+                db_session.commit()
+                total, failed = total + stored, failed + bad
+                if stored == 0:
+                    break
+            click.echo(f"Stored {total} release(s); {failed} could not be uploaded.")
+        else:
+            gone = sweep(db_session, older_than=timedelta(hours=hours))
+            click.echo(f"Deleted {gone} release object(s) no release points at.")
 
     @app.cli.command("deploy-rekey")
     def deploy_rekey() -> None:
@@ -337,6 +412,86 @@ def register_cli(app: Flask) -> None:
         )
         if out:
             Path(out).write_text(json.dumps(report, indent=2) + "\n", "utf-8")
+
+    @app.cli.command("factory-bench")
+    @click.option("--builds", default=4, show_default=True, type=click.IntRange(1, 200))
+    @click.option(
+        "--workers",
+        default=3,
+        show_default=True,
+        type=click.IntRange(1, 64),
+        help="Concurrent workers (threads, each with its own database connection).",
+    )
+    @click.option(
+        "--parallel-tasks",
+        type=click.IntRange(1, 16),
+        help="Tasks per build at once (default: YMER_FACTORY_PARALLEL_TASKS).",
+    )
+    @click.option(
+        "--model-latency",
+        default=0.0,
+        show_default=True,
+        type=float,
+        help="Seconds added to each demo-model turn.",
+    )
+    @click.option(
+        "--sandbox-latency",
+        default=0.0,
+        show_default=True,
+        type=float,
+        help="Seconds added to each sandbox command.",
+    )
+    @click.option("--ideas", "only", help="Comma-separated eval idea ids to build (cycled).")
+    @click.option("--timeout", default=900.0, show_default=True, type=float)
+    @click.option("--keep", is_flag=True, help="Keep the bench workspace to look at afterwards.")
+    @click.option(
+        "--out",
+        type=click.Path(dir_okay=False),
+        help="Write the JSON report here, and the Markdown report next to it (.md).",
+    )
+    @click.option(
+        "--fail-on-integrity",
+        is_flag=True,
+        help="Exit 1 when a task was merged twice, a build checked twice or work left running.",
+    )
+    def factory_bench(
+        builds: int,
+        workers: int,
+        parallel_tasks: int | None,
+        model_latency: float,
+        sandbox_latency: float,
+        only: str | None,
+        timeout: float,
+        keep: bool,
+        out: str | None,
+        fail_on_integrity: bool,
+    ) -> None:
+        """Benchmark parallel builds under concurrent workers (queue latency, attempt
+        size, failure rates). Stop factory workers first: the bench works the queue."""
+        import json
+        from pathlib import Path
+
+        from ymer.factory.bench import markdown_report, run_bench
+
+        report = run_bench(
+            current_app._get_current_object(),
+            builds=builds,
+            workers=workers,
+            parallel_tasks=parallel_tasks,
+            model_latency=model_latency,
+            sandbox_latency=sandbox_latency,
+            ideas=[i.strip() for i in only.split(",") if i.strip()] if only else None,
+            keep=keep,
+            timeout=timeout,
+            progress=click.echo,
+        )
+        text = markdown_report(report)
+        click.echo(text)
+        if out:
+            Path(out).write_text(json.dumps(report, indent=2) + "\n", "utf-8")
+            Path(out).with_suffix(".md").write_text(text, "utf-8")
+        if fail_on_integrity and any(report["metrics"]["integrity"].values()):
+            raise SystemExit(1)
 
     @app.cli.command("factory-eval-compare")
     @click.argument("reports", nargs=-1, required=True, type=click.Path(exists=True))

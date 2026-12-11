@@ -39,6 +39,25 @@ export type RunAgent = {
   connector_calls: number;
 };
 
+/** Where one task of a build's frozen plan stands in that build. */
+export type PlanTaskStatus = "done" | "building" | "blocked" | "conflict" | "waiting" | "stopped" | "to do";
+
+export type PlanTask = {
+  key: number;
+  title: string;
+  component: string;
+  /** Depth in the plan: tasks of one level can be built side by side. */
+  level: number;
+  /** Keys of the tasks it needs first. */
+  needs: number[];
+  status: PlanTaskStatus;
+  reason: string | null;
+  attempts: number;
+  conflicts: string[];
+};
+
+export type RunPlan = { version: number; digest: string; tasks: PlanTask[] };
+
 export type RunEvent = {
   seq: number;
   kind: "start" | "task" | "note" | "file" | "tests" | "command" | "done" | "blocked" | "finish" | string;
@@ -60,7 +79,63 @@ export type FactoryPush = {
   error: string | null;
   pushed_by: Person | null;
   created_at: string;
+  /** How the push met the branch: the release it upgraded from and the human changes kept. */
+  upgrade?: { base_release: number | null; kept: string[]; resolved: Record<string, string> } | null;
 };
+
+/** One file changed on both sides, with each side's text to compare. */
+export type MergeConflict = {
+  path: string;
+  kind: "edited" | "deleted";
+  base: string | null;
+  /** Push: "repo" (the branch) and "ymer" (the release). Import: "factory" and "repo". */
+  [side: string]: string | null;
+};
+
+/** How a release would land on a branch (push), or a repository on the factory (import). */
+export type MergePlan = {
+  base_release: number | null;
+  head_sha: string | null;
+  kept: string[];
+  added: string[];
+  changed: string[];
+  removed: string[];
+  merged: string[];
+  conflicts: MergeConflict[];
+  resolved: Record<string, string>;
+  migrations: string[];
+  adapted_from: string | null;
+  blocked: boolean;
+  /** Import plans only. */
+  skipped?: string[];
+  commit_sha?: string;
+};
+
+export type HandoffItem = { key: string; label: string; ok: boolean; detail: string };
+
+export type Handoff = {
+  checklist: HandoffItem[];
+  ready: boolean;
+  manifest: Record<string, unknown> | null;
+  artifact: { stored: boolean; digest: string | null; size: number | null };
+};
+
+export type FactoryImport = {
+  id: string;
+  remote: string;
+  ref: string;
+  commit_sha: string | null;
+  tree_digest: string | null;
+  status: "imported" | "unchanged" | "failed";
+  base_release: number | null;
+  details: { kept?: string[]; added?: string[]; changed?: string[]; removed?: string[]; skipped?: string[] };
+  error: string | null;
+  imported_by: Person | null;
+  created_at: string;
+};
+
+export type GitTarget = { remote: string; branch: string; token: string; resolutions?: Record<string, string> };
+export type ImportTarget = { remote: string; ref: string; token: string; resolutions?: Record<string, string> };
 
 export type FactoryRelease = {
   id: string;
@@ -124,11 +199,35 @@ export type Delivery = {
 
 export type CiStatus = "queued" | "running" | "passed" | "failed" | "error";
 
+export type ReviewFinding = {
+  severity: "blocker" | "major" | "minor" | "note";
+  path: string;
+  line?: number;
+  message: string;
+};
+
+/** Who played a review role, and whose work it judged (``ymer/factory/review.py``). */
+export type ReviewRole = {
+  role: "evaluator" | "reviewer";
+  session: string;
+  provider: string | null;
+  model: string | null;
+  tools: string[];
+  builder_runs: string[];
+  builder_models: string[];
+  previous_release: number | null;
+};
+
 export type CiStep = {
-  key: "lint" | "build" | "test" | "smoke" | string;
+  key: "lint" | "build" | "test" | "smoke" | "design" | "container" | "evaluation" | "review" | string;
   name: string;
   command: string;
-  status: "passed" | "failed";
+  status: "passed" | "failed" | "error" | "skipped";
+  /** Review steps only: the role's record, verdict and findings. */
+  role?: ReviewRole | null;
+  verdict?: "approve" | "reject" | null;
+  findings?: ReviewFinding[];
+  tokens?: number;
   exit_code: number | null;
   timed_out: boolean;
   seconds: number | null;
@@ -170,6 +269,8 @@ export type Checks = {
   gate: boolean;
   /** Why the current files cannot be released yet (null: the checks passed on them). */
   release_blocker: string | null;
+  /** Whether a test evaluator and an independent reviewer must approve each release. */
+  review?: boolean;
 };
 
 export const checksActive = (c: Checks | null | undefined) =>
@@ -439,8 +540,15 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
         void qc.invalidateQueries({ queryKey: ["factory-releases", workspaceId, pageId] });
       },
     }),
+    pushPlan: useMutation({
+      mutationFn: ({ number, ...body }: GitTarget & { number: number }) =>
+        api<{ plan: MergePlan & { release: number } }>(`${url}/releases/${number}/push/plan`, {
+          method: "POST",
+          json: body,
+        }),
+    }),
     push: useMutation({
-      mutationFn: ({ number, ...body }: { number: number; remote: string; branch: string; token: string }) =>
+      mutationFn: ({ number, ...body }: GitTarget & { number: number; expected_head?: string | null }) =>
         api<{ push: FactoryPush; release: FactoryRelease }>(`${url}/releases/${number}/push`, {
           method: "POST",
           json: body,
@@ -550,6 +658,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
   const qc = useQueryClient();
   const [run, setRun] = useState<FactoryRun | null>(null);
   const [events, setEvents] = useState<RunEvent[]>([]);
+  const [plan, setPlan] = useState<RunPlan | null>(null);
   const lastSeq = useRef(0);
   const [disconnected, setDisconnected] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -557,6 +666,7 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
   useEffect(() => {
     setRun(null);
     setEvents([]);
+    setPlan(null);
     setDisconnected(false);
     lastSeq.current = 0;
     if (!runId) return;
@@ -564,12 +674,13 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const r = await api<{ run: FactoryRun; events: RunEvent[] }>(
+        const r = await api<{ run: FactoryRun; events: RunEvent[]; plan?: RunPlan | null }>(
           `${base(workspaceId, pageId)}/runs/${runId}?after=${lastSeq.current}`,
         );
         if (stopped) return;
         setDisconnected(false);
         setRun(r.run);
+        setPlan(r.plan ?? null);
         const latest = r.events.at(-1);
         if (latest) {
           lastSeq.current = latest.seq;
@@ -600,7 +711,14 @@ export function useRunLog(workspaceId: string, pageId: string, runId: string | n
     };
   }, [workspaceId, pageId, runId, qc, attempt]);
 
-  return { run: run?.id === runId ? run : null, events: run?.id === runId ? events : [], disconnected, retry: () => setAttempt((n) => n + 1) };
+  const mine = run?.id === runId;
+  return {
+    run: mine ? run : null,
+    events: mine ? events : [],
+    plan: mine ? plan : null,
+    disconnected,
+    retry: () => setAttempt((n) => n + 1),
+  };
 }
 
 export function useFactoryFiles(workspaceId: string, pageId: string, enabled: boolean, version: string) {
@@ -843,6 +961,40 @@ export function useDeployActions(workspaceId: string, pageId: string) {
     takeDown: useMutation({
       mutationFn: (confirmReconcile?: boolean) => api<DeployState>(`${base(workspaceId, pageId)}/deploy${confirmReconcile ? "?confirm_reconcile=true" : ""}`, { method: "DELETE" }),
       onSuccess: set,
+    }),
+  };
+}
+
+// --- portability: handoff checklist and repository imports (roadmap YM-05) ---
+
+export function useHandoff(workspaceId: string, pageId: string, number: number) {
+  return useQuery({
+    queryKey: ["factory-handoff", workspaceId, pageId, number],
+    queryFn: () => api<Handoff>(`${base(workspaceId, pageId)}/releases/${number}/handoff`),
+  });
+}
+
+export function useImports(workspaceId: string, pageId: string) {
+  return useQuery({
+    queryKey: ["factory-imports", workspaceId, pageId],
+    queryFn: () => api<{ imports: FactoryImport[] }>(`${base(workspaceId, pageId)}/imports`).then((r) => r.imports),
+  });
+}
+
+export function useImportActions(workspaceId: string, pageId: string) {
+  const qc = useQueryClient();
+  const url = `${base(workspaceId, pageId)}/imports`;
+  return {
+    plan: useMutation({
+      mutationFn: (body: ImportTarget) => api<{ plan: MergePlan }>(`${url}/plan`, { method: "POST", json: body }),
+    }),
+    run: useMutation({
+      mutationFn: (body: ImportTarget & { expected_sha?: string | null }) =>
+        api<{ imported: FactoryImport; plan: MergePlan }>(url, { method: "POST", json: body }),
+      onSettled: () => {
+        void qc.invalidateQueries({ queryKey: ["factory-imports", workspaceId, pageId] });
+        void qc.invalidateQueries({ queryKey: factoryKey(workspaceId, pageId) });
+      },
     }),
   };
 }

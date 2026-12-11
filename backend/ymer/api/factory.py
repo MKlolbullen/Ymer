@@ -85,6 +85,7 @@ from ymer.factory.ci import checks_json
 from ymer.factory.document import document_state
 from ymer.factory.lease import give_up_lease
 from ymer.factory.packs import PackError, get_pack
+from ymer.factory.plan import PlanError, run_view
 from ymer.factory.releases import delivery_json
 from ymer.factory.runner import recover, sandbox_for, start_inline
 from ymer.factory.stacks import STACKS, stacks_json
@@ -562,9 +563,21 @@ def write_brief(workspace_id: uuid.UUID, page_id: uuid.UUID):
     project.brief_generated_at = datetime.now(UTC)
     project.stage = FactoryStage.BRIEF.value
     db_session.flush()
+    _tell_customer_brief(project)
     data = factory_json(scope, page, project)
     db_session.commit()
     return jsonify(factory=data, demo=ai.demo), 201
+
+
+def _tell_customer_brief(project: FactoryProject) -> None:
+    """A customer who follows this factory (``ymer.portal``) hears the brief is ready."""
+    from ymer.portal import customer_of, open_questions
+    from ymer.portal_mail import notify_customer_safely
+
+    customer = customer_of(db_session, project.page_id)
+    if customer is not None:
+        count = open_questions(db_session, project)
+        notify_customer_safely(db_session, customer, "brief", count=count)
 
 
 # --- questions ------------------------------------------------------------------------
@@ -930,7 +943,7 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
             architecture_text=texts["architecture"],
             user_id=current_user().id,
         )
-    except PackError as exc:
+    except (PackError, PlanError) as exc:
         raise Conflict(str(exc)) from exc
     run.context = {
         **run.context,
@@ -1012,6 +1025,7 @@ def get_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
             for e in events
         ],
         stage=project.stage,
+        plan=run_view(db_session, run),
     )
 
 

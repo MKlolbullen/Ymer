@@ -191,6 +191,14 @@ class Settings(BaseSettings):
     # A worker that commits nothing for this long (a stuck thread in a live process)
     # stops renewing its lease. Keep it above the longest command plus a model call.
     factory_stall_seconds: int = Field(default=1200, ge=30)
+    # Parallel builds (ymer/factory/scheduler.py): how many independent tasks of one build
+    # run at the same time (1 builds one task at a time, as before), how many may run at
+    # once across a workspace's builds (each build may always run one), and how many times
+    # a task whose changes clash with other tasks' is started again on the newer files
+    # before it stops for a person.
+    factory_parallel_tasks: int = Field(default=3, ge=1, le=16)
+    factory_workspace_parallel_tasks: int = Field(default=6, ge=1)
+    factory_merge_retries: int = Field(default=1, ge=0, le=5)
     # Budgets per build run: model turns in total, turns per task, and tokens.
     factory_max_steps: int = 300
     factory_task_steps: int = 30
@@ -206,6 +214,10 @@ class Settings(BaseSettings):
     # CA bundle git should trust, for a self-hosted Git server with a private certificate.
     factory_git_ca_bundle: str | None = None
     factory_git_timeout: int = 120
+    # Where releases' files are kept (ymer.factory.artifacts): "db" (the database only),
+    # "dual" (also an immutable object in S3; reads use the database copy) or "object"
+    # (S3 only; the release is not created unless its upload is read back intact).
+    factory_release_store: Literal["db", "dual", "object"] = "dual"
     # How long a preview link works.
     factory_preview_minutes: int = 60
     # Built apps' own containers (ymer.factory.apps): the checks build the Dockerfile an
@@ -271,6 +283,43 @@ class Settings(BaseSettings):
     factory_ci_gate: bool = True
     # Fix builds a factory with auto-fix on may start in a row before a person steps in.
     factory_ci_max_auto_fixes: int = 3
+    # Review roles (ymer/factory/review.py): after the other checks pass, a test evaluator
+    # and an independent reviewer judge the build in conversations of their own, with
+    # read-only tools. With this on, a release needs both to have approved the files it
+    # ships; off is the rollback switch (the checks run as before).
+    factory_review: bool = True
+    # A catalog model id (YMER_AI_MODELS) for the roles; empty: the factory's build model.
+    factory_review_model: str | None = None
+    factory_review_steps: int = Field(default=16, ge=2, le=100)
+    factory_review_max_tokens: int = Field(default=400_000, ge=1_000)
+    # Four-eyes releases: the person who started a build cannot approve a release that
+    # ships its work; another editor must. Off by default (one-person workspaces).
+    factory_release_separate_approver: bool = False
+
+    # Email (customer portal notices and private links). Ymer sends through any SMTP
+    # server; the same YMER_SMTP_* settings feed the bundle's alert emails.
+    #   auto  smtp when YMER_SMTP_HOST and YMER_SMTP_FROM are set, otherwise off
+    #   smtp  always SMTP (refuses to start sending without host and sender)
+    #   log   write each email to the log instead of sending it (development)
+    #   off   send nothing; the portal works as before, links are passed by hand
+    email_backend: Literal["auto", "smtp", "log", "off", "memory"] = "auto"
+    # host or host:port (587 when no port is given).
+    smtp_host: str | None = None
+    # The sender, e.g. "Ymer <ymer@example.com>" or ymer@example.com.
+    smtp_from: str | None = None
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    # auto: TLS from the start on port 465, otherwise STARTTLS (refused without it when a
+    # password is set). none sends in the clear: only for a relay on the same machine.
+    smtp_security: Literal["auto", "ssl", "starttls", "none"] = "auto"
+    smtp_timeout: int = Field(default=20, ge=1)
+    # Where people open Ymer; links in emails start with it. Falls back to the first
+    # CORS origin (the bundle sets both from the same value).
+    public_url: str | None = None
+    # Deliver queued email in the request that queued it, before answering (tests).
+    # Otherwise a short background thread sends it, and the factory worker retries.
+    email_send_inline: bool = False
+    email_max_attempts: int = Field(default=6, ge=1)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

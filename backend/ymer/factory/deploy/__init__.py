@@ -46,6 +46,7 @@ from sqlalchemy.orm import Session, aliased
 
 from ymer.config import Settings
 from ymer.factory import lease
+from ymer.factory.artifacts import release_files
 from ymer.factory.packs import Pack, PackError, pack_for
 from ymer.factory.sandbox import clip
 from ymer.models import (
@@ -96,7 +97,7 @@ def deploy_mode(release: FactoryRelease) -> str | None:
         pack = pack_for(release.stack_pack, release.stack)
     except PackError:
         return None
-    return mode_for(pack, release.files)
+    return mode_for(pack, release_files(release))
 
 
 def mode_for(pack: Pack, files: dict[str, str]) -> str | None:
@@ -733,7 +734,7 @@ def _execute_held(
         pack = pack_for(release.stack_pack, release.stack)
     except PackError as exc:
         return fail(str(exc))
-    mode = mode_for(pack, release.files)
+    mode = mode_for(pack, release_files(release))
     if mode is None:
         return fail("This kind of app is not deployed to a server.")
     page = session.get(Page, row.factory_id)
@@ -865,6 +866,7 @@ def _execute_held(
             moment,
             "replaced" if old.kind == DeployKind.SSH.value else CLEANUP_PENDING,
         )
+    _tell_customer_live(session, row)
     session.commit()
     for old in previous:
         # The stopped SSH predecessor is retained until the next fenced
@@ -875,6 +877,17 @@ def _execute_held(
 
 
 CLEANUP_PENDING = "cleaning up"
+
+
+def _tell_customer_live(session: Session, row: FactoryDeployment) -> None:
+    """A customer who follows this factory (``ymer.portal``) hears where their app is
+    live. A demo deploy (nothing really runs) is not worth an email."""
+    if row.simulated or not row.url:
+        return
+    from ymer.portal import customer_of
+    from ymer.portal_mail import notify_customer_safely
+
+    notify_customer_safely(session, customer_of(session, row.factory_id), "live", url=row.url)
 
 
 def _retire(

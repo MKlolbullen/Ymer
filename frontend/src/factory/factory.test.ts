@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { Page } from "@/lib/types";
 
-import { passRateText, stepRows } from "./Checks";
+import { passRateText, stepRows, verdictText } from "./Checks";
 import { connectorsText, skillsText } from "./AgentTools";
 import { modelText } from "./Models";
 import {
@@ -247,6 +247,53 @@ describe("checks", () => {
     ]);
     // A finished run shows only what ran.
     expect(stepRows(ciRun({ status: "error", steps: [step] })).map((r) => r.key)).toEqual(["lint"]);
+  });
+
+  it("shows the steps after the sandbox ones, and the review roles' verdicts", () => {
+    const base = { exit_code: null, timed_out: false, seconds: 2, output: "" };
+    const sandboxSteps = (["lint", "build", "test", "smoke"] as const).map((key) => ({
+      ...base,
+      key,
+      name: key,
+      command: `sh .ymer-ci/${key}.sh`,
+      status: "passed" as const,
+    }));
+    const role = {
+      role: "reviewer" as const,
+      session: "s1",
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      tools: ["list_files", "read_file", "submit_review"],
+      builder_runs: ["r1"],
+      builder_models: ["claude-opus-5-5"],
+      previous_release: null,
+    };
+    const review = {
+      ...base,
+      key: "review",
+      name: "Review",
+      command: "reviewer · claude-opus-5-5",
+      status: "failed" as const,
+      role,
+      verdict: "reject" as const,
+      findings: [{ severity: "major" as const, path: "src/a.py", line: 3, message: "Bug" }],
+    };
+    const evaluation = { ...review, key: "evaluation", name: "Test evaluation", status: "skipped" as const };
+    const rows = stepRows(ciRun({ status: "failed", steps: [...sandboxSteps, evaluation, review] }));
+    expect(rows.map((r) => [r.key, r.state])).toEqual([
+      ["lint", "passed"],
+      ["build", "passed"],
+      ["test", "passed"],
+      ["smoke", "passed"],
+      ["evaluation", "skipped"],
+      ["review", "failed"],
+    ]);
+    expect(verdictText(review)).toBe("Rejected by the reviewer (claude-opus-5-5)");
+    expect(verdictText({ ...review, verdict: "approve", role: { ...role, role: "evaluator" } })).toBe(
+      "Approved by the test evaluator (claude-opus-5-5)",
+    );
+    expect(verdictText({ ...review, verdict: null })).toBe("No verdict from the reviewer (claude-opus-5-5)");
+    expect(verdictText(sandboxSteps[0]!)).toBeNull();
   });
 
   it("summarises the pass rate over finished runs", () => {
