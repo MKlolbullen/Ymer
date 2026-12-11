@@ -155,6 +155,21 @@ test("a refusal shows as lost access until the server lets the user in again", (
   expect(collabNotice(hook.result.current, true)).toBe("");
 });
 
+test("a page first opened in this tab has a copy on this device once it has synced", async () => {
+  const hook = renderHook(() => useCollabSession("p-new", () => {}));
+  const fire = (run: (config: Config) => void) => act(() => run(latest().config));
+  await act(async () => {}); // IndexedDB answers: this page was never synced here
+  expect(hook.result.current.localCopy).toBe(false);
+  fire((c) => c.onStatus?.({ status: "connected" }));
+  fire((c) => c.onAuthenticated?.({ scope: "read-write" }));
+  fire((c) => c.onSynced?.({ state: true }));
+
+  // The server becomes unreachable: what is on screen is on this device and stays editable.
+  fire((c) => c.onStatus?.({ status: "disconnected" }));
+  expect(hook.result.current.localCopy).toBe(true);
+  expect(collabNotice(hook.result.current, true)).toMatch(/saved on this device/);
+});
+
 test("failing to answer the server's request for a fresh token keeps the page connected and answers later", async () => {
   const { hook, provider, fire } = open();
   fire((c) => c.onStatus?.({ status: "connected" }));

@@ -140,7 +140,11 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
         publish();
       },
       onSynced: ({ state }) => {
-        if (state && userId) markKnown(userId, pageId);
+        if (state && userId) {
+          markKnown(userId, pageId);
+          // Also for a page first opened just now: what is on screen is on this device.
+          setLocalCopy(true);
+        }
         if (state) setSynced(true);
       },
       onUnsyncedChanges: ({ number }) => {
