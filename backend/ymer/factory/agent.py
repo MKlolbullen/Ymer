@@ -178,6 +178,14 @@ def _legacy_spec(
     return SessionSpec(system=system, context=context, first=first, tools=tools)
 
 
+def _refused(usage: Usage | None) -> AiRefused:
+    """A refusal, carrying what the refused call used when the provider said, so the
+    usage ledger and the budgets still count it (ymer.factory.usage.metered_step)."""
+    exc = AiRefused("The model declined to continue this build.")
+    exc.usage = usage  # type: ignore[attr-defined]
+    return exc
+
+
 # --- Claude ------------------------------------------------------------------------------
 
 
@@ -237,9 +245,6 @@ class AnthropicAgent:
         except errors.APIConnectionError as exc:
             raise AiError("Could not reach the AI provider.") from exc
 
-        if message.stop_reason == "refusal":
-            raise AiRefused("The model declined to continue this build.")
-        self.messages.append({"role": "assistant", "content": message.content})
         raw = message.usage
         usage = Usage(
             input=raw.input_tokens or 0,
@@ -247,6 +252,9 @@ class AnthropicAgent:
             cache_write=getattr(raw, "cache_creation_input_tokens", 0) or 0,
             cache_read=getattr(raw, "cache_read_input_tokens", 0) or 0,
         )
+        if message.stop_reason == "refusal":
+            raise _refused(usage)
+        self.messages.append({"role": "assistant", "content": message.content})
         text = "".join(b.text for b in message.content if b.type == "text")
         calls = []
         for block in message.content:
@@ -374,7 +382,7 @@ class ChatCompletionsAgent:
             raise AiError("The AI provider sent an answer Ymer could not read.")
         finish = choice.get("finish_reason") or "stop"
         if finish == "content_filter" or message.get("refusal"):
-            raise AiRefused("The model declined to continue this build.")
+            raise _refused(read_usage(data.get("usage")))
 
         text = message.get("content") if isinstance(message.get("content"), str) else ""
         raw_calls = message.get("tool_calls") or []
@@ -531,7 +539,7 @@ class ResponsesAgent:
         reason = details.get("reason") if isinstance(details, dict) else None
         text, refused = response_text(data)
         if refused or reason == "content_filter":
-            raise AiRefused("The model declined to continue this build.")
+            raise _refused(read_response_usage(data.get("usage")))
         cut = status == "incomplete" and reason == "max_output_tokens"
 
         calls: list[ToolCall] = []

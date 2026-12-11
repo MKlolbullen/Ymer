@@ -151,20 +151,24 @@ Each model call of a build task or a review role:
 1. **Reserves** before it is sent: at least `YMER_FACTORY_CALL_RESERVE_TOKENS` (20,000),
    or 1.25 times what the conversation's last turn cost, capped at what is left. The
    reservation takes a row lock on the workspace, adds up this month's used tokens and
-   every open reservation, and refuses when nothing is left (the build ends
-   out-of-budget, the review role gives no verdict). The run's own cap is checked the
-   same way against the run's tokens and its open reservations, so parallel tasks of one
-   run cannot overshoot it either.
-2. **Settles** when the model answers, in the same transaction that adds the tokens to the
-   run: input, cached input, output, the weighted total the budgets count, whether the
+   every open reservation (in one statement), and refuses when nothing is left: the
+   build ends out-of-budget, the review role gives no verdict. When tokens are left but
+   other running calls hold them all, a build task waits for those to settle and tries
+   again (still stopping for a stop or the time limit) instead of ending. The run's own
+   cap is checked the same way against the run's tokens and its open reservations.
+2. **Settles** when the model answers, under the same workspace lock and in the same
+   transaction that adds the tokens to the run: input, cached input, output, the weighted total the budgets count, whether the
    provider reported usage (estimated by size when not, never zero), the model version
    that answered, and `cost_usd` at the catalog's price with its `price_source`.
-3. **Releases** when the call fails. A run that ends releases what it still holds; a
-   reservation a crashed worker left stops counting after
-   `YMER_FACTORY_RESERVATION_TTL_SECONDS` (1,800).
+3. **Releases** when the call fails, unless the provider reported what the failed call
+   used (a refusal can): that is settled and counted. A run that ends releases what it
+   still holds; a reservation a crashed worker left stops counting after
+   `YMER_FACTORY_RESERVATION_TTL_SECONDS` (1,800), and never sooner than four model
+   request timeouts plus ten minutes, so a slow live call is never counted out.
 
-The last call before a limit gets only what is left and can overrun it by at most its own
-excess; no two calls can hold the same tokens. Prices: catalog `price` per model, and
+Reservations decide which calls may start: no two calls can reserve the same remaining
+tokens. They do not cap what a call uses, so calls running side by side can together use
+more than the limit, each by what it used beyond its own reservation. Prices: catalog `price` per model, and
 `YMER_AI_DEFAULT_PRICE` for the server's default model (same JSON). A person's own key,
 and any model without a price, has an unknown cost: `cost_usd` is null, and totals with
 such calls say `cost_complete: false` ("at least $X" in the UI).
@@ -176,6 +180,8 @@ versions, price sources, roles) on the factory's budget line, under
 are single requests outside the build budgets and are not in the ledger.
 
 Rollback: there is no switch for the ledger itself; it only adds rows and checks budgets
-that already existed. Raising `YMER_FACTORY_CALL_RESERVE_TOKENS`'s floor makes builds stop
-earlier near a limit, lowering it makes the last call's possible overrun larger.
+that already existed. `YMER_FACTORY_CALL_RESERVE_TOKENS` controls how many calls are let
+in at once near a limit: a higher floor lets fewer calls run side by side on what is
+left. It does not stop a call while any tokens remain (a call reserves what is left, even
+if that is less than the floor), and it does not limit what a call uses.
 Migration 0037 only adds the `ai_usage` table; its downgrade drops it.
