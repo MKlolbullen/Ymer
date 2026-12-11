@@ -19,6 +19,7 @@ from sqlalchemy import event
 
 from tests.factories import make_user, make_workspace
 from ymer import billing, mail
+from ymer.billing import base as base_mod
 from ymer.billing import paddle as paddle_mod
 from ymer.billing import service
 from ymer.billing import stripe as stripe_mod
@@ -75,6 +76,8 @@ class FakeApi:
         self.refuse_lookup: int | None = None
         # What became of the PaymentIntent's payment on that invoice: paid, open, canceled.
         self.invoice_payment_status = "paid"
+        # Set to an unset threading.Event to keep that lookup waiting until it is set.
+        self.hold_lookup: threading.Event | None = None
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -96,11 +99,14 @@ class FakeApi:
                 )
                 status, answer = api.route(self.command, self.path, body)
                 data = json.dumps(answer).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass  # the caller stopped waiting for a held answer
 
             do_GET = do_POST = do_PATCH = do_DELETE = _answer
 
@@ -122,6 +128,8 @@ class FakeApi:
         if path == "/v1/billing_portal/sessions":
             return 200, {"url": "https://billing.stripe.com/p/session/test"}
         if path.startswith("/v1/invoice_payments?") and method == "GET":
+            if self.hold_lookup is not None:
+                self.hold_lookup.wait(3)
             if self.refuse_lookup:
                 return self.refuse_lookup, {"error": {"message": "Not now."}}
             intent = dict(parse_qsl(path.split("?", 1)[1])).get("payment[payment_intent]", "")
@@ -1371,6 +1379,53 @@ def test_a_refund_comes_again_when_stripe_cannot_be_asked(client, shop, api):
     assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
     db_session.expire_all()
     assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_a_slow_refund_lookup_does_not_keep_stripe_waiting(client, shop, api, monkeypatch):
+    _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    charge = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    # Stripe's API does not answer. The lookup gives up after its own short wait, not the
+    # 20 seconds other calls are allowed, and the refund comes again.
+    assert shop.app.extensions["ymer_settings"].billing_timeout == 20
+    monkeypatch.setattr(stripe_mod, "LOOKUP_TIMEOUT", 0.2)
+    api.hold_lookup = threading.Event()
+    resp = _stripe(client, "charge.refunded", charge, "evt_ref")
+    api.hold_lookup.set()
+    assert resp.status_code == 503 and resp.get_json()["retry"] is True
+    assert len(_lookups(api)) == 1
+    db_session.expire_all()
+    assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+    assert db_session.query(BillingPayment).one().refunded_amount == 0
+
+    api.hold_lookup = None
+    resp = _stripe(client, "charge.refunded", charge, "evt_ref")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_only_the_refund_lookup_has_the_short_wait(app, client, shop, api, monkeypatch):
+    waits: dict[str, float] = {}
+    real = base_mod.call
+
+    def call(provider, method, url, **kwargs):
+        waits[url.split("?")[0].rsplit("/", 1)[1]] = kwargs["timeout"]
+        return real(provider, method, url, **kwargs)
+
+    monkeypatch.setattr(base_mod, "call", call)
+    made = _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    assert client.post(f"{shop.portal}/payments/{made['id']}/manage").status_code == 200
+    part = {**SUBSCRIPTION_CHARGE, "amount_refunded": 1900}
+    assert _stripe(client, "charge.refunded", part, "evt_ref1").status_code == 200
+    assert waits == {"sessions": 20, "invoice_payments": 5}
+
+    # A server set to wait less than that everywhere waits no longer here.
+    set_settings(app, billing_timeout=2.0)
+    full = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    assert _stripe(client, "charge.refunded", full, "evt_ref2").status_code == 200
+    assert waits["invoice_payments"] == 2
 
 
 def test_a_refund_counts_only_against_an_invoice_its_payment_paid(client, shop, api):

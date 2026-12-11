@@ -51,6 +51,11 @@ SUBSCRIPTION_STATUS = {
 # The first API version with invoice payments (GET /v1/invoice_payments). That call
 # names it, so it works whatever version the account defaults to.
 INVOICE_PAYMENTS_VERSION = "2025-03-31.basil"
+# The longest, in seconds, that lookup waits for Stripe. It runs inside Stripe's own
+# webhook, with a database transaction open, for every refund Ymer cannot place (on a
+# shared Stripe account, refunds of things Ymer never sold too), so it gives up well
+# before the time other calls are allowed (YMER_BILLING_TIMEOUT).
+LOOKUP_TIMEOUT = 5.0
 
 
 def flatten(params: dict, prefix: str = "") -> list[tuple[str, str]]:
@@ -108,6 +113,7 @@ class StripeProvider:
         idempotency_key: str = "",
         version: str = "",
         retries: int = 1,
+        timeout: float | None = None,
     ) -> dict:
         headers = {
             "Authorization": f"Bearer {self.key}",
@@ -127,7 +133,7 @@ class StripeProvider:
             self.base + path,
             headers=headers,
             data=data,
-            timeout=self.timeout,
+            timeout=self.timeout if timeout is None else timeout,
             message=_message,
             retries=retries,
         )
@@ -222,10 +228,14 @@ class StripeProvider:
         query = urlencode(
             {"payment[type]": "payment_intent", "payment[payment_intent]": event.payment_id}
         )
-        # Asked once: this runs while Stripe waits for its webhook's answer, and a refund
-        # that could not be looked up is delivered again anyway.
+        # Asked once and not for long: this runs while Stripe waits for its webhook's
+        # answer, and a refund that could not be looked up is delivered again anyway.
         found = self._call(
-            "GET", f"/v1/invoice_payments?{query}", version=INVOICE_PAYMENTS_VERSION, retries=0
+            "GET",
+            f"/v1/invoice_payments?{query}",
+            version=INVOICE_PAYMENTS_VERSION,
+            retries=0,
+            timeout=min(self.timeout, LOOKUP_TIMEOUT),
         )
         rows = found.get("data")
         if not isinstance(rows, list):
