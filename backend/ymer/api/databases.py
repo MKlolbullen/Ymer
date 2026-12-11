@@ -744,7 +744,7 @@ def delete_property(workspace_id: uuid.UUID, database_id: uuid.UUID, prop_id: uu
         raise BadRequest("The title property cannot be deleted.")
     key = str(prop.id)
     if prop.type is T.RELATION:
-        _detach_relation(prop)
+        _detach_relation(scope, prop)
     elif prop.type in STORED_TYPES:
         for row in db_session.scalars(
             select(DatabaseRow).where(
@@ -758,17 +758,28 @@ def delete_property(workspace_id: uuid.UUID, database_id: uuid.UUID, prop_id: uu
     return "", 204
 
 
-def _detach_relation(prop: DatabaseProperty) -> None:
+def _detach_relation(scope: WorkspaceScope, prop: DatabaseProperty) -> None:
     """Deleting either half of a two-way relation removes the whole relation.
 
-    The links are stored under the owning half, so they go with it (FK cascade).
+    The links are stored under the owning half, so they go with it (FK cascade). The
+    other half is a property of another database, so like creating the pair this needs
+    edit access there too.
     """
     other_id = prop.config.get("reverse_property_id") or prop.config.get("reverse_of")
     if not other_id:
         return
     other = db_session.get(DatabaseProperty, uuid.UUID(other_id))
-    if other is not None:
-        db_session.delete(other)
+    if other is None:
+        return
+    if other.database_id != prop.database_id:
+        try:
+            _database(scope, other.database_id, Role.EDITOR)
+        except (NotFound, Forbidden) as exc:
+            raise Forbidden(
+                "This relation is two-way: deleting it also removes its other half, "
+                "which needs edit access to the related database."
+            ) from exc
+    db_session.delete(other)
 
 
 # --- views ----------------------------------------------------------------------------

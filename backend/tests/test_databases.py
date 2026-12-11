@@ -414,6 +414,75 @@ def test_deleting_one_half_removes_the_two_way_relation(client, team, projects):
     assert "Project" not in names
 
 
+def test_deleting_a_two_way_relation_needs_edit_rights_on_both_databases(client, team, db):
+    # Deleting one half removes the other half and the links, so it needs what creating
+    # the pair needed: edit access to both databases.
+    other = team.new_database("Other")
+    mine = team.new_database("Mine")
+    resp = client.post(
+        db_url(team, other, "/properties"),
+        json={
+            "name": "Rel",
+            "type": "relation",
+            "config": {"database_id": mine},
+            "two_way": True,
+            "reverse_name": "Back",
+        },
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    forward, reverse = resp.get_json()["property"], resp.get_json()["reverse_property"]
+    theirs = add_row(client, team, other)
+    ours = add_row(client, team, mine)
+    resp = client.patch(
+        db_url(team, other, f"/rows/{theirs['id']}"),
+        json={"values": {forward["id"]: [ours["id"]]}},
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 200, resp.get_json()
+
+    def names(database_id):
+        return [x["name"] for x in schema(client, team, database_id)["properties"]]
+
+    def delete(database_id, prop, who):
+        return client.delete(
+            db_url(team, database_id, f"/properties/{prop['id']}"), headers=who.headers
+        )
+
+    # The editor may only view Other: neither half can be deleted, from either side.
+    narrowed = grant(db.get(Page, other), team.editor, Role.VIEWER)
+    assert delete(other, forward, team.editor).status_code == 403
+    resp = delete(mine, reverse, team.editor)
+    assert resp.status_code == 403 and "two-way" in str(resp.get_json())
+    assert names(other) == ["Name", "Rel"] and names(mine) == ["Name", "Back"]
+    linked = rows(client, team, other)[0]["values"][forward["id"]]
+    assert [x["id"] for x in linked] == [ours["id"]]
+
+    # The same when the other database is hidden from them altogether.
+    hidden = team.new_database("Hidden")
+    resp = client.post(
+        db_url(team, mine, "/properties"),
+        json={
+            "name": "Secret",
+            "type": "relation",
+            "config": {"database_id": hidden},
+            "two_way": True,
+        },
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    secret = resp.get_json()["property"]
+    grant(db.get(Page, mine), team.outsider, Role.EDITOR)  # a guest: sees only Mine
+    assert delete(mine, secret, team.outsider).status_code == 403
+    assert names(hidden) == ["Name", "Mine"]
+
+    # With edit access to both, deleting either half removes the pair.
+    db.delete(narrowed)
+    db.commit()
+    assert delete(mine, reverse, team.editor).status_code == 204
+    assert names(other) == ["Name"] and names(mine) == ["Name", "Secret"]
+
+
 def test_deleting_a_row_removes_its_links(client, team, projects):
     p = projects
     client.delete(db_url(team, p.projects, f"/rows/{p.alpha['id']}"), headers=team.owner.headers)
