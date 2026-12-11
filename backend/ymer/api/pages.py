@@ -27,7 +27,7 @@ from werkzeug.exceptions import BadRequest, Conflict, Forbidden, NotFound
 
 from ymer import audit
 from ymer.ai.indexing import mark_dirty
-from ymer.api.validation import parse_body
+from ymer.api.validation import Position, parse_body
 from ymer.api.workspaces import scope_for
 from ymer.auth import current_user, login_required
 from ymer.databases import create_default_schema
@@ -54,14 +54,14 @@ class CreatePageBody(BaseModel):
     type: PageType
     title: str = Field(default="", max_length=500)
     parent_id: uuid.UUID | None = None
-    position: int | None = None  # left out: after the pages already there
+    position: Position | None = None  # left out: after the pages already there
 
 
 class UpdatePageBody(BaseModel):
     title: str | None = Field(default=None, max_length=500)
     is_template: bool | None = None
     parent_id: uuid.UUID | None = None
-    position: int | None = None
+    position: Position | None = None
 
 
 class GrantBody(BaseModel):

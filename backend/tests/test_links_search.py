@@ -1,5 +1,7 @@
 """Backlinks, full-text search, moving pages and sharing by email."""
 
+import io
+
 import pycrdt
 import pytest
 
@@ -230,6 +232,49 @@ def test_a_new_page_goes_last_also_after_a_reorder(client, team, db):
     # A position that is sent is still taken as it is.
     assert create("first", position=-1)["position"] == -1
     assert _children(client, team) == ["first", "c", "a", "b", "d", "e"]
+
+
+def test_a_page_at_the_largest_position_does_not_stop_new_pages(client, team):
+    # The position after the last sibling was its position plus one, which the column
+    # cannot hold once a page sits at the largest number it can: from then on every new
+    # page under that parent failed (the app's own, imports, templates, the AI's).
+    largest = 2**31 - 1
+
+    def create(title, **more):
+        return client.post(
+            f"{team.base}/pages",
+            json={"type": "document", "title": title, **more},
+            headers=team.editor.headers,
+        )
+
+    first = create("first").get_json()["page"]
+    assert create("far", position=largest).status_code == 201
+    made = [create(t) for t in ("next", "after")]
+    assert [r.status_code for r in made] == [201, 201]
+    assert [r.get_json()["page"]["position"] for r in made] == [largest, largest]
+    assert _children(client, team) == ["first", "far", "next", "after"]  # level: by age
+    # An import numbers the pages it makes from there on.
+    files = [(io.BytesIO(b"# one\n"), "one.md"), (io.BytesIO(b"# two\n"), "two.md")]
+    resp = client.post(
+        f"{team.base}/import",
+        data={"file": files},
+        content_type="multipart/form-data",
+        headers=team.editor.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    assert len(_children(client, team)) == 6
+
+    # A number the column cannot hold was a database error; it is refused.
+    for position in (largest + 1, -largest - 2, 2**40):
+        assert create("no", position=position).status_code == 422
+        resp = client.patch(
+            f"{team.base}/pages/{first['id']}",
+            json={"position": position},
+            headers=team.editor.headers,
+        )
+        assert resp.status_code == 422
+    assert create("low", position=-largest - 1).status_code == 201
+    assert _children(client, team)[0] == "low"
 
 
 # --- sharing by email -----------------------------------------------------------------

@@ -1,10 +1,17 @@
 """Request-body parsing with Pydantic. Invalid bodies become a 422 JSON error."""
 
+from typing import Annotated
+
 from flask import request
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from werkzeug.exceptions import BadRequest, UnprocessableEntity
 
+from ymer.pages import MAX_POSITION
 from ymer.text import storable
+
+# A place in an order, as a body may send it: any number the column holds. One that it
+# cannot hold would be a database error instead of an invalid body.
+Position = Annotated[int, Field(ge=-MAX_POSITION - 1, le=MAX_POSITION)]
 
 
 class InvalidBody(UnprocessableEntity):

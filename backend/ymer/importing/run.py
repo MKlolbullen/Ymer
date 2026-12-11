@@ -32,7 +32,7 @@ from ymer.models import (
     PageType,
     PropertyType,
 )
-from ymer.pages import next_position
+from ymer.pages import MAX_POSITION, next_position
 
 MAX_DATABASE_PROPERTIES = 40
 MAX_DATABASE_ROWS = 5000
@@ -94,7 +94,7 @@ class _Runner:
                 parent_id=parent_id,
                 type=node.kind,
                 title=node.title,
-                position=start + i,
+                position=min(start + i, MAX_POSITION),
                 created_by_id=self.target.user_id,
             )
             self.session.add(page)
