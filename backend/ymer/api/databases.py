@@ -27,6 +27,8 @@ from the reader. People are written as member ids or ``{"name"}`` and read back 
 are ``{start, end}``. Rollups and formulas are read-only. See :mod:`ymer.databases`.
 """
 
+import math
+import sys
 import uuid
 from typing import Any, Literal
 
@@ -124,10 +126,18 @@ def view_json(view: DatabaseView) -> dict:
     }
 
 
+def _sendable(position: float) -> float:
+    """A row's position as JSON can carry it. One stored as NaN or Infinity, before
+    those were refused, is the largest number there is, on the side where it sorts."""
+    if math.isfinite(position):
+        return position
+    return -sys.float_info.max if position == -math.inf else sys.float_info.max
+
+
 def row_json(lr: LoadedRow) -> dict:
     return {
         "id": str(lr.row.id),
-        "position": lr.row.position,
+        "position": _sendable(lr.row.position),
         "values": lr.values,
         "created_at": lr.row.created_at.isoformat() if lr.row.created_at else None,
         "updated_at": lr.row.updated_at.isoformat() if lr.row.updated_at else None,
@@ -181,7 +191,9 @@ def _escape_like(text: str) -> str:
 
 class RowBody(BaseModel):
     values: dict[str, Any] = Field(default_factory=dict)
-    position: float | None = None
+    # Python reads NaN and Infinity where JSON has a number, and writes them back as
+    # such: one row stored at NaN made every list of the database's rows unreadable.
+    position: float | None = Field(default=None, allow_inf_nan=False)
 
 
 def _write_values(

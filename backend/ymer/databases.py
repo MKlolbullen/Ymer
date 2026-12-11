@@ -195,8 +195,14 @@ def title_property(props: list[DatabaseProperty]) -> DatabaseProperty | None:
 
 
 def next_row_position(session: Session, database_id: uuid.UUID) -> float:
+    """After the last row. Not after one stored at NaN or Infinity (before the API
+    refused those): the row would get the same, which JSON cannot carry."""
     top = session.scalar(
-        select(func.max(DatabaseRow.position)).where(DatabaseRow.database_id == database_id)
+        select(func.max(DatabaseRow.position)).where(
+            DatabaseRow.database_id == database_id,
+            DatabaseRow.position > -math.inf,
+            DatabaseRow.position < math.inf,  # NaN sorts above Infinity in PostgreSQL
+        )
     )
     return (top or 0) + 1
 

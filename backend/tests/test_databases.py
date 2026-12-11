@@ -1,5 +1,7 @@
 """Databases: schema, values, relations, rollups, views and permissions."""
 
+import json
+import sys
 import uuid
 
 import pytest
@@ -579,6 +581,40 @@ def test_a_property_or_view_at_the_largest_position_does_not_stop_new_ones(clien
     after = schema(client, team, team.tasks)
     assert [p["name"] for p in after["properties"]][-2:] == ["A", "B"]  # level: by age
     assert [v["id"] for v in after["views"]][0] == view and after["views"][-1]["name"] == "V"
+
+
+@pytest.mark.parametrize("position", ["NaN", "Infinity", "-Infinity"])
+def test_a_row_position_is_a_number_json_can_carry(client, team, db, position):
+    # Python reads NaN and Infinity where JSON has a number. A row placed at NaN was
+    # stored, and from then on the row list was sent with a bare NaN in it, which is
+    # not JSON: no browser could open the database again. New rows got NaN as well.
+    url = db_url(team, team.tasks, "/rows")
+    headers = {**team.owner.headers, "Content-Type": "application/json"}
+    body = f'{{"values": {{}}, "position": {position}}}'
+    assert client.post(url, data=body, headers=headers).status_code == 422
+    first = add_row(client, team, team.tasks)
+    assert client.patch(f"{url}/{first['id']}", data=body, headers=headers).status_code == 422
+    assert (
+        client.patch(f"{url}/{first['id']}", json={"position": 2.5}, headers=headers).json["row"][
+            "position"
+        ]
+        == 2.5
+    )
+
+    # One stored before this was checked is read as the nearest number there is, and
+    # does not decide where new rows go.
+    add_row(client, team, team.tasks)
+    db.get(DatabaseRow, uuid.UUID(first["id"])).position = float(position)
+    db.commit()
+    resp = client.get(url, headers=team.owner.headers)
+
+    def no_constant(name):
+        raise ValueError(name)
+
+    listed = json.loads(resp.get_data(as_text=True), parse_constant=no_constant)["rows"]
+    largest = sys.float_info.max
+    assert [r["position"] for r in listed] in ([3.5, largest], [-largest, 3.5])
+    assert add_row(client, team, team.tasks)["position"] == 4.5
 
 
 @pytest.mark.parametrize("depth", [300, 1500])
