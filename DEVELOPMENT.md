@@ -1204,13 +1204,26 @@ export YMER_AI_MODELS='[
 (which needs `base_url`). `effort` (Claude only) and `max_output_tokens` are optional. A
 mistake in the list, or a key variable that is not set, stops the server at start.
 
+- `"api": "responses"` (openai and openai-compatible) builds over OpenAI's Responses API,
+  which the Codex models need; see
+  [docs/engineering/adr/0001-codex-driver.md](docs/engineering/adr/0001-codex-driver.md).
+- `"tools": false` marks a model that cannot call tools: it can plan, never build or review.
+- `"price": {"input": ..., "output": ..., "cache_read": ..., "source": "..."}` (US dollars
+  per million tokens, with where the figures came from) lets the usage ledger estimate
+  costs. `YMER_AI_DEFAULT_PRICE` does the same for the default model. Without a price a
+  model's cost shows as unknown, never as zero.
+
 - `GET /api/ai/models` lists the models (id, label, provider, model name only).
 - `POST /api/ai/models/<id>/check` asks the model for one tool call and says whether it
   can build, with the time it took. Run it once for each new model: a model that answers
   in text instead of calling tools cannot build.
-- `PUT /api/workspaces/<ws>/factories/<id>/ai-models` `{"plan": id|null, "build": id|null}`
-  (editor) picks a factory's models. The factory page shows them under the stepper, with
-  **Change models** and **Check it can build**.
+- `PUT /api/workspaces/<ws>/factories/<id>/ai-models`
+  `{"default": id|null, "plan": id|null, "build": id|null, "review": id|null}` (editor)
+  picks a factory's project default and per-role models. The factory page shows them
+  under the stepper, with **Change models**, each model's capabilities and price, and
+  **Check it can build**. Every build and review call is reserved against the budgets and
+  recorded in the usage ledger (`ai_usage`, migration 0037): see
+  [docs/engineering/agent-runtime.md](docs/engineering/agent-runtime.md).
 
 To compare models, run the eval once per model on the same ideas and put the reports side
 by side:

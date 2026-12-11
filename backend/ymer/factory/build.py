@@ -676,6 +676,7 @@ def work_on_task(
     guard: Guard | None = None,
     cancelled: Callable[[], bool] | None = None,
     call_tool: Callable[[ToolCall], ToolResult] | None = None,
+    meter: Any = None,
 ) -> TaskEnd:
     """Drive one conversation to a terminal state (:class:`Outcome`).
 
@@ -685,7 +686,11 @@ def work_on_task(
     :class:`RunFailed`. When tasks run side by side, ``guard`` serialises the database
     work (the agent's model calls and sandbox commands run outside it), and
     ``cancelled`` tells this task another one ended the run (:class:`TaskCancelled`).
+    ``meter`` (``ymer.factory.usage``) reserves each model call against the budgets before
+    it is sent and records what it used and cost.
     """
+    from ymer.factory.usage import BudgetExceeded, metered_step
+
     run_tool = call_tool or (toolbox.call if toolbox is not None else bench.call)
     guard = guard or nullcontext
     nudged = False
@@ -698,14 +703,21 @@ def work_on_task(
         if cancelled is not None and cancelled():
             raise TaskCancelled
 
+    last = 0  # what the conversation's previous turn cost, to size the next reservation
     for _ in range(budgets.task_steps):
         ended()
-        turn = agent.step()
+        try:
+            turn, ticket = metered_step(meter, agent, last, guard)
+        except BudgetExceeded as exc:
+            raise RunFailed(str(exc), Outcome.OUT_OF_BUDGET) from exc
+        last = turn.tokens
         with guard():
             run.steps += 1
             run.tokens += turn.tokens
             bench.steps += 1
             bench.tokens += turn.tokens
+            if ticket is not None:
+                meter.settle(ticket, turn)
             session.commit()
         if turn.text.strip():
             bench._event("note", clip(turn.text.strip(), 500))
@@ -1074,6 +1086,9 @@ def _execute_run(
         # Tasks left In progress by a stop, crash or budget go back to To do, and their
         # attempts are marked stopped. The run ends only after this clean-up.
         scheduler.settle()
+    from ymer.factory.usage import release_open
+
+    release_open(session, run_id=run_id)  # calls cut short hold no budget any more
     if run.status == RunStatus.STOPPING.value and final is RunStatus.FAILED and retry_class:
         retry_class = None  # someone asked it to stop: never start it again by itself
     retry = None

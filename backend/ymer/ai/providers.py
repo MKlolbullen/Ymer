@@ -219,9 +219,13 @@ class OpenAICompatibleProvider:
         timeout: float,
         name: str = "openai",
         hosted: bool = False,
+        api: str = "chat",
     ) -> None:
         self.name = name
         self.hosted = hosted
+        # "chat": /chat/completions. "responses": OpenAI's Responses API (/responses),
+        # which the Codex models need; builds then use ResponsesAgent (ymer.factory.agent).
+        self.api = api
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -240,7 +244,27 @@ class OpenAICompatibleProvider:
             retries,
         )
 
+    def respond(self, body: dict[str, Any], max_tokens: int, retries: int = 0) -> dict:
+        """POST one ``/responses`` request (``model`` and the token limit added).
+
+        Nothing is stored at the provider (``store: false``): every request carries the
+        whole conversation, so no session lives on the provider's side between steps."""
+        return _post_json(
+            f"{self.base_url}/responses",
+            {
+                "model": self.model,
+                "max_output_tokens": capped(self, max_tokens),
+                "store": False,
+                **body,
+            },
+            self.api_key,
+            self.timeout,
+            retries,
+        )
+
     def complete(self, request: ChatRequest) -> str:
+        if getattr(self, "api", "chat") == "responses":
+            return self._complete_responses(request)
         body: dict[str, Any] = {
             "messages": [{"role": "system", "content": request.system}, *request.messages],
         }
@@ -254,6 +278,46 @@ class OpenAICompatibleProvider:
             return data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as exc:
             raise AiError("The AI provider sent an answer Ymer could not read.") from exc
+
+    def _complete_responses(self, request: ChatRequest) -> str:
+        body: dict[str, Any] = {"instructions": request.system, "input": request.messages}
+        if request.schema is not None:
+            body["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": "answer",
+                    "schema": request.schema,
+                    "strict": True,
+                }
+            }
+        data = self.respond(body, request.max_tokens)
+        text, refused = response_text(data)
+        if refused:
+            raise AiRefused("The model declined this request.")
+        if data.get("status") == "incomplete" and request.schema is not None:
+            raise AiError("The answer was too long and got cut off. Try with less text.")
+        if data.get("status") == "failed":
+            raise AiError("The AI provider could not finish the answer.")
+        return text
+
+
+def response_text(data: Any) -> tuple[str, bool]:
+    """The text of a Responses API answer, and whether the model refused."""
+    if not isinstance(data, dict) or not isinstance(data.get("output"), list):
+        raise AiError("The AI provider sent an answer Ymer could not read.")
+    parts: list[str] = []
+    refused = False
+    for item in data["output"]:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for part in item.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            elif part.get("type") == "refusal":
+                refused = True
+    return "".join(parts), refused
 
 
 class OpenAICompatibleEmbedder:

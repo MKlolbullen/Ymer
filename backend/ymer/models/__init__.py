@@ -25,6 +25,7 @@ from ymer.models.factory import (
     ACTIVE_DEPLOY_STATUSES,
     ACTIVE_PREVIEW_STATUSES,
     ACTIVE_RUN_STATUSES,
+    AiUsage,
     AttemptStatus,
     ChangeOrigin,
     ChangeStatus,
@@ -56,6 +57,7 @@ from ymer.models.factory import (
     QuestionStatus,
     RunStatus,
     SideEffectStatus,
+    UsageState,
 )
 from ymer.models.file import File
 from ymer.models.lineage import LineageEdge
@@ -122,6 +124,8 @@ __all__ = [
     "FactoryRun",
     "FactoryRunEvent",
     "FactorySideEffect",
+    "AiUsage",
+    "UsageState",
     "FactorySource",
     "FactoryStage",
     "FactoryTaskAttempt",

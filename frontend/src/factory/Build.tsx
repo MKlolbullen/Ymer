@@ -32,6 +32,8 @@ import type { Page } from "@/lib/types";
 
 import { BudgetLine } from "./Changes";
 import {
+  costText,
+  usageTitle,
   canBuild,
   endReasonText,
   heartbeatAge,
@@ -264,6 +266,9 @@ function RunCard({ run }: { run: FactoryRun }) {
         <span className="text-zinc-500">
           {run.steps} steps · {run.tokens.toLocaleString()} tokens
           {run.limits && ` of ${run.limits.max_tokens.toLocaleString()}`}
+          {run.usage && run.usage.calls > 0 && (
+            <span title={usageTitle(run.usage)}> · {costText(run.usage)}</span>
+          )}
         </span>
         {(run.attempt ?? 1) > 1 && <span className="text-zinc-500">Attempt {run.attempt}</span>}
         <span className="text-zinc-500" title={formatDateTime(when)}>

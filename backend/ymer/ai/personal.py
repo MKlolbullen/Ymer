@@ -66,7 +66,7 @@ def profile_chat(
     except (InvalidTag, ValueError) as exc:
         raise AiError("Cannot decrypt this provider key. Replace it in Settings.") from exc
     if provider == Provider.ANTHROPIC:
-        return AnthropicProvider(
+        chat: ChatProvider = AnthropicProvider(
             model=model,
             api_key=key,
             base_url=ENDPOINTS[provider],
@@ -75,14 +75,18 @@ def profile_chat(
             follow_redirects=False,
             timeout=settings.ai_timeout,
         )
-    return OpenAICompatibleProvider(
-        name=provider.value,
-        model=model,
-        base_url=ENDPOINTS[provider],
-        api_key=key,
-        timeout=settings.ai_timeout,
-        hosted=True,
-    )
+    else:
+        chat = OpenAICompatibleProvider(
+            name=provider.value,
+            model=model,
+            base_url=ENDPOINTS[provider],
+            api_key=key,
+            timeout=settings.ai_timeout,
+            hosted=True,
+        )
+    # A person's own key: the usage ledger has no price for it (ymer.ai.catalog.price_for).
+    chat.personal = True  # type: ignore[attr-defined]
+    return chat
 
 
 def local_ai(provider_id: str) -> AiServices:

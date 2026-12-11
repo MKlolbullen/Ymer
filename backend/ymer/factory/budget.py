@@ -50,22 +50,33 @@ def used_this_month(session: Session, workspace_id: uuid.UUID) -> int:
 
 
 def remaining(session: Session, workspace: Workspace, settings: Settings) -> int | None:
-    """Tokens left this month, or None when there is no limit."""
+    """Tokens left this month, after what running calls have reserved (ymer.factory.usage),
+    or None when there is no limit."""
+    from ymer.factory.usage import open_reserved
+
     limit = monthly_limit(workspace, settings)
     if limit <= 0:
         return None
-    return max(0, limit - used_this_month(session, workspace.id))
+    held = open_reserved(session, settings, workspace_id=workspace.id)
+    return max(0, limit - used_this_month(session, workspace.id) - held)
 
 
 def budget_json(
     session: Session, workspace: Workspace, settings: Settings, *, can_edit: bool
 ) -> dict:
+    from ymer.factory.usage import open_reserved, workspace_usage
+
     limit = monthly_limit(workspace, settings)
     used = used_this_month(session, workspace.id)
+    held = open_reserved(session, settings, workspace_id=workspace.id)
     return {
         "limit": limit,
         "used": used,
-        "remaining": max(0, limit - used) if limit > 0 else None,
+        # Held by model calls that are out now; settled into "used" when they answer.
+        "reserved": held,
+        "remaining": max(0, limit - used - held) if limit > 0 else None,
+        # Per model: calls, tokens, cost with its price sources (unknown prices flagged).
+        "usage": workspace_usage(session, workspace.id),
         "period_start": month_start().isoformat(),
         "custom": workspace.factory_monthly_tokens is not None,
         "default_limit": settings.factory_workspace_monthly_tokens,
