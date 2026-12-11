@@ -54,26 +54,40 @@ def register_cli(app: Flask) -> None:
     @click.option("--interval", default=2.0, show_default=True, help="Seconds between polls.")
     def ai_worker(once: bool, interval: float) -> None:
         """Embed pages queued for semantic search (ai_index_queue)."""
+        import threading
         import time
 
         from ymer.ai import get_ai
         from ymer.ai.indexing import process_queue
         from ymer.db import db_session
+        from ymer.observability import HEARTBEAT_SECONDS, keep_heartbeat
 
         embedder = get_ai().embedder
         if embedder is None:
-            raise click.ClickException("Embeddings are off (YMER_AI_EMBEDDING_PROVIDER=off).")
+            # Not an error: the server bundle starts this worker whatever the settings
+            # say, and an exit would only have it restarted, over and over. It waits.
+            click.echo("Embeddings are off (YMER_AI_EMBEDDING_PROVIDER=off); nothing to index.")
+            while not once:
+                heartbeat("ai-worker")
+                time.sleep(HEARTBEAT_SECONDS)
+            return
         click.echo(f"AI worker started ({embedder.name}: {embedder.model}).")
-        while True:
-            heartbeat("ai-worker")
-            done = process_queue(db_session, embedder)
-            if done:
-                click.echo(f"Indexed {done} page(s).")
-            db_session.remove()
-            if once and not done:
-                return
-            if not done:
-                time.sleep(interval)
+        stop = threading.Event()
+        if not once:
+            keep_heartbeat(current_app._get_current_object(), "ai-worker", stop)
+        try:
+            while True:
+                heartbeat("ai-worker")
+                done = process_queue(db_session, embedder)
+                if done:
+                    click.echo(f"Indexed {done} page(s).")
+                db_session.remove()
+                if once and not done:
+                    return
+                if not done:
+                    time.sleep(interval)
+        finally:
+            stop.set()
 
     @app.cli.command("factory-worker")
     @click.option("--once", is_flag=True, help="Run the queued builds, then exit.")
@@ -82,75 +96,82 @@ def register_cli(app: Flask) -> None:
         """Run queued Factory builds, one at a time (start several workers for more)."""
         import threading
         import time
+        from collections.abc import Callable
 
         from flask import current_app
 
-        from ymer.factory.runner import (
-            apphost_for,
-            sandbox_for,
-            work_deploys_once,
-            work_once,
-            work_previews_once,
-        )
+        from ymer import mail
+        from ymer.db import db_session
+        from ymer.factory import runner
+        from ymer.observability import keep_heartbeat
 
         flask_app = current_app._get_current_object()
-        sandbox = sandbox_for(flask_app)
-        if sandbox is None:
-            raise click.ClickException("Builds are off (YMER_FACTORY_SANDBOX=off).")
-        apphost = apphost_for(flask_app)
+        # With builds off (YMER_FACTORY_SANDBOX=off) the worker still runs: it is also
+        # what deploys, serves previews and retries email. A build queued before they
+        # were turned off ends with a message saying so.
+        sandbox = runner.sandbox_for(flask_app)
+        apphost = runner.apphost_for(flask_app)
         click.echo(
-            f"Factory worker started (sandbox: {sandbox.name}, "
+            f"Factory worker started (sandbox: {sandbox.name if sandbox else 'off'}, "
             f"apps: {apphost.name if apphost else 'off'})."
         )
+        stop = threading.Event()
 
-        def previews_loop() -> None:
-            while True:
-                if not work_previews_once(flask_app):
-                    time.sleep(interval)
-
-        def deploys_loop() -> None:
-            while True:
+        def loop(what: str, step: Callable[[], bool], pause: float) -> None:
+            # Nothing restarts a thread that ends, so its duty would stop for good while
+            # the worker looks healthy. Any failure (a database restart, say) is logged
+            # and the loop goes on.
+            while not stop.is_set():
                 try:
-                    worked = work_deploys_once(flask_app)
-                except Exception:  # noqa: BLE001 - keep deploying after any one failure
-                    log.exception("The Factory deploy loop failed; trying again")
+                    worked = step()
+                except Exception:  # noqa: BLE001
+                    log.exception("%s failed; trying again", what)
                     worked = False
                 if not worked:
-                    time.sleep(interval)
+                    stop.wait(pause)
 
-        def mail_loop() -> None:
-            from ymer import mail
-            from ymer.db import db_session
+        def send_mail() -> bool:
+            with flask_app.app_context():
+                try:
+                    mail.deliver_due(db_session, settings_for(flask_app))
+                finally:
+                    db_session.remove()
+            return False  # the next sweep comes after the pause
 
-            settings = settings_for(flask_app)
-            while True:
-                with flask_app.app_context():
-                    try:
-                        mail.deliver_due(db_session, settings)
-                    except Exception:  # noqa: BLE001 - keep sweeping after any failure
-                        log.exception("Sending queued email failed; trying again")
-                    finally:
-                        db_session.remove()
-                time.sleep(max(interval, 5.0))
-
+        # Live previews and deploys have threads of their own, so they never wait for a
+        # build (or each other). The mail thread sends the email outbox: mail queued
+        # outside a request (deploys) and retries.
+        duties = {
+            "factory-previews": (
+                "The Factory preview loop",
+                lambda: runner.work_previews_once(flask_app),
+                interval,
+            ),
+            "factory-deploys": (
+                "The Factory deploy loop",
+                lambda: runner.work_deploys_once(flask_app),
+                interval,
+            ),
+            "ymer-mail": ("Sending queued email", send_mail, max(interval, 5.0)),
+        }
         if not once:
-            # Live previews and deploys have threads of their own, so they never wait for
-            # a build (or each other).
-            threading.Thread(target=previews_loop, name="factory-previews", daemon=True).start()
-            threading.Thread(target=deploys_loop, name="factory-deploys", daemon=True).start()
-            # The email outbox: mail queued outside a request (deploys) and retries.
-            threading.Thread(target=mail_loop, name="ymer-mail", daemon=True).start()
-        while True:
-            heartbeat("factory-worker")
-            worked = work_once(flask_app)
-            if once and not worked:
-                while work_previews_once(flask_app):
-                    pass
-                while work_deploys_once(flask_app, raise_errors=True):
-                    pass
-                return
-            if not worked:
-                time.sleep(interval)
+            keep_heartbeat(flask_app, "factory-worker", stop)
+            for name, duty in duties.items():
+                threading.Thread(target=loop, args=duty, name=name, daemon=True).start()
+        try:
+            while True:
+                heartbeat("factory-worker")
+                worked = runner.work_once(flask_app)
+                if once and not worked:
+                    while runner.work_previews_once(flask_app):
+                        pass
+                    while runner.work_deploys_once(flask_app, raise_errors=True):
+                        pass
+                    return
+                if not worked:
+                    time.sleep(interval)
+        finally:
+            stop.set()  # the loops end with the command
 
     @app.cli.command("factory-sandbox-check")
     @click.option("--image", default=None, help="Image to probe with (default: python-cli's).")
