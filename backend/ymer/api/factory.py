@@ -929,6 +929,10 @@ def _run(project: FactoryProject, run_id: uuid.UUID) -> FactoryRun:
 def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
+    # One start at a time per factory: a second request waits here, then finds the first
+    # one's build, so a double click or two editors never queue two builds (or freeze
+    # the same plan version twice). The row is read again, as it is once the wait ends.
+    db_session.refresh(project, with_for_update=True)
     if project.stage not in BUILDABLE:
         raise Conflict("Approve the architecture and its tasks before building.")
     if _active_run(project) is not None:

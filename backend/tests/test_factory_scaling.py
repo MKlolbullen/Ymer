@@ -234,6 +234,101 @@ def test_two_editors_releasing_at_once_make_one_release(live, owner):
         db_session.remove()
 
 
+@pytest.mark.parametrize("built_before", [False, True])
+def test_two_editors_starting_a_build_at_once_queue_one_build(
+    live, owner, monkeypatch, built_before
+):
+    from ymer.api import factory as factory_api
+
+    url, fid = _factory(live, owner)
+    if built_before:  # a frozen plan already exists, so nothing else stops the second
+        run_id = _queue(live, url, owner.user_id)
+        stop = live.test_client().post(f"{url}/runs/{run_id}/stop", headers=owner.headers)
+        assert stop.status_code == 200
+    queue_run = factory_api.queue_run
+
+    def slow_queue_run(*args, **kwargs):
+        time.sleep(0.3)  # both requests are past the "already running" check by now
+        return queue_run(*args, **kwargs)
+
+    monkeypatch.setattr(factory_api, "queue_run", slow_queue_run)
+    statuses: list[int] = []
+    barrier = threading.Barrier(2)
+
+    def start():
+        client = live.test_client()
+        barrier.wait()
+        statuses.append(client.post(f"{url}/runs", headers=owner.headers).status_code)
+
+    threads = [threading.Thread(target=start) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert sorted(statuses) == [202, 409]
+    with live.app_context():
+        queued = db_session.scalar(
+            select(func.count())
+            .select_from(FactoryRun)
+            .where(FactoryRun.factory_id == fid, FactoryRun.status == "queued")
+        )
+        db_session.remove()
+    assert queued == 1
+
+
+def test_an_auto_fix_waits_for_a_build_being_started_and_then_stands_down(live, owner, monkeypatch):
+    from ymer.api import factory as factory_api
+    from ymer.factory.ci import auto_fix, queue_ci
+    from ymer.models import FactoryProject
+
+    url, fid = _factory(live, owner)
+    first = _queue(live, url, owner.user_id)  # the build an auto-fix copies its setup from
+    stop = live.test_client().post(f"{url}/runs/{first}/stop", headers=owner.headers)
+    assert stop.status_code == 200
+    with live.app_context():
+        project = db_session.get(FactoryProject, fid)
+        project.ci_auto_fix = True
+        ci = queue_ci(db_session, project, trigger=CiTrigger.MANUAL)
+        ci.status = "failed"
+        db_session.commit()
+        ci_id = ci.id
+        db_session.remove()
+    queue_run = factory_api.queue_run
+    starting = threading.Event()
+
+    def slow_queue_run(*args, **kwargs):
+        starting.set()  # past the "already running" check, not yet committed
+        time.sleep(0.5)
+        return queue_run(*args, **kwargs)
+
+    monkeypatch.setattr(factory_api, "queue_run", slow_queue_run)
+    statuses: list[int] = []
+
+    def start():
+        statuses.append(live.test_client().post(f"{url}/runs", headers=owner.headers).status_code)
+
+    thread = threading.Thread(target=start)
+    thread.start()
+    assert starting.wait(30)
+    with live.app_context():
+        project = db_session.get(FactoryProject, fid)
+        failed = db_session.get(FactoryCiRun, ci_id)
+        fix = auto_fix(db_session, project, failed, live.extensions["ymer_settings"])
+        db_session.commit()
+        db_session.remove()
+    thread.join(30)
+    assert statuses == [202]
+    assert fix is None
+    with live.app_context():
+        active = db_session.scalar(
+            select(func.count())
+            .select_from(FactoryRun)
+            .where(FactoryRun.factory_id == fid, FactoryRun.status.in_(["queued", "running"]))
+        )
+        db_session.remove()
+    assert active == 1
+
+
 def test_a_stop_during_a_parallel_build_ends_every_attempt(live, owner, slow_model):
     live.extensions["ymer_settings"].factory_parallel_tasks = 3
     url, fid = _factory(live, owner, "changelog")
