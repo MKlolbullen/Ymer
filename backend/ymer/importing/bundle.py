@@ -41,6 +41,9 @@ MAX_FILES = 3000
 MAX_PAGES = 1000
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
+# Lists and objects inside each other in a JSON file. Tables, their schemas and mind maps
+# need a handful; reading them goes as deep as the file does, and Python only so far.
+MAX_JSON_LEVELS = 50
 _ENCRYPTED = 0x1  # a zip entry's flag bit: its content needs a password
 
 DOC_EXTENSIONS = (".md", ".markdown")
@@ -208,9 +211,23 @@ def _text(file: SourceFile) -> str:
 
 
 def _json(text: str):
-    """Parsed JSON. What PostgreSQL cannot store (see ymer.text) can also be written as
-    an escape, which only shows here."""
-    return storable(json.loads(text))
+    """Parsed JSON; ValueError when it is not JSON, or nested past MAX_JSON_LEVELS.
+
+    What PostgreSQL cannot store (see ymer.text) can also be written as an escape, which
+    only shows here."""
+    try:
+        value = json.loads(text)
+    except RecursionError as exc:  # deeper than the parser itself goes
+        raise ValueError("JSON nested too deeply") from exc
+    todo = [(value, 0)]
+    while todo:
+        item, level = todo.pop()
+        if isinstance(item, list | dict):
+            if level == MAX_JSON_LEVELS:
+                raise ValueError("JSON nested too deeply")
+            children = item.values() if isinstance(item, dict) else item
+            todo.extend((child, level + 1) for child in children)
+    return storable(value)
 
 
 def _strip_properties(text: str, names: set[str]) -> str:

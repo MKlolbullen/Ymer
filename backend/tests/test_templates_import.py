@@ -660,3 +660,24 @@ def test_duplicate_keeps_links_to_pages_outside_the_copy(client, team, db):
         f"{team.base}/pages/{elsewhere.id}/backlinks", headers=team.editor.headers
     ).get_json()["pages"]
     assert "Root (copy)" in {p["title"] for p in backlinks}
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("depth", [600, 100_000])
+def test_json_nested_without_end_is_not_a_server_error(app, client, team, depth):
+    # A table's cells, a schema and a mind map are read as deep as the file goes: 600
+    # levels overflowed the stack on the way (a 500), and 100 000 do not even parse.
+    # Such a file is read like any other .json that is not a table.
+    app.extensions["s3"] = FakeS3()
+    deep = "[" * depth + "]" * depth
+    files = {
+        "Deep.json": f'[{{"Name": "x", "Cell": {deep}}}]',
+        "Good.json": '[{"Name": "one", "Tags": ["a", ["b", {"c": [1, 2]}]]}]',
+        "T.csv": "Name,Size\none,2\n",
+        "T.schema.json": f'{{"properties": {deep}}}',
+    }
+    resp = upload(client, team, files)
+    assert resp.status_code == 201, resp.get_json()
+    assert sorted(p["title"] for p in resp.get_json()["pages"]) == ["Good", "T"]
+    resp = upload(client, team, {"Map.mindmap.json": f'{{"title": "M", "ideas": {deep}}}'})
+    assert resp.status_code == 422 and "not a valid mind map" in resp.get_json()["message"]
