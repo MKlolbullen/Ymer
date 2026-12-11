@@ -179,8 +179,16 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
         # Nothing about where the app runs may change until the cutover is reconciled.
         # How Ymer reaches that same server may (a new key, or forgetting the host key
         # of a server that was rebuilt): without it the reconciliation could never run.
+        # Such a repair carries everything else as it is stored, the address people
+        # open and deploying on acceptance included.
         repair = bool(body.private_key or body.new_key or body.forget_host_key)
-        if not repair or body.kind != DeployKind.SSH.value or before != where:
+        same = (
+            body.kind == DeployKind.SSH.value
+            and before == where
+            and public_url == target.public_url
+            and body.auto_on_accept == target.auto_on_accept
+        )
+        if not repair or not same:
             raise Conflict("Reconcile the uncertain SSH deployment before changing its target.")
     if before is not None and busy is not None and before != where:
         raise Conflict(

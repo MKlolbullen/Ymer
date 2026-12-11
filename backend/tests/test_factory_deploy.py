@@ -1135,6 +1135,52 @@ def test_a_rekeyed_server_is_reconciled_after_its_host_key_is_forgotten(app, cli
     assert not response.get_json()["reconciliation_required"] and not server.running
 
 
+def test_a_repair_while_uncertain_changes_nothing_but_how_the_server_is_reached(app, client, team):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _live_then_armed(app, client, team, server)
+    h = team.editor.headers
+    factory_id = uuid.UUID(team.factory["id"])
+    target = db_session.get(FactoryDeployTarget, factory_id)
+    # As if both had been set before the cutover (the live deployment follows the address).
+    target.public_url, target.auto_on_accept = "https://app.example.com", True
+    deploy.live_deployment(db_session, factory_id).url = "https://app.example.com"
+    db_session.commit()
+    same = {
+        "kind": "ssh",
+        "host": "8.8.8.8",
+        "user": "deploy",
+        "public_url": "https://app.example.com",
+        "auto_on_accept": True,
+    }
+    key = target.ssh_key_encrypted
+    # The address people open and deploying on acceptance are not part of a repair.
+    for change in (
+        {"public_url": "https://other.example.com"},
+        {"public_url": None},
+        {"auto_on_accept": False},
+    ):
+        for repair in ({"forget_host_key": True}, {"new_key": True}):
+            refused = client.put(
+                f"{team.url}/deploy/target", headers=h, json={**same, **change, **repair}
+            )
+            assert refused.status_code == 409, (change, repair)
+    db_session.expire_all()
+    target = db_session.get(FactoryDeployTarget, factory_id)
+    assert (target.public_url, target.auto_on_accept) == ("https://app.example.com", True)
+    assert target.ssh_host_key == FakeRemote.host_key and target.ssh_key_encrypted == key
+    assert deploy.live_deployment(db_session, factory_id).url == "https://app.example.com"
+    # The repair itself, with everything else as it is, still goes through.
+    forgot = client.put(
+        f"{team.url}/deploy/target", headers=h, json={**same, "forget_host_key": True}
+    )
+    assert forgot.status_code == 200, forgot.get_json()
+    db_session.expire_all()
+    target = db_session.get(FactoryDeployTarget, factory_id)
+    assert target.ssh_host_key is None
+    assert (target.public_url, target.auto_on_accept) == ("https://app.example.com", True)
+    assert deploy.live_deployment(db_session, factory_id).url == "https://app.example.com"
+
+
 def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
     server = FakeServer()
     _ssh(app, server)
