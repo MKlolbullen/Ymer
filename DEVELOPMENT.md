@@ -1231,6 +1231,24 @@ flask --app wsgi factory-skill-eval --model default   # do models load the right
 flask --app wsgi factory-eval --skills none --out /tmp/no-skills.json
 ```
 
+### Billing (Stripe and Paddle)
+
+Code: `ymer/billing/` (the provider interface in `base.py`, `stripe.py`, `paddle.py`,
+`fake.py`, the rules in `service.py`), routes in `ymer/api/billing.py`, tables
+`payment_requests`, `billing_payments` and `billing_events` (migration 0035), and the
+frontend in `src/portal/Payments.tsx`. Design, events and setup:
+[docs/engineering/billing.md](docs/engineering/billing.md).
+
+In development, `YMER_BILLING_PROVIDER=fake` needs no keys: **Pay** opens a test page on
+this server with *Pay* and *Card declined* buttons, and they go through the same code as
+real webhooks. To try a real provider in test mode, set its test keys. Then forward its
+webhooks to your machine, for example with `stripe listen --forward-to
+localhost:5000/api/billing/webhooks/stripe` (put the `whsec_...` it prints in
+`YMER_STRIPE_WEBHOOK_SECRET`), or a tunnel for Paddle's sandbox. `flask --app wsgi
+billing-check` shows what is configured. Tests (`tests/test_billing.py`) run against a
+local stand-in for both providers' HTTP APIs and sign webhooks with each provider's
+scheme.
+
 ### Customer portal email
 
 Code: `ymer/mail/` (the outbox and SMTP), `ymer/portal_mail.py` (who hears what), hooks

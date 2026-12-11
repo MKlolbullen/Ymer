@@ -16,6 +16,7 @@ import { PublicPage } from "./pages/PublicPage";
 import { ProposalsPage } from "./proposals/ProposalsPage";
 import { IntakePage } from "./portal/IntakePage";
 import { LostLinkPage } from "./portal/LostLinkPage";
+import { PaddleCheckoutPage, PaymentReturnPage } from "./portal/Payments";
 import { PortalPage } from "./portal/PortalPage";
 import { PortalSettingsPage } from "./portal/PortalSettingsPage";
 import { Home, NewWorkspace, WorkspaceHome, WorkspaceLayout } from "./pages/workspace";
@@ -37,7 +38,9 @@ export function AppRoutes() {
       <Route path="/public/:token" element={<PublicPage />} />
       <Route path="/intake/:token" element={<IntakePage />} />
       <Route path="/portal" element={<LostLinkPage />} />
+      <Route path="/portal/return" element={<PaymentReturnPage />} />
       <Route path="/portal/:token" element={<PortalPage />} />
+      <Route path="/pay/paddle/:paymentId" element={<PaddleCheckoutPage />} />
       <Route path="/login" element={<AuthPage mode="login" />} />
       <Route path="/register" element={<AuthPage mode="register" />} />
       <Route path="/" element={<RequireAuth><Home /></RequireAuth>} />

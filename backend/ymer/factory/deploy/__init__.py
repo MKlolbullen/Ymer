@@ -445,6 +445,16 @@ def target_problem(target: FactoryDeployTarget | None, settings: Settings) -> st
     return None
 
 
+def _payment_problem(session: Session, release: FactoryRelease) -> str | None:
+    """A portal customer's app goes live only once the payments delivery waits for are
+    made (``ymer.billing``)."""
+    from ymer.billing.service import gate_problem
+    from ymer.portal import customer_of
+
+    customer = customer_of(session, release.factory_id)
+    return gate_problem(session, customer.id, "delivery") if customer else None
+
+
 def request_deploy(
     session: Session,
     release: FactoryRelease,
@@ -469,6 +479,9 @@ def request_deploy(
     The checks run with the factory's target row locked, so requests at the same moment
     see each other's rows."""
     problem = target_problem(target, settings)
+    if problem:
+        raise DeployError(problem)
+    problem = _payment_problem(session, release)
     if problem:
         raise DeployError(problem)
     if deploy_mode(release) is None:
