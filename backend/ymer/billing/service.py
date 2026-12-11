@@ -13,7 +13,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -717,15 +717,26 @@ def running_subscriptions(
         .join(CustomerProject, CustomerProject.id == PaymentRequest.customer_id)
         .where(
             PaymentRequest.kind == PaymentKind.RECURRING.value,
-            PaymentRequest.subscription_id.is_not(None),
             # One told to stop at the end of its period ends by itself.
             PaymentRequest.cancel_at_period_end.is_(False),
-            PaymentRequest.status.in_(
-                (
-                    PaymentStatus.OPEN.value,
-                    PaymentStatus.ACTIVE.value,
-                    PaymentStatus.PAST_DUE.value,
-                )
+            or_(
+                # A subscription Ymer knows of...
+                and_(
+                    PaymentRequest.subscription_id.is_not(None),
+                    PaymentRequest.status.in_(
+                        (
+                            PaymentStatus.OPEN.value,
+                            PaymentStatus.ACTIVE.value,
+                            PaymentStatus.PAST_DUE.value,
+                        )
+                    ),
+                ),
+                # ...or a checkout page that may start one before its webhook arrives.
+                # Withdrawing the request closes the page and lifts this.
+                and_(
+                    PaymentRequest.status == PaymentStatus.OPEN.value,
+                    PaymentRequest.checkout_id.is_not(None),
+                ),
             ),
         )
     )

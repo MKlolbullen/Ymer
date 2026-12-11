@@ -861,6 +861,10 @@ def _execute_held(
             guard()
         except DeployError as exc:
             return fail(str(exc))
+        # Hosted deploys have no cutover step: check the payment once more before the
+        # new app goes live (fail removes what this deploy started).
+        if problem := _payment_problem(session, release):
+            return fail(problem)
     row.url, row.handle, row.upstream = outcome.url, outcome.handle, outcome.upstream
     row.image, row.static, row.simulated = outcome.image, outcome.static, outcome.simulated
     row.app_port = outcome.app_port

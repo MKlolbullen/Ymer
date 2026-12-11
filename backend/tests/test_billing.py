@@ -895,8 +895,11 @@ def test_refunds_wait_for_their_payment_and_never_shrink(client, shop):
 
 def test_a_running_subscription_keeps_its_factory_from_being_deleted(client, shop):
     made, sub, invoice = _stripe_subscription(client, shop)
-    _stripe(client, "invoice.paid", invoice, "evt_b")
     page = shop.factory.replace("/factories/", "/pages/")
+    # A subscription checkout is open: paying it could start a subscription any moment.
+    client.post(f"{shop.portal}/payments/{made['id']}/checkout")
+    assert client.delete(page, headers=shop.owner.headers).status_code == 409
+    _stripe(client, "invoice.paid", invoice, "evt_b")
     resp = client.delete(page, headers=shop.owner.headers)
     assert resp.status_code == 409 and "subscription" in resp.get_json()["message"]
     resp = client.delete(shop.base, headers=shop.owner.headers)
@@ -977,3 +980,31 @@ def test_a_release_accepted_before_payment_deploys_once_paid(app, client, shop):
     db_session.expire_all()
     row = db_session.query(FactoryDeployment).one()
     assert row.status == "failed" and "Final invoice" in (row.error or "")
+
+
+def test_a_refund_during_a_hosted_deploy_stops_it_going_live(app, client, shop, monkeypatch):
+    from ymer.factory import deploy as deploy_mod
+
+    set_settings(app, billing_provider="fake", factory_deploy_url="http://*.app.test")
+    _brief_ready(client, shop)
+    h = shop.editor.headers
+    client.post(f"{shop.factory}/approve", headers=h)
+    client.post(f"{shop.factory}/architecture", json={"stack": "static-web"}, headers=h)
+    client.post(f"{shop.factory}/approve-plan", headers=h)
+    client.post(f"{shop.factory}/runs", headers=h)
+    work_once(app)
+    client.post(f"{shop.factory}/releases", json={}, headers=h)
+    target = {"kind": "hosted", "name": "harbour"}
+    client.put(f"{shop.factory}/deploy/target", json=target, headers=h)
+    assert client.post(f"{shop.factory}/releases/1/deploy", headers=h).status_code in (
+        200,
+        201,
+        202,
+    )
+    # Paid when the worker starts; refunded by the time the app would go live.
+    answers = iter([None, "Delivery waits for the customer to pay “Final invoice”."])
+    monkeypatch.setattr(deploy_mod, "_payment_problem", lambda *_: next(answers))
+    work_deploys_once(app)
+    db_session.expire_all()
+    row = db_session.query(FactoryDeployment).one()
+    assert row.status == "failed" and row.live_at is None and "Final invoice" in row.error

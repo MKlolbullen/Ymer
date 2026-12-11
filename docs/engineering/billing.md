@@ -73,7 +73,8 @@ does not.
 A subscription counts as paid once its first payment arrives, not when the provider first
 reports it running. If the customer accepted a release while delivery waited, the payment
 that clears the way deploys it, when the team turned automatic deploys on. A deploy that
-was queued before a refund checks the payment again before it goes live.
+was queued before a refund checks the payment again when it starts and just before it
+goes live; one stopped that way is deployed again by hand once paid.
 
 ## Webhooks are applied once, in any order
 
@@ -98,8 +99,9 @@ was queued before a refund checks the payment again before it goes live.
   fails, nothing changes and the team or customer tries again.
 - `YMER_BILLING_PROVIDER=off` stops new payment requests only. Webhooks, payment pages and
   subscription management keep working through the providers whose keys are set.
-- A factory page or workspace with a running subscription cannot be deleted until the
-  subscription is stopped, so Ymer never loses the handle to end it.
+- A factory page or workspace with a running subscription, or with an open subscription
+  checkout that could start one, cannot be deleted until it is stopped or withdrawn, so
+  Ymer never loses the handle to end it.
 
 Events handled:
 
