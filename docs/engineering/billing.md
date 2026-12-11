@@ -99,8 +99,9 @@ goes live; one stopped that way is deployed again by hand once paid.
 - A Stripe refund names the PaymentIntent of its charge. A one-time payment is recorded
   under that id. A subscription's payment is recorded under its invoice, which the charge
   names only on API versions before `2025-03-31.basil`. On later versions Ymer asks Stripe
-  which invoice the PaymentIntent paid (`GET /v1/invoice_payments`). If Stripe cannot be
-  asked, the refund is answered 503 and not kept, so it comes again later.
+  which invoice the PaymentIntent paid (`GET /v1/invoice_payments`, once per delivery, and
+  only when the refund matches nothing Ymer knows). If Stripe cannot be asked, the refund
+  is answered 503 and not kept, so it comes again later.
 - A subscription the provider ended stays ended, even when its first payment arrives
   later; a failed attempt of an invoice that was paid is ignored; an older Stripe refund
   total never lowers a newer one.
@@ -172,6 +173,9 @@ was tested with the fake provider. Before taking real money:
 
 Known limits:
 
+- A refund of a Stripe *subscription* payment that reaches Ymer before the payment itself
+  (its `invoice.paid` was still being retried, after an outage, say) matches nothing and
+  is not counted. A refund of a one-time payment waits for its payment.
 - Partial refunds are summed per payment. A one-time request turns `refunded` (and holds
   its step back again) only when every payment has been refunded in full; subscription
   refunds and partial refunds never restore a gate by themselves.

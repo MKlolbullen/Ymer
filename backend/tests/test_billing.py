@@ -73,6 +73,8 @@ class FakeApi:
         self.invoice_of: dict[str, str] = {}
         # Set to an HTTP status to make that lookup fail.
         self.refuse_lookup: int | None = None
+        # What became of the PaymentIntent's payment on that invoice: paid, open, canceled.
+        self.invoice_payment_status = "paid"
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -129,7 +131,7 @@ class FakeApi:
                     "object": "invoice_payment",
                     "invoice": self.invoice_of[intent],
                     "payment": {"type": "payment_intent", "payment_intent": intent},
-                    "status": "paid",
+                    "status": self.invoice_payment_status,
                 }
                 for _ in range(intent in self.invoice_of)
             ]
@@ -1273,6 +1275,9 @@ def test_a_refunded_subscription_payment_is_found_through_its_invoice(client, sh
     api.invoice_of["pi_9"] = "in_9"
 
     part = {**SUBSCRIPTION_CHARGE, "amount_refunded": 1900}
+    # Stripe is asked on the word of a signed event only.
+    forged = _stripe(client, "charge.refunded", part, "evt_ref1", secret="whsec_someone_else")
+    assert forged.status_code == 400 and _lookups(api) == []
     resp = _stripe(client, "charge.refunded", part, "evt_ref1")
     assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
     # Ymer asked Stripe which invoice that PaymentIntent paid.
@@ -1353,8 +1358,50 @@ def test_a_refund_comes_again_when_stripe_cannot_be_asked(client, shop, api):
     assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
     assert db_session.query(BillingPayment).one().refunded_amount == 0
 
+    # Stripe is having trouble: it is asked once, not again while its own webhook waits.
+    # The next delivery is the next try.
+    api.refuse_lookup = 503
+    assert _stripe(client, "charge.refunded", charge, "evt_ref").status_code == 503
+    assert len(_lookups(api)) == 2
+    db_session.expire_all()
+    assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+
     api.refuse_lookup = None
     resp = _stripe(client, "charge.refunded", charge, "evt_ref")
     assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
     db_session.expire_all()
     assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_a_refund_counts_only_against_an_invoice_its_payment_paid(client, shop, api):
+    _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    charge = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    # The PaymentIntent was tried on the invoice but did not pay it (the invoice was paid
+    # another way): its refund is not money back from the payment Ymer recorded.
+    for status in ("canceled", "open"):
+        api.invoice_payment_status = status
+        resp = _stripe(client, "charge.refunded", charge, f"evt_{status}")
+        assert resp.status_code == 200 and resp.get_json()["outcome"] == "ignored"
+    db_session.expire_all()
+    payment = db_session.query(BillingPayment).one()
+    assert payment.refunded_amount == 0 and payment.status == "succeeded"
+
+    api.invoice_payment_status = "paid"
+    assert _stripe(client, "charge.refunded", charge, "evt_paid").get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_a_paddle_refund_of_something_ymer_did_not_sell_asks_nobody(client, shop, api):
+    adjustment = {
+        "action": "refund",
+        "status": "approved",
+        "transaction_id": "txn_elsewhere",
+        "totals": {"total": "125000"},
+        "currency_code": "USD",
+    }
+    resp = _paddle(client, "adjustment.created", adjustment, "evt_adj")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "ignored"
+    # An adjustment names its transaction, so there is nothing to look up.
+    assert api.calls == []

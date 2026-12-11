@@ -107,6 +107,7 @@ class StripeProvider:
         *,
         idempotency_key: str = "",
         version: str = "",
+        retries: int = 1,
     ) -> dict:
         headers = {
             "Authorization": f"Bearer {self.key}",
@@ -128,6 +129,7 @@ class StripeProvider:
             data=data,
             timeout=self.timeout,
             message=_message,
+            retries=retries,
         )
 
     # --- checkout ----------------------------------------------------------------------
@@ -220,11 +222,22 @@ class StripeProvider:
         query = urlencode(
             {"payment[type]": "payment_intent", "payment[payment_intent]": event.payment_id}
         )
-        found = self._call("GET", f"/v1/invoice_payments?{query}", version=INVOICE_PAYMENTS_VERSION)
+        # Asked once: this runs while Stripe waits for its webhook's answer, and a refund
+        # that could not be looked up is delivered again anyway.
+        found = self._call(
+            "GET", f"/v1/invoice_payments?{query}", version=INVOICE_PAYMENTS_VERSION, retries=0
+        )
         rows = found.get("data")
         if not isinstance(rows, list):
             raise BillingError("Stripe sent an answer Ymer could not read.")
-        invoices = [_id(row.get("invoice")) for row in rows if isinstance(row, dict)]
+        # Only invoices this PaymentIntent paid (Stripe's guide filters the same way): a
+        # payment still open or canceled put no money on its invoice, so a refund of it
+        # takes none back from what Ymer recorded there.
+        invoices = [
+            _id(row.get("invoice"))
+            for row in rows
+            if isinstance(row, dict) and row.get("status") == "paid"
+        ]
         return [invoice for invoice in invoices if invoice]
 
     # --- webhooks ----------------------------------------------------------------------
