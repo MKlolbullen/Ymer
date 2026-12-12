@@ -27,6 +27,8 @@ from ymer.api.files import files_bp
 from ymer.api.health import health_bp
 from ymer.api.lineage import lineage_bp
 from ymer.api.live_preview import host_bp as preview_host_bp
+from ymer.api.mcp import gateway_bp as mcp_gateway_bp
+from ymer.api.mcp import tokens_bp as mcp_tokens_bp
 from ymer.api.pages import pages_bp
 from ymer.api.polish import polish_bp
 from ymer.api.portal import customer_bp, portal_admin_bp, public_bp
@@ -101,6 +103,8 @@ api_bp.register_blueprint(deploy_bp)
 api_bp.register_blueprint(preview_host_bp)
 api_bp.register_blueprint(changes_bp)
 api_bp.register_blueprint(budget_bp)
+api_bp.register_blueprint(mcp_gateway_bp)
+api_bp.register_blueprint(mcp_tokens_bp)
 api_bp.register_blueprint(ci_bp)
 api_bp.register_blueprint(portal_admin_bp)
 api_bp.register_blueprint(customer_bp)

@@ -1,0 +1,9 @@
+{
+  "name": "ymer-skill-plugin-clients",
+  "private": true,
+  "description": "Pinned Claude Code and Codex versions that the skills plugin is checked against (scripts/check-skill-plugin.sh).",
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "2.1.341",
+    "@openai/codex": "0.177.1"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "ymer",
+  "plugins": [
+    {
+      "name": "ymer-skills",
+      "source": {
+        "source": "local",
+        "path": "./ymer-skills"
+      }
+    }
+  ]
+}

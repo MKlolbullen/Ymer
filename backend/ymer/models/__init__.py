@@ -62,6 +62,7 @@ from ymer.models.factory import (
 from ymer.models.file import File
 from ymer.models.lineage import LineageEdge
 from ymer.models.mail import EmailMessage, EmailStatus
+from ymer.models.mcp import MCP_SCOPES, McpToken
 from ymer.models.page import LIVE_PAGE_TYPES, Page, PageLink, PagePermission, PageType, PersonalPage
 from ymer.models.portal import (
     CustomerEvent,
@@ -125,6 +126,8 @@ __all__ = [
     "FactoryRunEvent",
     "FactorySideEffect",
     "AiUsage",
+    "MCP_SCOPES",
+    "McpToken",
     "UsageState",
     "FactorySource",
     "FactoryStage",

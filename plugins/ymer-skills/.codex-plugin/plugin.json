@@ -1,0 +1,12 @@
+{
+  "name": "ymer-skills",
+  "version": "1.6.6",
+  "description": "Ymer's build playbooks (planning, implementation, architecture, security review, test gaps, handoff) for working on an app Ymer built or on any repository.",
+  "keywords": [
+    "ymer",
+    "planning",
+    "security",
+    "testing"
+  ],
+  "skills": "./skills/"
+}
