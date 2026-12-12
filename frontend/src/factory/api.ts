@@ -1114,9 +1114,11 @@ export function useDeployActions(workspaceId: string, pageId: string) {
   const qc = useQueryClient();
   const set = (s: DeployState) => qc.setQueryData(deployKey(workspaceId, pageId), s);
   // A take-down can be refused because the page is behind (a deploy someone else
-  // started is running). The state is read again before the refusal shows, so what the
-  // page offers next fits what is going on.
-  const refresh = () => qc.invalidateQueries({ queryKey: deployKey(workspaceId, pageId) });
+  // started is running), so the state is read again. The error does not wait for
+  // that: when the API cannot be reached, the read is tried again for seconds.
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: deployKey(workspaceId, pageId) });
+  };
   return {
     saveTarget: useMutation({
       mutationFn: (body: DeployTargetInput) =>

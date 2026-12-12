@@ -1218,6 +1218,31 @@ def test_giving_a_server_up_waits_for_a_running_deploy_and_needs_ssh(app, client
     assert deploy.live_deployment(db_session, uuid.UUID(team.factory["id"])) is None
 
 
+def test_a_take_down_refused_for_a_running_deploy_says_which_refusal_it_is(app, client, team):
+    # The page offers to stop tracking the app after a take-down that failed, but not
+    # after this refusal. It cannot tell the two apart by a sentence, so the answer names
+    # its reason.
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    owner = team.owner.headers
+    take_down = f"{team.url}/deploy"
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    held = deploy.claim_next(db_session)
+    for url in (take_down, f"{take_down}?confirm_reconcile=true&abandon_remote=true"):
+        refused = client.delete(url, headers=owner)
+        assert refused.status_code == 409 and "running" in refused.get_json()["message"]
+        assert refused.get_json()["reason"] == "deploy_running"
+    from ymer.factory.runner import deploy_targets_for
+
+    deploy.execute(db_session, held, deploy_targets_for(app), app.extensions["ymer_settings"])
+    # A server that does not answer is a failure of another kind, without that reason.
+    _gone(app, server)
+    failed = client.delete(take_down, headers=owner)
+    assert failed.status_code == 409 and "reason" not in failed.get_json()
+
+
 def test_a_hosted_app_cannot_be_given_up(app, client, team):
     _use(app)
     _released(app, client, team, stack="static-web")
