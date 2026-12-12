@@ -1113,6 +1113,10 @@ export function useDeploy(workspaceId: string, pageId: string, enabled = true) {
 export function useDeployActions(workspaceId: string, pageId: string) {
   const qc = useQueryClient();
   const set = (s: DeployState) => qc.setQueryData(deployKey(workspaceId, pageId), s);
+  // A take-down can be refused because the page is behind (a deploy someone else
+  // started is running). The state is read again before the refusal shows, so what the
+  // page offers next fits what is going on.
+  const refresh = () => qc.invalidateQueries({ queryKey: deployKey(workspaceId, pageId) });
   return {
     saveTarget: useMutation({
       mutationFn: (body: DeployTargetInput) =>
@@ -1130,6 +1134,7 @@ export function useDeployActions(workspaceId: string, pageId: string) {
     takeDown: useMutation({
       mutationFn: (confirmReconcile?: boolean) => api<DeployState>(`${base(workspaceId, pageId)}/deploy${confirmReconcile ? "?confirm_reconcile=true" : ""}`, { method: "DELETE" }),
       onSuccess: set,
+      onError: refresh,
     }),
     /** The SSH server is gone: close the deployments without contacting it (owners). */
     abandon: useMutation({
@@ -1139,6 +1144,7 @@ export function useDeployActions(workspaceId: string, pageId: string) {
           { method: "DELETE" },
         ),
       onSuccess: set,
+      onError: refresh,
     }),
   };
 }

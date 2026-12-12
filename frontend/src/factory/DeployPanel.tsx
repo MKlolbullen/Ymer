@@ -445,6 +445,14 @@ export function DeployPanel({
   const actions = useDeployActions(page.workspace_id, page.id);
   const [editing, setEditing] = useState(false);
   const state = deploy.data;
+  // While a worker holds a deploy, a take-down is refused, and so is giving the server
+  // up. A take-down that failed with a deploy running was refused for that, not by a
+  // server that did not answer, and that stays so after the deploy has ended.
+  const running = state?.deploying?.status === "deploying";
+  const failure = actions.takeDown.error;
+  const [refused, setRefused] = useState<Error | null>(null);
+  if (failure && running && refused !== failure) setRefused(failure);
+  const unanswered = !!failure && !running && refused !== failure;
   if (!state) {
     if (!release.deployable || !deploy.isError) return null; // still loading
     return (
@@ -611,8 +619,10 @@ export function DeployPanel({
         </p>
       )}
       {/* A server that no longer exists can never be asked to stop the app, which
-          would leave the factory locked for good. Offered only once asking has failed. */}
-      {actions.takeDown.isError && t?.kind === "ssh" && page.my_role === "owner" && (
+          would leave the factory locked for good. Offered only once asking has failed,
+          and not when it was refused because a deploy is running: giving the server up
+          is refused for as long too. */}
+      {unanswered && t?.kind === "ssh" && page.my_role === "owner" && (
         <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
           Is the server gone for good?{" "}
           <button

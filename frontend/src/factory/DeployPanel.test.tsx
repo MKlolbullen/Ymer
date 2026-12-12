@@ -318,6 +318,70 @@ describe("deploy panel", () => {
     }
   });
 
+  it("does not offer to stop tracking the app while a deploy is running", async () => {
+    const target = {
+      kind: "ssh" as const,
+      auto_on_accept: false,
+      problem: null,
+      host: "203.0.113.7",
+      user: "deploy",
+      port: 22,
+      public_port: 8080,
+      url: "http://203.0.113.7:8080",
+    };
+    const live = deployment({ kind: "ssh", url: target.url });
+    const idle = state({ target, live });
+    const busy = state({
+      target,
+      live,
+      deploying: deployment({ id: "d2", kind: "ssh", status: "deploying", url: null }),
+    });
+    // The page is behind: someone else started a deploy, and the take-down is refused
+    // for that. The state read again says so, and giving the server up would be refused
+    // for the same reason.
+    let now = busy;
+    api.mockImplementation((_path: string, init?: { method?: string }) =>
+      init?.method === "DELETE"
+        ? Promise.reject(new Error("A deploy is running."))
+        : Promise.resolve(now),
+    );
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    qc.setQueryData(["factory-deploy", "ws", "page"], idle);
+    render(
+      <QueryClientProvider client={qc}>
+        <DeployPanel
+          page={{ ...page, my_role: "owner" } as Page}
+          factory={factory}
+          release={release}
+        />
+      </QueryClientProvider>,
+    );
+    const offered: boolean[] = [];
+    const watch = new MutationObserver(() =>
+      offered.push(!!screen.queryByRole("button", { name: "Stop tracking the app there" })),
+    );
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+    fireEvent.click(screen.getByRole("button", { name: "Take the app down" }));
+    await screen.findByText("The app could not be taken down.");
+    expect(api).toHaveBeenCalledWith("/workspaces/ws/factories/page/deploy");
+    await screen.findByText(/Deploying release 2/);
+    expect(screen.queryByRole("button", { name: "Stop tracking the app there" })).toBeNull();
+
+    // The deploy ends. Nothing has said the server is gone, so it is still not offered.
+    now = idle;
+    await qc.invalidateQueries({ queryKey: ["factory-deploy", "ws", "page"] });
+    await waitFor(() => expect(screen.queryByText(/Deploying release 2/)).toBeNull());
+    watch.disconnect();
+    expect(offered.length).toBeGreaterThan(0);
+    expect(offered).not.toContain(true); // not even for a moment
+
+    // A take-down that fails now, with nothing running, is the server not answering.
+    fireEvent.click(screen.getByRole("button", { name: "Take the app down" }));
+    await screen.findByRole("button", { name: "Stop tracking the app there" });
+  });
+
   it("is not shown for apps that are not deployed", () => {
     const qc = new QueryClient();
     qc.setQueryData(["factory-deploy", "ws", "page"], state({}));
