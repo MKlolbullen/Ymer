@@ -48,6 +48,7 @@ def safe_path(path: str) -> PurePosixPath:
         not path
         or "\x00" in path
         or p.is_absolute()
+        or not p.parts
         or any(part in ("..", "") for part in p.parts)
         or p.parts[0] == ".git"
     ):

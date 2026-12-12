@@ -16,6 +16,8 @@ export class ApiError extends Error {
     public readonly status: number,
     message: string,
     public readonly errors?: { field: string; message: string }[],
+    /** Which refusal this is, where the server names it (e.g. "deploy_running"). */
+    public readonly reason?: string,
   ) {
     super(message);
     this.name = "ApiError";
@@ -25,7 +27,7 @@ export class ApiError extends Error {
 async function toError(response: Response): Promise<ApiError> {
   try {
     const body = await response.json();
-    return new ApiError(response.status, body.message ?? response.statusText, body.errors);
+    return new ApiError(response.status, body.message ?? response.statusText, body.errors, body.reason);
   } catch {
     return new ApiError(response.status, `${response.status} ${response.statusText}`);
   }

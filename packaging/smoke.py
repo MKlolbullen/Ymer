@@ -129,6 +129,30 @@ def expect_status(code, method, path, body=None, token=None):
         raise AssertionError(f"expected HTTP {code}: {method}")
 
 
+def status_of(method, path):
+    """The HTTP status of a request outside /api, through the bundled nginx."""
+    req = urllib.request.Request(base + path, method=method, data=b"" if method == "POST" else None)
+    try:
+        with opener.open(req, timeout=30) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+def verify_private_paths():
+    # Metrics and the backend's notification endpoint are for the Docker network only.
+    # nginx's /collab location strips "/collab" and an optional slash, so every spelling
+    # it would turn into /metrics or /internal/... must be refused before that.
+    room = "/internal/database-changed/00000000-0000-0000-0000-000000000000"
+    refused = [("GET", "/metrics")]
+    refused += [("GET", prefix + "metrics") for prefix in ("/collab/", "/collab", "/collab//")]
+    refused += [("POST", prefix + room[1:]) for prefix in ("/collab/", "/collab", "/collab//")]
+    for method, path in refused:
+        status = status_of(method, path)
+        assert status == 404, f"{method} {path} is reachable from outside: HTTP {status}"
+    assert status_of("GET", "/collab/health") == 200, "the collab service is not reachable through /collab"
+
+
 def verify_navigation(state, token):
     root = f"/workspaces/{state['workspace']}"
     data = call("GET", root + "/dashboard", token=token)
@@ -207,6 +231,7 @@ def exercise_workspace(workspace, page_id, first_token, second_token=None):
 
 ready = call("GET", "/health/ready")
 assert ready["status"] == "ok", ready
+verify_private_paths()
 
 if args.expect_restored:
     state = json.loads(args.expect_restored.read_text())

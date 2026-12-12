@@ -147,6 +147,14 @@ function Read-DockerLog {
   @(Get-Content $Log | ForEach-Object { $_.Replace('"', '').Trim() } | Where-Object { $_ })
 }
 
+# A failed case's details are printed at once, not at the end: should a later case hang
+# until the workflow step runs out of time, they are already in the log.
+function Add-Failure([string] $Name, [string] $Details) {
+  Write-Host "FAIL $Name" -ForegroundColor Red
+  Write-Host $Details
+  $Failures.Add($Name)
+}
+
 function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
     [string] $Output = "", [string] $Absent = "", [int] $InfoExit = 0, [int] $ComposeExit = 0,
     [switch] $Captured) {
@@ -168,12 +176,83 @@ function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
   if ($Output -and $r.Output -notmatch $Output) { $problems += "output does not match '$Output'" }
   if ($Absent -and $r.Output -match $Absent) { $problems += "output matches '$Absent'" }
   if ($problems) {
-    $Failures.Add("$Name`n  " + ($problems -join "`n  ") + "`n  output:`n$($r.Output)")
-    Write-Host "FAIL $Name" -ForegroundColor Red
+    Add-Failure $Name ("  " + ($problems -join "`n  ") + "`n  output:`n$($r.Output)")
   } else {
     Write-Host "ok   $Name"
     if ($Code -eq 0 -and -not $InfoExit -and -not $ComposeExit) { $Passed.Add($Arguments -join " ") }
   }
+  $script:Checked++
+}
+
+# A shortcut's window closes when the script ends, so "menu" and "launch" wait for Enter
+# after an error, and nothing else may wait: the uninstaller runs "stop" hidden and waits
+# for it. On Windows the prompt never shows in redirected output, so the wait is tested by
+# what the process does. Its input is a pipe that stays open and silent, like a window
+# nobody types in. Once the expected docker calls are in the log, all the script has left
+# to do is print, and then wait or leave.
+function Test-Wait([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
+    [int] $InfoExit = 0, [switch] $Waits) {
+  $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
+  $env:DOCKER_STUB_COMPOSE_EXIT = "0"
+  if (Test-Path $Log) { Remove-Item $Log }
+  $start = New-Object System.Diagnostics.ProcessStartInfo
+  $start.FileName = $ShellPath
+  $start.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" $Arguments"
+  $start.UseShellExecute = $false
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  $modulePath = $env:PSModulePath
+  if ($ClearModulePath) { $env:PSModulePath = $null }
+  try {
+    $p = [System.Diagnostics.Process]::Start($start)
+  } finally {
+    $env:PSModulePath = $modulePath
+  }
+  # Read both in the background, so that the process never blocks on a full pipe.
+  $stdout = $p.StandardOutput.ReadToEndAsync()
+  $stderr = $p.StandardError.ReadToEndAsync()
+  $want = $Calls -join "`n"
+  # A minute, not the five of Start-Shell: these cases never look for a command that is
+  # not there, and four hanging ones must still end within the workflow step's 15 minutes.
+  $giveUp = [DateTime]::UtcNow.AddMinutes(1)
+  while (-not $p.HasExited -and ((Read-DockerLog) -join "`n") -ne $want -and [DateTime]::UtcNow -lt $giveUp) {
+    Start-Sleep -Milliseconds 200
+  }
+  $problems = @()
+  if (-not $Waits) {
+    if (-not $p.WaitForExit(60000)) { $problems += "still running a minute after its last docker call" }
+  } elseif ($p.WaitForExit(5000)) {
+    $problems += "ended without waiting for Enter"
+  } else {
+    # Only the line feed: after a carriage return PowerShell looks for one more character.
+    # Writing fails when the process has just ended after all.
+    try {
+      $p.StandardInput.Write("`n")
+      $p.StandardInput.Close()
+    } catch {
+      $problems += "ended without waiting for Enter"
+    }
+    if (-not $p.WaitForExit(60000)) { $problems += "still running a minute after Enter" }
+  }
+  if (-not $p.HasExited) {
+    $p.Kill()
+    $p.WaitForExit()
+  } elseif ($p.ExitCode -ne $Code) {
+    $problems += "exit code $($p.ExitCode), expected $Code"
+  }
+  $got = Read-DockerLog
+  if (($got -join "`n") -ne $want) {
+    $problems += "docker calls:`n    " + ($got -join "`n    ") + "`n  expected:`n    " + ($Calls -join "`n    ")
+  }
+  if ($problems) {
+    $read = $stdout.Wait(10000) -and $stderr.Wait(10000)
+    $output = if ($read) { $stdout.Result + $stderr.Result } else { "(not read)" }
+    Add-Failure $Name ("  " + ($problems -join "`n  ") + "`n  output:`n$output")
+  } else {
+    Write-Host "ok   $Name"
+  }
+  $p.Dispose()
   $script:Checked++
 }
 
@@ -207,6 +286,14 @@ try {
     @("info", "$Compose run -p 8080:80 web")
   Test-Case "compose run -p8080:80 web, typed in a session" @("compose", "run", "-p8080:80", "web") 0 `
     @("info", "$Compose run -p8080: 80 web") -Captured
+  # Typed in a session, a word that looks like a number reaches the script as a number.
+  # docker must still get what was typed, not the number printed again (30, 1.1, 7).
+  Test-Case "compose logs --since 30s 1.10 007, typed in a session" `
+    @("compose", "logs", "--since", "30s", "1.10", "007") 0 @("info", "$Compose logs --since 30s 1.10 007") -Captured
+  # Typed in a session, a comma makes a list out of one word. docker must get the word
+  # with its comma, not the parts with a space between them.
+  Test-Case "compose run -e TAGS=a,b web, typed in a session" @("compose", "run", "-e", "TAGS=a,b", "web") 0 `
+    @("info", "$Compose run -e TAGS=a,b web") -Captured
   Test-Case "launch" @("launch") 0 ($up + $Opened)
   Test-Case "url" @("url") 0 @() -Output ([regex]::Escape($OpenUrl))
   Test-Case "help" @("help") 0 @() -Output "Usage"
@@ -219,7 +306,7 @@ try {
       -Output "Docker Desktop is not running" -Absent "Press Enter"
   }
   # On Windows both shells write the Read-Host prompt to the console itself, never to
-  # redirected output, so the prompt can only be checked elsewhere.
+  # redirected output, so there the wait is only tested by the Test-Wait cases below.
   $prompt = if ($OnWindows) { "" } else { "(.|\n)*Press Enter to close" }
   Test-Case "launch, Docker not running" @("launch") 1 @("info") -InfoExit 1 `
     -Output "Docker Desktop is not running$prompt"
@@ -230,6 +317,25 @@ try {
     -Output "Docker Desktop is not running$prompt"
   Test-Case "menu update, compose fails" @("menu", "update") 1 @("info", "$Compose pull") -ComposeExit 1 `
     -Output "docker compose pull failed$prompt"
+  Test-Wait "stop, Docker not running, nobody to press Enter" @("stop") 1 @("info") -InfoExit 1
+  Test-Wait "menu stop, nobody to press Enter" @("menu", "stop") 0 @("info", "$Compose stop")
+  Test-Wait "menu stop, Docker not running, waits for Enter" @("menu", "stop") 1 @("info") -InfoExit 1 -Waits
+  Test-Wait "launch, Docker not running, waits for Enter" @("launch") 1 @("info") -InfoExit 1 -Waits
+  # Both workers are started whatever the settings say. With builds off the Factory worker
+  # still deploys, serves previews and retries email, so leaving it out or removing it
+  # would stop those too.
+  $settings = [System.IO.File]::ReadAllText($EnvFile)
+  $bothOff = $settings
+  foreach ($name in "YMER_FACTORY_SANDBOX", "YMER_AI_EMBEDDING_PROVIDER") {
+    if ($settings -notmatch "(?m)^$name=fake$") { throw "'init' no longer writes $name=fake, which this case switches off" }
+    $bothOff = $bothOff.Replace("$name=fake", "$name=off")
+  }
+  try {
+    [System.IO.File]::WriteAllText($EnvFile, $bothOff)
+    Test-Case "start, Factory and embeddings off" @("start") 0 $up -Output "Ymer is running"
+  } finally {
+    [System.IO.File]::WriteAllText($EnvFile, $settings)
+  }
   foreach ($command in "backup", "backups", "restore", "check", "https") {
     Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
   }
@@ -242,8 +348,7 @@ try {
     Sort-Object -Unique)
   $untested = @($used | Where-Object { $_ -notin $Passed })
   if ("launch" -notin $used -or $untested) {
-    $Failures.Add("ymer.iss runs: $($used -join ', ')`n  not among the passed cases: $($untested -join ', ')")
-    Write-Host "FAIL ymer.iss commands" -ForegroundColor Red
+    Add-Failure "ymer.iss commands" "  ymer.iss runs: $($used -join ', ')`n  not among the passed cases: $($untested -join ', ')"
   } else {
     Write-Host "ok   ymer.iss commands ($($used -join ', '))"
   }
@@ -261,9 +366,9 @@ try {
 }
 
 if ($Failures.Count) {
-  $Failures | ForEach-Object { Write-Host $_ }
-  Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
+  Write-Host "$($Failures.Count) of $Checked cases failed (details above):" -ForegroundColor Red
+  $Failures | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
   exit 1
 }
-if ($Checked -lt 34) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 41) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"

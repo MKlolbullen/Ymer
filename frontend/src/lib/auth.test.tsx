@@ -230,3 +230,16 @@ test("a late mutation callback cannot repopulate the next account's client", asy
   await completion;
   expect(queryClient.getQueryData(keys.workspaces)).toEqual(["Bob's private data"]);
 });
+
+test("a refusal the server names keeps its reason", async () => {
+  // Two refusals can share a status: the deploy panel tells a take-down refused because
+  // a deploy is running from one the app's server did not answer by this.
+  setSession({ user: alice });
+  const body = { error: "Conflict", message: "A deploy is running.", reason: "deploy_running" };
+  vi.stubGlobal("fetch", vi.fn(async () => json(body, 409)));
+  await expect(api("/workspaces/ws/factories/page/deploy", { method: "DELETE" })).rejects.toMatchObject({
+    status: 409,
+    message: "A deploy is running.",
+    reason: "deploy_running",
+  });
+});

@@ -312,7 +312,7 @@ export type CiRun = {
   id: string;
   number: number;
   status: CiStatus;
-  trigger: "build" | "manual";
+  trigger: "build" | "manual" | "mcp";
   run_id: string | null;
   stack: string;
   sandbox: string | null;
@@ -1113,6 +1113,12 @@ export function useDeploy(workspaceId: string, pageId: string, enabled = true) {
 export function useDeployActions(workspaceId: string, pageId: string) {
   const qc = useQueryClient();
   const set = (s: DeployState) => qc.setQueryData(deployKey(workspaceId, pageId), s);
+  // A take-down can be refused because the page is behind (a deploy someone else
+  // started is running), so the state is read again. The error does not wait for
+  // that: when the API cannot be reached, the read is tried again for seconds.
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: deployKey(workspaceId, pageId) });
+  };
   return {
     saveTarget: useMutation({
       mutationFn: (body: DeployTargetInput) =>
@@ -1130,6 +1136,7 @@ export function useDeployActions(workspaceId: string, pageId: string) {
     takeDown: useMutation({
       mutationFn: (confirmReconcile?: boolean) => api<DeployState>(`${base(workspaceId, pageId)}/deploy${confirmReconcile ? "?confirm_reconcile=true" : ""}`, { method: "DELETE" }),
       onSuccess: set,
+      onError: refresh,
     }),
     /** The SSH server is gone: close the deployments without contacting it (owners). */
     abandon: useMutation({
@@ -1139,6 +1146,7 @@ export function useDeployActions(workspaceId: string, pageId: string) {
           { method: "DELETE" },
         ),
       onSuccess: set,
+      onError: refresh,
     }),
   };
 }

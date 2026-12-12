@@ -767,6 +767,7 @@ class CiStatus(enum.StrEnum):
 class CiTrigger(enum.StrEnum):
     BUILD = "build"  # after a passed build
     MANUAL = "manual"  # someone pressed Run checks
+    MCP = "mcp"  # an AI tool asked, with a person's write token (ymer.mcp_write)
 
 
 class FactoryCiRun(Base):
