@@ -39,6 +39,13 @@ random secrets. Edit it and run `ymerctl restart`:
   proxy sits in front.
 - AI (`YMER_AI_PROVIDER`, `ANTHROPIC_API_KEY`, ...) and Factory (`YMER_FACTORY_SANDBOX`)
   settings, listed in the file. Any `YMER_*` setting from the project's DEVELOPMENT.md works.
+  With `YMER_FACTORY_SANDBOX=off` or `YMER_AI_EMBEDDING_PROVIDER=off`, the Linux `ymerctl`
+  does not run that feature's worker.
+
+`ymerctl start` waits until Ymer answers, then watches the services without a health
+check (the workers, and Caddy and the monitoring services when they are on) for 15
+seconds. If one does not stay up it prints that service's log and ends with exit code 3:
+Ymer itself is running, that part is not.
 
 ## Production
 
@@ -52,7 +59,8 @@ These commands are in the Linux `ymerctl`; on Windows use WSL for them.
 ## Update
 
 Download the newer bundle, copy your `ymer.env` into it, then run
-`ymerctl update`. It takes a backup first; migrations run on start.
+`ymerctl update`. It takes a backup first, also when the old bundle is stopped;
+migrations run on start. On Windows, `ymerctl.ps1 update` takes no backup.
 
 ## Remove
 

@@ -549,6 +549,59 @@ jobs:
           sed 's#/etc/prometheus/alerts.yml#/m/alerts.yml#' "$m/prometheus.yml" > prometheus-ci.yml
           docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check config --syntax-only /p.yml
           python3 -c "import json; json.load(open('$m/grafana/dashboards/ymer.json'))"
+      - name: Check the Caddy and Alertmanager configs a public install writes
+        env:
+          COMPOSE_PROJECT_NAME: ymer-tls-check
+        run: |
+          mkdir tls
+          tar -C tls -xzf "dist/ymer-server-$VERSION.tar.gz"
+          cd "tls/ymer-server-$VERSION"
+          YMER_DOMAIN=ymer.example.com YMER_ACME_EMAIL=ci@example.com ./ymerctl init
+          caddy() { ./ymerctl compose run --rm --no-deps -T caddy caddy "$@"; }
+          caddy validate --config /etc/caddy/Caddyfile
+          # Previews and deploys get their own wildcard sites once their domains are set.
+          printf 'YMER_PREVIEW_DOMAIN=apps.example.com\nYMER_DEPLOY_DOMAIN=example.app\n' >> ymer.env
+          caddy validate --config /etc/caddy/Caddyfile
+          caddy adapt --config /etc/caddy/Caddyfile > caddy.json
+          grep -q '"\*\.apps\.example\.com"' caddy.json
+          grep -q '"\*\.example\.app"' caddy.json
+          # Alertmanager must accept what ymerctl writes, with and without a mail server.
+          image=$(sed -n 's/^ *image: \(prom\/alertmanager:.*\)$/\1/p' compose.yaml)
+          amtool() { docker run --rm -v "$PWD/alertmanager.yml:/a.yml:ro" --entrypoint amtool "$image" check-config /a.yml; }
+          echo 'YMER_ALERT_EMAIL_TO=ops@example.com' >> ymer.env
+          ./ymerctl compose config -q
+          amtool
+          ./ymerctl check > check.txt || true
+          grep 'FAIL .*YMER_ALERT_EMAIL_TO is set but YMER_SMTP_HOST' check.txt
+          # Ymer's own mail accepts a host without a port (587); Alertmanager needs it written out.
+          printf 'YMER_SMTP_HOST=smtp.example.com\nYMER_SMTP_FROM=ymer@example.com\n' >> ymer.env
+          ./ymerctl compose config -q
+          grep -q 'email_configs' alertmanager.yml
+          grep -q "smtp_smarthost: 'smtp.example.com:587'" alertmanager.yml
+          amtool
+          ./ymerctl check > check.txt || true
+          grep 'ok .*alerts have somewhere to go' check.txt
+          ./ymerctl compose down -v
+      - name: Leave out a switched-off worker and report a side service that cannot start
+        run: |
+          cd "run/ymer-server-$VERSION"
+          # This worker exits at once by design; started, Docker would restart it forever.
+          echo 'YMER_FACTORY_SANDBOX=off' >> ymer.env
+          ./ymerctl restart
+          ./ymerctl compose ps -a --format '{{.Service}}' > services.txt
+          grep -qx ai-worker services.txt
+          if grep -qx factory-worker services.txt; then exit 1; fi
+          # Caddy refuses a config without the Let's Encrypt contact and is restarted in a
+          # loop. Start must say so with exit code 3 (Ymer itself is up; the .deb's unit
+          # counts 3 as started, so that systemctl stop still works).
+          echo 'YMER_DOMAIN=ymer.example.com' >> ymer.env
+          rc=0
+          ./ymerctl start 2> start.err || rc=$?
+          cat start.err
+          [ "$rc" = 3 ]
+          grep -q 'did not stay up: caddy ' start.err
+          ./ymerctl compose rm -sf caddy
+          sed -i -e '/^YMER_DOMAIN=ymer.example.com$/d' -e '/^YMER_FACTORY_SANDBOX=off$/d' ymer.env
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:

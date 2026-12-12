@@ -55,7 +55,7 @@ sudo ymerctl url
 
 The package enables and starts `ymer.service`. **On first installation it binds to all interfaces** and prints a URL based on the host name and port 8080. Open the printed URL and create an account. For a workstation that should listen only on loopback from first launch, use the portable bundle below. To change an existing package installation, edit `/etc/ymer/ymer.env` with `sudoedit`, then run `sudo systemctl restart ymer`.
 
-Manage the service with `sudo systemctl stop ymer` and `sudo systemctl start ymer`. Use `sudo ymerctl logs api` for app logs or `sudo journalctl -u ymer -n 100 --no-pager` for startup failures.
+Manage the service with `sudo systemctl stop ymer` and `sudo systemctl start ymer`. Use `sudo ymerctl logs api` for app logs or `sudo journalctl -u ymer -n 100 --no-pager` for startup failures. If a start failed (`systemctl status ymer` shows `failed`), `systemctl stop ymer` does nothing, because systemd only stops what it counts as started; stop the containers with `sudo ymerctl stop`. When Ymer itself is up and only a side service is not (HTTPS, monitoring or a worker), the unit stays active and the journal and `sudo ymerctl check` name the service.
 
 ## Portable Docker bundle
 
@@ -90,7 +90,7 @@ From the bundle directory on Linux:
 | List containers, including the one-time setup job | `./ymerctl status` |
 | Follow API logs or inspect a failed migration | `./ymerctl logs api` or `./ymerctl compose logs setup` |
 | Stop while keeping settings and data | `./ymerctl stop` |
-| Start again or apply configuration changes | `./ymerctl start` or `./ymerctl restart` |
+| Start again or apply configuration changes | `./ymerctl start` or `./ymerctl restart` (exit code 3: Ymer is up, but a side service named in the output is not) |
 | Pass a command through to the bundle’s Docker Compose project | `./ymerctl compose ps --all` |
 
 On Windows, substitute `powershell -NoProfile -ExecutionPolicy Bypass -File .\ymerctl.ps1` for `./ymerctl`. On the Debian package, use `sudo ymerctl` for inspection and `systemctl` for the service lifecycle.
@@ -101,11 +101,11 @@ The first start creates `ymer.env` beside `compose.yaml` with random secrets. Th
 
 For access through your own HTTPS reverse proxy on the same host, keep the bundle on loopback, forward HTTP and WebSocket traffic to it, and set `YMER_PUBLIC_URL` to the external HTTPS origin and `YMER_COOKIE_SECURE=true`. With one proxy in front of the bundled web server, set `YMER_TRUSTED_PROXIES=2`. [Bundle settings](packaging/bundle/README.md)
 
-Docker named volumes store the database, uploaded files and Redis data. `ymerctl backup` writes the database and every stored file into one archive, and `ymerctl update` takes one before upgrading. Keep the matching private `ymer.env` too. For HTTPS on a public name, backups that leave the machine, monitoring and alerts, follow the [production guide](docs/production.md). Keep existing database and storage passwords when reusing volumes. **`docker compose down -v` deletes the project’s named volumes.** Use the stop commands above for normal shutdown.
+Docker named volumes store the database, uploaded files and Redis data. `ymerctl backup` writes the database and every stored file into one archive; `ymerctl update` and a Debian package upgrade take one before upgrading. The Windows script (`ymerctl.ps1`) has no backup command and its update takes no backup (see the bundle README for using the Linux `ymerctl` from WSL). Keep the matching private `ymer.env` too. For HTTPS on a public name, backups that leave the machine, monitoring and alerts, follow the [production guide](docs/production.md). Keep existing database and storage passwords when reusing volumes. **`docker compose down -v` deletes the project’s named volumes.** Use the stop commands above for normal shutdown.
 
-- **Portable bundle:** Stop the old bundle, unpack the new release, copy the existing `ymer.env` into the new bundle, and run its `ymerctl update` (PowerShell equivalent on Windows). Use the same Docker engine and Compose project so the volumes are reused.
+- **Portable bundle:** Stop the old bundle, unpack the new release, copy the existing `ymer.env` into the new bundle, and run its `ymerctl update`, which backs up the stopped installation's data before pulling the new images (on Windows, `ymerctl.ps1 update` does the same without the backup). Use the same Docker engine and Compose project so the volumes are reused.
 - **Windows installer:** Stop Ymer, run the new server installer in the same location, then choose **Start Ymer**.
-- **Debian package:** Install the new server `.deb` with `sudo apt install ./filename.deb`, using its actual filename. The package keeps the configuration and restarts the service.
+- **Debian package:** Install the new server `.deb` with `sudo apt install ./filename.deb`, using its actual filename. The package backs up the data to `/var/backups/ymer`, keeps the configuration and restarts the service. If that backup fails it prints a warning and upgrades anyway, so read the output.
 
 The **Update Ymer** shortcut and `ymerctl update` pull the images selected by the installed bundle. Install a newer package or bundle to change release versions.
 
@@ -135,9 +135,10 @@ sudo bash install-ymer.sh --tailscale --no-signups
 
 - `--no-signups` closes sign-ups and asks you to create the first account.
 - `--anthropic-key-file FILE` turns on Claude.
-- `--alert-email` or `--alert-webhook` sends monitoring alerts somewhere.
+- `--alert-webhook URL` or `--alert-email ADDRESS` sends monitoring alerts somewhere. Email needs your mail server too: `--set YMER_SMTP_HOST=smtp.example.com:587 --set YMER_SMTP_FROM=ymer@example.com` (plus `YMER_SMTP_USER` and `YMER_SMTP_PASSWORD` if it asks for a login).
 - `--set KEY=VALUE` sets any other setting, such as the `YMER_BACKUP_S3_*` settings for off-site backups.
-- `--build` builds Ymer from source when no published release has the production tools yet.
+- `--build` builds Ymer from source when no published release has what you need (releases up to 1.0.3 cannot serve HTTPS with `--domain`, and the installer says so before installing one). To update a source build, run the installer with `--build` again: `ymerctl update` refuses, because the images it would pull were never published.
+- `--version VERSION` installs that release. The default is the newest final release with a server package, or the newest release candidate while there is no final release.
 
 Run it again with other options to change settings or upgrade; data and secrets are kept. `bash install-ymer.sh --help` lists everything, and the [production guide](docs/production.md) explains what it set up.
 
