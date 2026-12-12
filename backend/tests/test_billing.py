@@ -26,6 +26,7 @@ from ymer.billing import service
 from ymer.billing import stripe as stripe_mod
 from ymer.billing.base import BillingError, WebhookError, format_amount, parse_amount
 from ymer.db import db_session
+from ymer.factory import deploy as deploy_mod
 from ymer.factory.runner import work_deploys_once, work_once
 from ymer.models import (
     AuditEvent,
@@ -1330,6 +1331,99 @@ def test_letting_a_payment_go_leaves_down_an_app_the_team_took_down(app, client,
     # The team can still deploy it by hand.
     deploy = f"{shop.factory}/releases/1/deploy"
     assert client.post(deploy, headers=shop.editor.headers).status_code == 202
+
+
+def test_letting_a_payment_go_leaves_stopped_a_deploy_the_team_stopped_while_it_waited(
+    app, client, shop
+):
+    # Paid and accepted: the deploy is queued. The team stops it before it starts, so
+    # the release was never live.
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    assert client.delete(f"{shop.factory}/deploy", headers=shop.editor.headers).status_code == 200
+    db_session.expire_all()
+    row = db_session.query(FactoryDeployment).one()
+    assert row.status == "stopped" and row.live_at is None
+    _refunded_in_full(made)
+
+    # Stopping it was the team's choice as much as taking a live app down is.
+    statements = []
+    engine = db_session.get_bind().engine
+
+    def seen(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", seen)
+    try:
+        resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    finally:
+        event.remove(engine, "before_cursor_execute", seen)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    db_session.expire_all()
+    assert [d.status for d in db_session.query(FactoryDeployment)] == ["stopped"]
+    # The deployments are looked at with the factory's target locked, as taking the app
+    # down locks it, so a stop at the same moment is not missed.
+    locks = [
+        i for i, s in enumerate(statements) if "factory_deploy_targets" in s and "FOR UPDATE" in s
+    ]
+    reads = [i for i, s in enumerate(statements) if "FROM factory_deployments" in s]
+    assert locks and reads and locks[0] < reads[0]
+    assert db_session.query(AuditEvent).filter_by(action="factory.deploy").count() == 1
+    assert work_deploys_once(app) is False  # nothing is queued
+    # The team can still deploy it by hand.
+    deploy = f"{shop.factory}/releases/1/deploy"
+    assert client.post(deploy, headers=shop.editor.headers).status_code == 202
+
+
+# How the deploy of the accepted release stood when the payment was let go, as (status,
+# it was live, why it ended), and whether letting the payment go deploys the release again.
+DEPLOYS_WHEN_LET_GO = [
+    # On its way: the worker goes on with it, there is nothing more to start.
+    ("queued", False, None, False),
+    ("deploying", False, None, False),
+    ("live", True, None, False),
+    # It was live and the team put another release in its place.
+    ("replaced", True, "replaced", False),
+    # Taken down, or stopped while it waited, by the team.
+    ("stopped", True, "stopped", False),
+    ("stopped", False, "stopped", False),
+    ("stopped", False, deploy_mod.ABANDONED, False),
+    # An unfinished move to the new release that the team cleared away, or gave up
+    # together with its server.
+    ("failed", False, deploy_mod.RECONCILED, False),
+    ("failed", False, deploy_mod.ABANDONED, False),
+    # Never live and nobody stopped it: tried again.
+    ("failed", False, "failed", True),
+    ("failed", False, "worker lost", True),
+]
+
+
+@pytest.mark.parametrize(("status", "was_live", "reason", "again"), DEPLOYS_WHEN_LET_GO)
+def test_letting_a_payment_go_deploys_only_what_nobody_decided_about(
+    app, client, shop, status, was_live, reason, again
+):
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    row = db_session.query(FactoryDeployment).one()
+    moment = deploy_mod.now()
+    row.status, row.stop_reason = status, reason
+    row.live_at = moment if was_live else None
+    row.stopped_at = moment if reason else None
+    _refunded_in_full(made)
+
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    db_session.expire_all()
+    statuses = sorted(d.status for d in db_session.query(FactoryDeployment))
+    assert statuses == sorted([status, "queued"] if again else [status])
+    by = [e.details["by"] for e in db_session.query(AuditEvent).filter_by(action="factory.deploy")]
+    assert sorted(by) == (
+        ["customer acceptance", "payment let go"] if again else ["customer acceptance"]
+    )
 
 
 def test_letting_a_payment_go_deploys_a_release_stopped_by_the_payment_check(app, client, shop):
