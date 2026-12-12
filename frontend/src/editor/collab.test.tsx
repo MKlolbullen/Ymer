@@ -225,6 +225,8 @@ test("a viewer is told the server cannot save without a word about edits of thei
   fire((c) => c.onStateless?.({ payload: '{"type":"save-failed"}' }));
   expect(hook.result.current.readOnly).toBe(true);
   expect(collabNotice(hook.result.current, true)).toBe("The server can't save changes to this page right now.");
+  // Nor does their device list the page as having edits waiting to sync.
+  expect(pendingPages("u1")).toEqual([]);
 });
 
 // --- Background sync of pages that are not open (offline/sync.ts) ------------------------

@@ -89,6 +89,8 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
     /** The last permission check could not be made; a retry is on its way. */
     let unchecked = false;
     let serverUnsaved = false;
+    /** The server lets us read only: nothing typed here is an edit of the page. */
+    let viewer = false;
     let attempts = 0;
     let retry: ReturnType<typeof setTimeout> | undefined;
     /** Edits reach the server (and other people) right now. */
@@ -156,9 +158,10 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
         unchecked = false;
         attempts = 0;
         clearTimeout(retry);
-        setReadOnly(scope === "readonly");
+        viewer = scope === "readonly";
+        setReadOnly(viewer);
         // A read-only connection cannot save edits, so there is nothing left to push.
-        if (scope === "readonly" && userId) clearPending(userId, pageId);
+        if (viewer && userId) clearPending(userId, pageId);
         publish();
       },
       // The local copy is kept either way.
@@ -184,9 +187,10 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
           const { type } = JSON.parse(payload) as { type: Notice | "save-failed" | "save-recovered" };
           if (type === "save-failed") {
             // The server has our edits in memory only. Keep the page on the list of
-            // those to push, in case the server loses them before it can save.
+            // those to push, in case the server loses them before it can save. A viewer
+            // has none, and must not be told about offline edits waiting to sync.
             setServerUnsaved(true);
-            if (userId) markPending(userId, pageId);
+            if (userId && !viewer) markPending(userId, pageId);
           } else if (type === "save-recovered") {
             setServerUnsaved(false);
             if (userId && live() && provider.isSynced && !provider.hasUnsyncedChanges) clearPending(userId, pageId);
