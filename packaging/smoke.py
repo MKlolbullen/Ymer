@@ -208,6 +208,17 @@ def exercise_workspace(workspace, page_id, first_token, second_token=None):
 ready = call("GET", "/health/ready")
 assert ready["status"] == "ok", ready
 
+# Metrics are for the internal network: the public port serves neither the API's nor the
+# collab service's. The last two spellings reach the collab service's /metrics as well
+# when nginx does not refuse them.
+for path in ("/metrics", "/collab/metrics", "/collab//metrics", "/collabmetrics"):
+    try:
+        opener.open(base + path, timeout=30)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404, f"expected HTTP 404, got {exc.code}: GET {path}"
+    else:
+        raise AssertionError(f"metrics are served on the public port: GET {path}")
+
 if args.expect_restored:
     state = json.loads(args.expect_restored.read_text())
     token = call(
