@@ -16,7 +16,8 @@ The patterns are deliberately broad: a log line with a false positive is still u
 a leaked key is not.
 
 The summary a model gives when it ends a task is kept outside the log (on the attempt,
-in later tasks' notes); ``build.work_on_task`` passes it through :func:`redact` too.
+in later tasks' notes); ``build.work_on_task`` passes it through :func:`redact` too, as
+prose: a word after ``Bearer`` or ``token=`` is masked there only when it looks like a key.
 """
 
 import json
@@ -49,20 +50,21 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), MASK),
     # https://user:password@host -> https://user:[redacted]@host
     (re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)", re.I), rf"\1{MASK}\2"),
-    (
-        re.compile(r"(\bAuthorization\s*[:=]\s*\"?(?:Bearer|Basic|token)?\s*)[^\s\"',]+", re.I),
-        rf"\1{MASK}",
-    ),
-    (re.compile(r"(\bBearer\s+)[A-Za-z0-9_\-.=~+/]{12,}"), rf"\1{MASK}"),
-    (
-        re.compile(
-            r"(\b[A-Za-z0-9_]*(?:password|passwd|secret|api[_\-]?key|access[_\-]?key|token)"
-            r"[A-Za-z0-9_]*\b[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})",
-            re.I,
-        ),
-        rf"\1{MASK}",
+]
+# A value named by the words around it, not by its shape: group 1 is the words, group 2
+# the value. These match prose too ("Bearer authentication", "token=expires_in"), so in
+# prose (``redact(..., prose=True)``) a value is masked only when it looks like a key.
+_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"(\bAuthorization\s*[:=]\s*\"?(?:Bearer|Basic|token)?\s*)([^\s\"',]+)", re.I),
+    re.compile(r"(\bBearer\s+)([A-Za-z0-9_\-.=~+/]{12,})"),
+    re.compile(
+        r"(\b[A-Za-z0-9_]*(?:password|passwd|secret|api[_\-]?key|access[_\-]?key|token)"
+        r"[A-Za-z0-9_]*\b[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})",
+        re.I,
     ),
 ]
+# In prose, a value that looks like a key: with a digit in it, or long. A word is neither.
+_KEY_LIKE = re.compile(r"\d|\S{20,}")
 
 
 def _setting_secrets(settings: object | None) -> set[str]:
@@ -140,9 +142,24 @@ def _current_settings() -> object | None:
         return None
 
 
-def redact(text: str | None, secrets: Iterable[str] | None = None) -> str | None:
+def _mask_value(match: re.Match[str]) -> str:
+    return match.group(1) + MASK
+
+
+def _mask_key_like(match: re.Match[str]) -> str:
+    return _mask_value(match) if _KEY_LIKE.search(match.group(2)) else match.group(0)
+
+
+def redact(
+    text: str | None, secrets: Iterable[str] | None = None, *, prose: bool = False
+) -> str | None:
     """``text`` with secrets masked (None stays None). ``secrets`` defaults to
-    :func:`known_secrets` of the current settings."""
+    :func:`known_secrets` of the current settings.
+
+    ``prose`` is for what a model writes to be read (a task's summary): known secrets
+    and key shapes are masked as in a log line, but a word after ``Bearer``,
+    ``Authorization:`` or ``token=`` only when it looks like a key, so "Bearer
+    authentication" stays as written."""
     if not text:
         return text
     values = known_secrets(_current_settings()) if secrets is None else set(secrets)
@@ -152,4 +169,6 @@ def redact(text: str | None, secrets: Iterable[str] | None = None) -> str | None
             text = text.replace(value, MASK)
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
+    for context in _CONTEXT_PATTERNS:
+        text = context.sub(_mask_key_like if prose else _mask_value, text)
     return text

@@ -45,7 +45,7 @@ from ymer.factory.agent import (
     start_session,
 )
 from ymer.factory.build import _classify
-from ymer.factory.redact import MASK, known_secrets
+from ymer.factory.redact import MASK, known_secrets, redact
 from ymer.factory.runner import work_once
 from ymer.factory.runtime.protocol import AgentTurn, Usage
 from ymer.factory.states import RetryClass
@@ -987,6 +987,55 @@ def test_what_a_model_writes_as_a_tasks_summary_is_redacted_where_it_is_kept(
         assert f"The login is {MASK} and {MASK}." in result["run"]["error"]
     for text in (shown, told):
         assert login not in text and token not in text
+
+
+def test_a_tasks_summary_about_bearer_authentication_is_kept_as_written(
+    app, client, team, catalog, server
+):
+    # The summary is read by people and later tasks: words after "Bearer",
+    # "Authorization:" or "token=" that are not keys stay, unlike in a log line.
+    _planned(client, team)
+    plain = server.decide
+    said = "Added Bearer authentication; the Authorization: header and token=expires_in stay."
+
+    def telling(heard, last_tool, task):
+        calls = plain(heard, last_tool, task)
+        return [
+            (name, {**args, "summary": said} if name == "finish_task" else args)
+            for name, args in calls
+        ]
+
+    server.decide = telling
+    result = _build(app, client, team, {"build": "codex"})
+    assert result["run"]["status"] == "passed", result["run"]["error"]
+    summaries = db_session.scalars(
+        select(FactoryTaskAttempt.summary).where(
+            FactoryTaskAttempt.run_id == uuid.UUID(result["run"]["id"])
+        )
+    ).all()
+    assert summaries and set(summaries) == {said}
+
+
+def test_redacting_prose_masks_keys_but_not_the_words_around_them():
+    ordinary = [
+        "Uses Bearer authentication everywhere now",
+        "Authorization: header is now sent by the client",
+        "Set token=expires_in_seconds default",
+        "Größe geändert — 日本語 ✓ 🎉",
+    ]
+    for text in ordinary:
+        assert redact(text, (), prose=True) == text
+    keys = {
+        "Authorization: Bearer abc123def456ghi789": f"Authorization: Bearer {MASK}",
+        "use Bearer abcdefghijklmnopqrstuvwxyz": f"use Bearer {MASK}",
+        "password=hunter2xyz": f"password={MASK}",
+        "the key sk-proj-abcdefghijklmnopqrstuvwxyz": f"the key {MASK}",
+        "known value here": f"known {MASK}",
+    }
+    for text, masked in keys.items():
+        assert redact(text, ["value here"], prose=True) == masked
+    # A log line is masked as broadly as before.
+    assert redact(ordinary[0], ()) == f"Uses Bearer {MASK} everywhere now"
 
 
 # --- reservations under real concurrency ----------------------------------------------------

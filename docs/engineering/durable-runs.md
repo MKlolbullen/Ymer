@@ -85,8 +85,9 @@ Lines carry the task and attempt they belong to. Titles and details are redacted
 they are stored: known secret values from the settings, environment, connector
 headers and the model catalog's keys, and common key and token shapes. What a model says
 when it ends a task (kept on the attempt, handed to later tasks and the review as notes,
-and the run's error when the task is blocked) is redacted the same way. The database
-refuses updates to log lines.
+and the run's error when the task is blocked) is redacted the same way, except that a
+word after `Bearer`, `Authorization:` or `token=` is masked there only when it looks like
+a key ("Bearer authentication" stays). The database refuses updates to log lines.
 `GET /runs/<id>?after=<n>` returns the next lines with `has_more`, and the page keeps
 reading until it has caught up, so a reload replays the whole history. Lines of runs that
 finished more than `YMER_FACTORY_EVENT_RETENTION_DAYS` ago are pruned hourly by the

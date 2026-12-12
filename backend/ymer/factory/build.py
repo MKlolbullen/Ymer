@@ -761,8 +761,9 @@ def work_on_task(
             outcome = Outcome.DONE if finished["outcome"] == "done" else Outcome.BLOCKED
             # The summary is kept on the attempt, handed to later tasks and the review as
             # notes, and is the run's error when the task is blocked: secrets are masked
-            # in it here, once, as they are in the build log.
-            summary = redact(finished["summary"].strip()) or ""
+            # in it here, once, as they are in the build log. It is prose, so a word after
+            # "Bearer" or "token=" that is not a key stays ("Bearer authentication").
+            summary = redact(finished["summary"].strip(), prose=True) or ""
             return TaskEnd(outcome, summary[:1000])
         agent.add_results(results)
     return TaskEnd(
