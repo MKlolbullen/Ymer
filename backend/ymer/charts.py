@@ -91,8 +91,22 @@ def _date_key(value: str, bucket: DateBucket) -> tuple[str, str]:
             return str(day.year), str(day.year)
 
 
-def _groups_of(prop: DatabaseProperty | None, value: Any, bucket: DateBucket) -> list[_Group]:
-    """The groups one row's value puts it in. An empty value gives the "No value" group."""
+def _option_index(prop: DatabaseProperty | None) -> dict[str, tuple[int, dict]]:
+    """Option id -> (where it comes among the options, the option) of a select."""
+    options = prop.config.get("options", []) if prop is not None else []
+    return {o["id"]: (i, o) for i, o in enumerate(options)}
+
+
+def _groups_of(
+    prop: DatabaseProperty | None,
+    value: Any,
+    bucket: DateBucket,
+    index: dict[str, tuple[int, dict]],
+) -> list[_Group]:
+    """The groups one row's value puts it in. An empty value gives the "No value" group.
+
+    ``index`` is :func:`_option_index` of the property, made once for the chart. Made
+    again for every row, a select with thousands of options took a minute to chart."""
     if prop is None:
         return [_Group(key="all", label="All rows")]
     t = prop.type
@@ -109,8 +123,6 @@ def _groups_of(prop: DatabaseProperty | None, value: Any, bucket: DateBucket) ->
     if value is None or value == "" or value == []:
         return empty
     if t in {T.SELECT, T.MULTI_SELECT}:
-        options = prop.config.get("options", [])
-        index = {o["id"]: (i, o) for i, o in enumerate(options)}
         ids = value if isinstance(value, list) else [value]
         found = [
             _Group(
@@ -215,6 +227,7 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
     x_prop = by_id.get(str(config.x)) if config.x else None
     split_prop = by_id.get(str(config.split_by)) if config.split_by else None
     measure_key = str(config.measure) if config.measure else None
+    x_index, split_index = _option_index(x_prop), _option_index(split_prop)
 
     x_groups: dict[str | None, _Group] = {}
     s_groups: dict[str | None, _Group] = {}
@@ -223,10 +236,12 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
 
     for lr in rows:
         xs = _groups_of(
-            x_prop, lr.values.get(str(config.x)) if x_prop else None, config.date_bucket
+            x_prop, lr.values.get(str(config.x)) if x_prop else None, config.date_bucket, x_index
         )
         ss = (
-            _groups_of(split_prop, lr.values.get(str(config.split_by)), config.date_bucket)
+            _groups_of(
+                split_prop, lr.values.get(str(config.split_by)), config.date_bucket, split_index
+            )
             if split_prop
             else [_Group(key="value", label="")]
         )

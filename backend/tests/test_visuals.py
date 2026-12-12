@@ -1,12 +1,16 @@
 """Phase 3: mind maps and drawings as live pages, and charts over database rows."""
 
+import uuid
+
 import pycrdt
 import pytest
 
 from tests.conftest import TEST_COLLAB_SECRET
 from tests.factories import make_page, make_user, make_workspace
+from ymer.charts import ChartConfig, chart_data
 from ymer.content import summarize
-from ymer.models import Page, PageLink, PageType, Role
+from ymer.databases import LoadedRow
+from ymer.models import DatabaseProperty, Page, PageLink, PageType, PropertyType, Role
 
 pytestmark = pytest.mark.db
 
@@ -247,6 +251,45 @@ def test_chart_counts_multi_select_rows_in_each_option(client, sales):
     data = chart(client, sales, x=sales.tags["id"]).get_json()["chart"]
     assert data["labels"] == ["A", "B", "No value"]
     assert data["series"][0]["data"] == [2, 2, 2]
+
+
+class Options(list):
+    """The options of a select, counting how often they are read through."""
+
+    reads = 0
+
+    def __iter__(self):
+        self.reads += 1
+        return super().__iter__()
+
+
+def test_chart_looks_the_options_of_a_select_up_once():
+    # They were put in an index again for every row that had a value, for the x axis
+    # and for the series: with 10 000 options a chart of 3 000 rows took a minute.
+    stages = Options({"id": f"s{i}", "name": f"Stage {i}", "color": "gray"} for i in range(4))
+    tags = Options({"id": f"t{i}", "name": f"Tag {i}"} for i in range(3))
+    stage = DatabaseProperty(
+        id=uuid.uuid4(), name="Stage", type=PropertyType.SELECT, config={"options": stages}
+    )
+    tag = DatabaseProperty(
+        id=uuid.uuid4(), name="Tags", type=PropertyType.MULTI_SELECT, config={"options": tags}
+    )
+    rows = [
+        LoadedRow(
+            row=None,
+            values={str(stage.id): f"s{i % 4}", str(tag.id): ["t0", f"t{i % 3}"][: i % 3 + 1]},
+        )
+        for i in range(60)
+    ]
+    data = chart_data([stage, tag], rows, ChartConfig(x=stage.id, split_by=tag.id))
+    assert data["labels"] == ["Stage 0", "Stage 1", "Stage 2", "Stage 3"]
+    assert data["colors"] == ["gray"] * 4
+    assert [(s["name"], s["data"]) for s in data["series"]] == [
+        ("Tag 0", [15] * 4),
+        ("Tag 1", [5] * 4),
+        ("Tag 2", [5] * 4),
+    ]
+    assert (stages.reads, tags.reads) == (1, 1)
 
 
 def test_chart_applies_a_views_filters(client, sales):
