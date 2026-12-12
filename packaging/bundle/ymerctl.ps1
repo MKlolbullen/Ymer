@@ -6,7 +6,10 @@
 # (-p8080:80 arrives as "-p8080:" and "80", or as "-p8080" and "80" with -File), so a
 # value with a colon has to be its own argument: -p 8080:80. The arguments are copied as
 # plain text because PowerShell 7.4 otherwise drops such a cut flag on the way to docker.
-$Words = @($args | ForEach-Object { "$_" })
+# The copy is a cast, not "$_": typed in a session, a word that looks like a number
+# arrives as a number, and only a cast gives back what was typed (30s, 1.10, 007) where
+# "$_" would print the number (30, 1.1, 7).
+$Words = @($args | ForEach-Object { [string] $_ })
 # "menu" before a command is how the Stop and Update shortcuts run it. Their window closes
 # when the script ends, so after an error it waits for Enter, as "launch" does.
 $Pause = $Words.Count -gt 0 -and $Words[0] -eq "menu"

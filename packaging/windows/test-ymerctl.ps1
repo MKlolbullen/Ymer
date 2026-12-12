@@ -207,6 +207,10 @@ try {
     @("info", "$Compose run -p 8080:80 web")
   Test-Case "compose run -p8080:80 web, typed in a session" @("compose", "run", "-p8080:80", "web") 0 `
     @("info", "$Compose run -p8080: 80 web") -Captured
+  # Typed in a session, a word that looks like a number reaches the script as a number.
+  # docker must still get what was typed, not the number printed again (30, 1.1, 7).
+  Test-Case "compose logs --since 30s 1.10 007, typed in a session" `
+    @("compose", "logs", "--since", "30s", "1.10", "007") 0 @("info", "$Compose logs --since 30s 1.10 007") -Captured
   Test-Case "launch" @("launch") 0 ($up + $Opened)
   Test-Case "url" @("url") 0 @() -Output ([regex]::Escape($OpenUrl))
   Test-Case "help" @("help") 0 @() -Output "Usage"
@@ -265,5 +269,5 @@ if ($Failures.Count) {
   Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
   exit 1
 }
-if ($Checked -lt 34) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 35) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"
