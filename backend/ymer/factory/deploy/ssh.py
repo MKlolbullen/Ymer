@@ -30,6 +30,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
+import re
 import shlex
 import socket
 import tarfile
@@ -54,6 +56,9 @@ STATIC_IMAGE = "nginx:1.29-alpine"
 KEEP_IMAGES = 3
 CONNECT_TIMEOUT = 20
 OUTPUT_LIMIT = 200_000  # bytes of a command's output kept (its end)
+CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+
+log = logging.getLogger(__name__)
 
 
 class Remote(Protocol):
@@ -126,6 +131,10 @@ class RemoteGeneration:
         return self.generation == row.remote_generation
 
 
+class IdentityUnknown(DeployError):
+    """Docker answered, but not with which container is there."""
+
+
 def inspect_generation(remote: Remote, name: str) -> RemoteGeneration | None:
     # Request only identity fields, never container environment or mounts.
     fmt = (
@@ -139,7 +148,7 @@ def inspect_generation(remote: Remote, name: str) -> RemoteGeneration | None:
     if code != 0:
         if "No such container" in output or "No such object" in output:
             return None
-        raise DeployError("Could not verify the remote container identity.")
+        raise IdentityUnknown("Could not verify the remote container identity.")
     try:
         identity = json.loads(output)
         if not isinstance(identity, list) or len(identity) != 3:
@@ -152,7 +161,7 @@ def inspect_generation(remote: Remote, name: str) -> RemoteGeneration | None:
         ):
             raise ValueError("Invalid identity")
     except (ValueError, TypeError) as exc:
-        raise DeployError("Could not decode the remote container identity.") from exc
+        raise IdentityUnknown("Could not decode the remote container identity.") from exc
     return RemoteGeneration(image, generation or None, running)
 
 
@@ -354,20 +363,25 @@ class SshTarget:
         one set aside again, looking at what is on the server first (a command that timed
         out may still have taken effect). Uses a new connection when the old one was
         lost. Returns what happened, for the log; never raises."""
+        unknown = None
         try:
             return self._restore_on(remote, container, previous, had, generation)
+        except IdentityUnknown as exc:
+            unknown = str(exc)  # the connection held; it is Docker that did not say
         except DeployError:
             pass
         try:
             fresh = self._open(target, None)
         except DeployError as exc:
-            return (
+            return unknown or (
                 f"Ymer lost the connection and could not reconnect ({exc}), so it could not "
                 f"start the release before it again. It is kept on the server as {previous} "
                 f"or {container}; deploy again, or start it with docker start."
             )
         try:
             return self._restore_on(fresh, container, previous, had, generation)
+        except IdentityUnknown as exc:
+            return str(exc)
         except DeployError as exc:
             return (
                 f"Starting the release before it again failed ({exc}); it is kept on the "
@@ -394,17 +408,28 @@ class SshTarget:
                 f"Starting the release before it again failed; it is kept on the server as "
                 f"{container}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
             )
-        found = inspect_generation(remote, container)
-        if found is not None and found.generation != generation:
-            # Someone else put it there during the cutover. It is not this deploy's to
-            # remove, and the name is taken, so the release before cannot be put back.
-            return (
-                f"A container that this deploy did not start is on the server as "
-                f"{container}; it was left as it is"
-                + (f", and the release before it is kept as {previous}" if had else "")
-                + ". Look at the server, then reconcile the deployment."
-            )
-        code, out = remote.run(f"docker rm -f {q(container)}", timeout=60)
+        # A container someone else put under the name during the cutover is not this
+        # deploy's to remove, and the name is taken, so the release before cannot be put
+        # back.
+        left = (
+            f"A container that this deploy did not start is on the server as "
+            f"{container}; it was left as it is"
+            + (f", and the release before it is kept as {previous}" if had else "")
+            + ". Look at the server, then reconcile the deployment."
+        )
+        try:
+            found = inspect_generation(remote, container)
+        except IdentityUnknown:
+            # Docker did not say what holds the name, so nothing is removed by name. What
+            # this deploy started carries its label under any name: only that goes, and
+            # whatever still holds the name after it is someone else's.
+            code, out = self._remove_labelled(remote, container, previous, had, generation)
+            if code == 0 and exists(container):
+                return left
+        else:
+            if found is not None and found.generation != generation:
+                return left
+            code, out = remote.run(f"docker rm -f {q(container)}", timeout=60)
         if code != 0 and "No such container" not in out:
             return (
                 f"Removing the new release failed, so it may still run as {container}"
@@ -426,6 +451,41 @@ class SshTarget:
             f"Starting the release before it again failed; it is kept on the server as "
             f"{container}. Deploy again, or start it with docker start.\n{clip(out, 1000)}"
         )
+
+    @staticmethod
+    def _remove_labelled(
+        remote: Remote, container: str, previous: str, had: bool, generation: str
+    ) -> tuple[int, str]:
+        """Remove the containers labelled ``generation``, whatever their names, and return
+        Docker's answer. Raises IdentityUnknown, with what to tell the person, when Docker
+        does not say which those are either: then nothing on the server was changed."""
+        label = shlex.quote(f"label=ymer.generation={generation}")
+        code, out = remote.run(f"docker ps --all --quiet --no-trunc --filter {label}", timeout=30)
+        ids = out.split()
+        if code != 0 or not all(CONTAINER_ID.fullmatch(one) for one in ids):
+            log.warning(
+                "Deploy %s: Docker did not say which container is %s, so the failed "
+                "cutover was not undone",
+                generation,
+                container,
+            )
+            raise IdentityUnknown(
+                f"Docker on the server did not say which container is there as {container}, "
+                "so Ymer removed nothing and did not start the release before it again: "
+                "the new release may still run under that name"
+                + (f", and the release before it is kept, stopped, as {previous}" if had else "")
+                + ". Look at the server, then reconcile the deployment."
+            )
+        log.warning(
+            "Deploy %s: Docker did not say which container is %s; removing what this "
+            "deploy started by its label instead (%d found)",
+            generation,
+            container,
+            len(ids),
+        )
+        if not ids:
+            return 0, ""
+        return remote.run(f"docker rm -f {' '.join(ids)}", timeout=60)
 
     def _wait(
         self, remote: Remote, container: str, port: int, path: str, seconds: int
