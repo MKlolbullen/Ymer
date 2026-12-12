@@ -217,6 +217,26 @@ class YmerctlTests(unittest.TestCase):
         self.ymerctl("compose", "config")
         self.assertIn("smtp_smarthost: 'smtp.example.com:587'", (self.bundle / "alertmanager.yml").read_text())
 
+    def test_alert_settings_are_written_into_the_file_alertmanager_has_mounted(self):
+        # A container keeps the file it was started with: after a rename, a running
+        # Alertmanager reads the old settings however often it is told to reload.
+        self.set("YMER_MONITORING=true", "YMER_ALERT_WEBHOOK_URL=https://ntfy.sh/one")
+        self.ymerctl("compose", "config")
+        config = self.bundle / "alertmanager.yml"
+        first = config.stat()
+        self.set("YMER_ALERT_WEBHOOK_URL=https://ntfy.sh/two")
+        self.ymerctl("compose", "config")
+        self.assertIn("https://ntfy.sh/two", config.read_text())
+        self.assertNotIn("https://ntfy.sh/one", config.read_text())
+        self.assertEqual(config.stat().st_ino, first.st_ino)
+        self.assertEqual(stat.S_IMODE(config.stat().st_mode), stat.S_IMODE(first.st_mode))
+        self.assertEqual(list(self.bundle.glob("alertmanager.yml.tmp*")), [])
+        # A file that cannot be written (made by another user) is replaced, as before.
+        config.chmod(0o444)
+        self.set("YMER_ALERT_WEBHOOK_URL=https://ntfy.sh/three")
+        self.ymerctl("compose", "config")
+        self.assertIn("https://ntfy.sh/three", config.read_text())
+
     def test_update_backs_up_a_stopped_installation_before_pulling(self):
         # The stub's pg_dump writes nothing, so the backup fails, and update must stop
         # there instead of pulling and migrating without one.
@@ -323,6 +343,28 @@ class YmerctlTests(unittest.TestCase):
         self.set("YMER_MONITORING=false")
         self.ymerctl("start", STUB_STATES=up)
         self.assertRegex(self.calls(), rf"(?m)^profiles=tls,monitoring .* rm -sf {monitoring}$")
+
+    def test_start_reloads_running_monitoring_from_inside_the_container(self):
+        # `docker kill -s HUP` reloads too, but Docker then counts the container as
+        # stopped by hand and never restarts it again (restart: unless-stopped).
+        self.set("YMER_MONITORING=true")
+        rest = f"{WORKERS_UP},grafana running 0,node-exporter running 0,postgres-exporter running 0"
+        running = f"{rest},alertmanager running 0 aaa111,prometheus running 0 bbb222"
+
+        def reloads(**states):
+            self.ymerctl("start", **states)
+            calls = self.calls()
+            self.assertNotIn(" kill ", calls.replace(" kill -HUP 1", ""))
+            return re.findall(r"(?m) exec -T (\S+) kill -HUP 1$", calls)
+
+        self.assertEqual(reloads(STUB_STATES=running), ["alertmanager", "prometheus"])
+        # One that this start created or started has just read its files, and a signal
+        # that arrives before Prometheus is ready for it ends Prometheus.
+        self.assertEqual(reloads(STUB_STATES=rest, STUB_STATES_LATER=running), [])
+        stopped = running.replace("alertmanager running", "alertmanager exited")
+        self.assertEqual(reloads(STUB_STATES=stopped, STUB_STATES_LATER=running), ["prometheus"])
+        recreated = running.replace("bbb222", "ccc333")
+        self.assertEqual(reloads(STUB_STATES=running, STUB_STATES_LATER=recreated), ["alertmanager"])
 
     def test_check_reports_a_restart_loop(self):
         up = "web running 0,api running 0,collab running 0,ai-worker running 0"

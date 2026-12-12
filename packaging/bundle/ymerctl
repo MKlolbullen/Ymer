@@ -300,9 +300,16 @@ render_alertmanager() {
       fi
     } >"$tmp"
   )
+  # Write into the file that is there: a running Alertmanager has that very file mounted,
+  # and after a rename it would go on reading the old one, whatever start tells it to
+  # reload. (Rename when it cannot be written, as for a file another user made.)
+  if [ -f "$file" ] && { cat "$tmp" >"$file"; } 2>/dev/null; then
+    rm -f "$tmp"
+  else
+    mv "$tmp" "$file"
+  fi
   # Alertmanager runs as nobody (65534); let it read the file without making it public.
-  if chgrp 65534 "$tmp" 2>/dev/null; then chmod 640 "$tmp"; else chmod 644 "$tmp"; fi
-  mv "$tmp" "$file"
+  if chgrp 65534 "$file" 2>/dev/null; then chmod 640 "$file"; else chmod 644 "$file"; fi
   export YMER_ALERTMANAGER_CONFIG="$file"
 }
 
@@ -347,13 +354,16 @@ app_services() {
 # front of a function call outlives the call in some shells (bash before 5.1 as sh).
 compose_all() { (export COMPOSE_PROFILES="$all_profiles"; compose "$@"); }
 
-# "<service> <state> <restarts>" for each container of the given services.
+# "<service> <state> <restarts> <container id>" for each container of the given services.
 container_states() {
   ids=$(compose ps -a -q "$@" 2>/dev/null | tr '\n' ' ')
   [ -n "$ids" ] || return 0
   # shellcheck disable=SC2086
-  docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{.RestartCount}}' $ids 2>/dev/null || true
+  docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{.RestartCount}} {{.Id}}' $ids 2>/dev/null || true
 }
+
+# The id of a service's running container, read from container_states output.
+running_container() { printf '%s\n' "$1" | awk -v s="$2" '$1 == s && $2 == "running" { print $4; exit }'; }
 
 # Print the given services that are not up and staying up. A service that rejects its
 # settings exits and Docker restarts it in a loop, so it looks "running" at any one
@@ -390,11 +400,22 @@ start() {
   extra="$worker_services"
   profile_on tls && extra="$extra caddy"
   profile_on monitoring && extra="$extra $monitoring_services"
+  reload_before=""
+  profile_on monitoring && reload_before=$(container_states alertmanager prometheus)
   # shellcheck disable=SC2086
   compose up -d $extra
   if profile_on monitoring; then
-    # Pick up changed alert receivers and rules without a restart.
-    compose kill -s HUP alertmanager prometheus >/dev/null 2>&1 || true
+    # Alertmanager and Prometheus that were already running read changed alert receivers
+    # and rules again; one started just now has read them. The signal is sent from inside
+    # the container: after `docker kill`, whatever the signal, Docker counts the container
+    # as stopped by hand and no longer restarts it (restart: unless-stopped).
+    reload_after=$(container_states alertmanager prometheus)
+    for service in alertmanager prometheus; do
+      id=$(running_container "$reload_before" "$service")
+      if [ -n "$id" ] && [ "$id" = "$(running_container "$reload_after" "$service")" ]; then
+        compose exec -T "$service" kill -HUP 1 >/dev/null 2>&1 || true
+      fi
+    done
   fi
   # These have no health check to wait for.
   # shellcheck disable=SC2086
