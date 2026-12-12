@@ -217,6 +217,15 @@ class YmerctlTests(unittest.TestCase):
         self.ymerctl("compose", "config")
         self.assertIn("smtp_smarthost: 'smtp.example.com:587'", (self.bundle / "alertmanager.yml").read_text())
 
+    def test_alert_email_host_that_is_an_ipv6_address_gets_the_port_too(self):
+        # The colons of [2001:db8::1] are not a port; Alertmanager refuses it without one.
+        self.set("YMER_MONITORING=true", "YMER_ALERT_EMAIL_TO=ops@example.com", "YMER_SMTP_FROM=ymer@example.com")
+        for host, smarthost in (("[2001:db8::1]", "[2001:db8::1]:587"), ("[2001:db8::1]:25", "[2001:db8::1]:25")):
+            with self.subTest(host=host):
+                self.set(f"YMER_SMTP_HOST={host}")
+                self.ymerctl("compose", "config")
+                self.assertIn(f"smtp_smarthost: '{smarthost}'", (self.bundle / "alertmanager.yml").read_text())
+
     def test_alert_settings_are_written_into_the_file_alertmanager_has_mounted(self):
         # A container keeps the file it was started with: after a rename, a running
         # Alertmanager reads the old settings however often it is told to reload.

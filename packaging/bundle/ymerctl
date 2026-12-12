@@ -260,7 +260,11 @@ render_alertmanager() {
   # Ymer sends to port 587 when YMER_SMTP_HOST names none; Alertmanager refuses a host
   # without a port, so spell the same default out.
   smarthost=$(setting YMER_SMTP_HOST)
-  case $smarthost in *:*) ;; *) smarthost="$smarthost:587" ;; esac
+  case $smarthost in
+    *\]) smarthost="$smarthost:587" ;; # [2001:db8::1]: those colons are the address
+    *:*) ;;
+    *) smarthost="$smarthost:587" ;;
+  esac
   tmp="$file.tmp.$$"
   (
     umask 027
