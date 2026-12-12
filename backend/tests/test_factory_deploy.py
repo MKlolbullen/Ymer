@@ -760,6 +760,33 @@ def test_ssh_says_so_when_it_could_not_tell_what_to_undo(app, client, team, capl
     assert server.containers == {}
 
 
+class DaemonGone(IdentityUnreadable):
+    """Like IdentityUnreadable, and whether a name is held at all is not said either."""
+
+    def answer(self, command):
+        if self.blind and command.startswith("docker container inspect"):
+            return 1, "Error response from daemon: Cannot connect to the Docker daemon"
+        return super().answer(command)
+
+
+def test_ssh_does_not_say_nothing_runs_when_docker_did_not_say(app, client, team):
+    # A first deploy: someone else's container took the name, nothing carries this
+    # deploy's label, and Docker does not answer whether the name is still held.
+    server = DaemonGone(replaced=True)
+    _ssh(app, server)
+    _released(app, client, team)
+    container, _repo, _volume = names(_ssh_target(client, team))
+    server.armed = True
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    (only,) = db_session.query(FactoryDeployment).all()
+    assert only.status == "failed" and only.stop_reason == deploy.RECONCILE_REQUIRED
+    assert server.containers == {container: True}  # the other container still runs
+    assert "nothing runs now" not in only.error
+    assert f"did not say whether a container is there as {container}" in only.error
+    assert "reconcile the deployment" in only.error
+
+
 def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
     server = BrokenServer(raises="docker run", fails="docker start")
     container, (_first, second) = _live_then_armed(app, client, team, server)

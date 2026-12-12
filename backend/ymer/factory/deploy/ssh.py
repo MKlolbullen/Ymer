@@ -424,8 +424,19 @@ class SshTarget:
             # this deploy started carries its label under any name: only that goes, and
             # whatever still holds the name after it is someone else's.
             code, out = self._remove_labelled(remote, container, previous, had, generation)
-            if code == 0 and exists(container):
-                return left
+            if code == 0:
+                held, said = remote.run(f"docker container inspect {q(container)}", timeout=30)
+                if held == 0:
+                    return left
+                if "No such container" not in said and "No such object" not in said:
+                    # Not a confirmed absence: someone else's container may hold the name.
+                    return (
+                        "Ymer removed only what this deploy started, but Docker on the server "
+                        f"did not say whether a container is there as {container}, so Ymer "
+                        "did not start the release before it again"
+                        + (f"; that is kept, stopped, as {previous}" if had else "")
+                        + ". Look at the server, then reconcile the deployment."
+                    )
         else:
             if found is not None and found.generation != generation:
                 return left
