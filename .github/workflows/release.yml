@@ -67,6 +67,7 @@ on:
       - "packaging/**"
       - "desktop/**"
       - "scripts/version.py"
+      - "scripts/retry-pull.sh"
       - "scripts/security/release_evidence.py"
       - "scripts/security/install-syft.sh"
       - "scripts/tests/**"
@@ -514,17 +515,12 @@ jobs:
           mkdir run
           tar -C run -xzf "dist/ymer-server-$VERSION.tar.gz"
           cd "run/ymer-server-$VERSION"
-          ./ymerctl init
-          for attempt in 1 2 3; do
-            if ./ymerctl compose pull postgres redis minio; then break; fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::Bundle dependency image pull failed three times."
-              exit 1
-            fi
-            delay=$((attempt * 10))
-            echo "::warning::Bundle dependency image pull failed (attempt $attempt of 3), retrying in $delay s"
-            sleep "$delay"
-          done
+          (
+            tmpdir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ymer-smoke.XXXXXX")
+            trap 'rm -rf "$tmpdir"' EXIT
+            export YMER_ENV_FILE="$tmpdir/ymer.env"
+            bash "$GITHUB_WORKSPACE/scripts/retry-pull.sh" ./ymerctl compose pull postgres redis minio
+          )
           ./ymerctl start
           ./ymerctl status
       - run: python3 packaging/smoke.py http://localhost:8080 --save-state smoke-state.json
@@ -736,6 +732,8 @@ jobs:
           FEDORA_IMAGE: fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
         run: |
           set -euo pipefail
+          bash scripts/retry-pull.sh docker pull "$DEBIAN_IMAGE"
+          bash scripts/retry-pull.sh docker pull "$FEDORA_IMAGE"
           packaging/desktop-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.deb" "$DEBIAN_IMAGE"
           packaging/desktop-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.AppImage" "$DEBIAN_IMAGE"
           rpm=(dist/Ymer-Desktop-*.rpm)

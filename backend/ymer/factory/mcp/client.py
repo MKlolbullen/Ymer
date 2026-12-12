@@ -9,6 +9,7 @@ back (sampling, elicitation, roots): a build agent has nothing to offer them.
 """
 
 import contextlib
+import http.client
 import itertools
 import json
 import time
@@ -103,6 +104,8 @@ class McpClient:
             resp = exc  # an error status still has a body worth reading
         except TimeoutError as exc:
             raise McpError("The connector did not answer in time.") from exc
+        except http.client.IncompleteRead as exc:
+            raise McpError("The connector's answer was cut off.") from exc
         except (urllib.error.URLError, OSError) as exc:
             raise McpError("Could not reach the connector.") from exc
         try:
@@ -115,7 +118,7 @@ class McpClient:
                 raw = _read_all(resp, deadline)
         except TimeoutError as exc:
             raise McpError("The connector did not answer in time.") from exc
-        except OSError as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise McpError("The connector's answer was cut off.") from exc
         finally:
             resp.close()
@@ -346,8 +349,10 @@ def result_text(result: dict, limit: int) -> tuple[str, bool]:
 
     Raises :class:`McpError` when the result is not shaped like one."""
     parts: list[str] = []
-    content = result.get("content", [])
-    if not isinstance(content, list):
+    content = result.get("content")
+    if not isinstance(content, list) or (
+        "isError" in result and not isinstance(result["isError"], bool)
+    ):
         raise McpError("The connector sent a tool result Ymer could not read.")
     for item in content:
         if not isinstance(item, dict):

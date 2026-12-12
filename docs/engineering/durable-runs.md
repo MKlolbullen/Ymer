@@ -51,8 +51,10 @@ build chain and call). Before the call a `pending` row is committed; after it th
 `done` with the answer. A retry that makes the same call gets the recorded answer back
 instead of calling again. A transport error, malformed response or MCP tool error
 does not prove that no mutation occurred. Such writes remain `pending`; legacy
-`failed` rows also require reconciliation. The build stops with end reason `reconcile`,
-and new manual builds are blocked until an editor checks the service and chooses
+`failed` rows also require reconciliation. A retry checks its entire chain before
+starting the agent and ends with reason `reconcile` if any changes remain uncertain.
+New manual builds and CI auto-fix builds are blocked by unresolved changes anywhere
+in the factory; auto-fix leaves its fix task open. An editor checks the service and chooses
 **It was made** or **It was not made** (`POST /side-effects/<id>`, audited).
 The deduplication identity is scoped to the retry chain, not every future build.
 This is not a guarantee of remote exactly-once execution.

@@ -57,6 +57,7 @@ from ymer.factory.releases import current_files, recorded_pack
 from ymer.factory.review import STEPS as REVIEW_STEPS
 from ymer.factory.review import review_blocker, run_review_steps, skipped_steps
 from ymer.factory.sandbox import Sandbox, SandboxError, clip
+from ymer.factory.side_effects import unresolved
 from ymer.models import (
     ACTIVE_RUN_STATUSES,
     ChangeOrigin,
@@ -510,6 +511,12 @@ def auto_fix(
     def note(text: str) -> None:
         ci.summary = f"{ci.summary or ''} {text}".strip()
 
+    if unresolved(session, project.page_id) is not None:
+        note(
+            "Auto-fix skipped: reconcile unresolved connector changes on the build page "
+            "before starting a build. The fix task remains open."
+        )
+        return None
     if project.ci_fix_streak >= settings.factory_ci_max_auto_fixes:
         note(
             f"Auto-fix paused after {project.ci_fix_streak} tries in a row; "

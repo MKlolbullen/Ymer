@@ -169,7 +169,12 @@ def test_a_build_needs_an_approved_plan(client, team):
 
 def test_a_build_runs_every_task_and_writes_files(app, client, team):
     planned = _planned(client, team)
-    assert planned["build"] == {"latest_run": None, "file_count": 0, "sandbox": "fake"}
+    assert planned["build"] == {
+        "latest_run": None,
+        "unresolved_changes": [],
+        "file_count": 0,
+        "sandbox": "fake",
+    }
     assert client.post(f"{team.url}/runs", headers=team.viewer.headers).status_code == 403
 
     resp = client.post(f"{team.url}/runs", headers=team.editor.headers)

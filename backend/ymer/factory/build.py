@@ -67,7 +67,7 @@ from ymer.factory.runtime.protocol import Outcome
 from ymer.factory.runtime.run_tools import RunTools
 from ymer.factory.sandbox import Sandbox, SandboxError, clip, run_in
 from ymer.factory.sandbox.docker import safe_path
-from ymer.factory.side_effects import ReconcileRequired
+from ymer.factory.side_effects import ReconcileRequired, root_run_id, unresolved
 from ymer.factory.states import EndReason, RetryClass, is_terminal, move
 from ymer.lineage import record_passed_run
 from ymer.models import (
@@ -998,6 +998,10 @@ def _execute_run(
     reason: EndReason = EndReason.ERROR
     retry_class: RetryClass | None = None
     try:
+        if run.retry_of_id is not None:
+            effect = unresolved(session, run.factory_id, root=root_run_id(run))
+            if effect is not None:
+                raise ReconcileRequired(effect)
         run.input_digest = input_digest(run)
         if not run.context.get("root_run"):
             run.context = {**run.context, "root_run": str(run_id)}

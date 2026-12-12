@@ -302,6 +302,35 @@ def _effect_run(app, client, team) -> uuid.UUID:
     return _start(client, team)
 
 
+def test_factory_build_lists_all_unresolved_changes_without_payloads(app, client, team):
+    run_id = _effect_run(app, client, team)
+    with app.app_context():
+        run = db_session.get(FactoryRun, run_id)
+        db_session.add_all(
+            FactorySideEffect(
+                factory_id=run.factory_id,
+                root_run_id=run.id,
+                run_id=run.id,
+                key=f"test-key-{index}",
+                task_key=index,
+                connector="gh",
+                tool="create_issue",
+                input_digest="d" * 64,
+                status="pending",
+                result="private result",
+            )
+            for index in range(101)
+        )
+        db_session.commit()
+        db_session.remove()
+
+    factory = client.get(team.url, headers=team.viewer.headers).get_json()["factory"]
+    effects = factory["build"]["unresolved_changes"]
+    assert len(effects) == 101
+    assert all(effect["status"] == "pending" for effect in effects)
+    assert all("result" not in effect and "input_digest" not in effect for effect in effects)
+
+
 def test_a_retry_never_repeats_an_outside_change(app, client, team):
     run_id = _effect_run(app, client, team)
     with app.app_context():
@@ -362,7 +391,15 @@ def test_an_unanswered_change_stops_the_retry_until_a_person_checks(
     work_once(app)  # (the build itself, which made no outside call, passes)
     page = _get(client, team, run_id).get_json()
     assert [c["id"] for c in page["unresolved_changes"]] == [str(effect_id)]
-    assert page["unresolved_changes"][0]["status"] == "pending"
+    factory = client.get(team.url, headers=team.viewer.headers).get_json()["factory"]
+    unresolved = factory["build"]["unresolved_changes"]
+    assert [c["id"] for c in unresolved] == [str(effect_id)]
+    effect = unresolved[0]
+    assert effect["status"] == "pending"
+    assert effect["run_id"] == str(run_id)
+    assert effect["task_key"] == 1
+    assert effect["created_at"]
+    assert "result" not in effect and "input_digest" not in effect
     assert client.post(f"{team.url}/runs", headers=team.editor.headers).status_code == 409
     url = f"{team.url}/side-effects/{effect_id}"
     assert client.post(url, json={"made": True}, headers=team.viewer.headers).status_code == 403
@@ -379,6 +416,65 @@ def test_an_unanswered_change_stops_the_retry_until_a_person_checks(
         db_session.remove()
     listed = client.get(f"{team.url}/side-effects", headers=team.viewer.headers).get_json()
     assert listed["side_effects"][0]["status"] == "confirmed"
+    assert (
+        client.get(team.url, headers=team.viewer.headers).get_json()["factory"]["build"][
+            "unresolved_changes"
+        ]
+        == []
+    )
+
+
+@pytest.mark.parametrize("status", ["pending", "failed", "confirmed", "not_done"])
+def test_retry_checks_its_chain_before_starting_agent(app, client, team, monkeypatch, status):
+    _planned(client, team)
+    calls = []
+    real = build_mod.start_session
+
+    def start(chat, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            return FailingAgent(AiTransient("Provider unavailable"))
+        return real(chat, **kwargs)
+
+    monkeypatch.setattr(build_mod, "start_session", start)
+    _settings(app).factory_retry_base_seconds = 0
+    run_id = _start(client, team)
+    assert work_once(app)
+    with app.app_context():
+        run = db_session.get(FactoryRun, run_id)
+        retry = db_session.scalars(select(FactoryRun).where(FactoryRun.retry_of_id == run_id)).one()
+        retry_id = retry.id
+        effect = side_effects.begin(
+            db_session, run, task_key=0, connector="gh", tool="write", arguments={}
+        ).effect
+        effect.status = status
+        unrelated = FactoryRun(factory_id=run.factory_id, status="failed", context={})
+        db_session.add(unrelated)
+        db_session.flush()
+        side_effects.begin(
+            db_session, unrelated, task_key=0, connector="gh", tool="write", arguments={}
+        )
+        db_session.commit()
+        db_session.remove()
+    release_due_retries()
+    assert work_once(app)
+    retry = _run(app, retry_id)
+    if status in ("pending", "failed"):
+        assert retry.status == "failed" and retry.end_reason == "reconcile"
+        assert "does not know" in retry.error
+        assert len(calls) == 1
+        with app.app_context():
+            assert (
+                db_session.scalar(
+                    select(func.count())
+                    .select_from(FactoryRun)
+                    .where(FactoryRun.retry_of_id == retry_id)
+                )
+                == 0
+            )
+            db_session.remove()
+    else:
+        assert retry.status == "passed" and len(calls) > 1
 
 
 # --- YM-02-04: cancellation and budgets -----------------------------------------------
