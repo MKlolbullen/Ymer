@@ -319,8 +319,25 @@ class OpenAICompatibleProvider:
         if data.get("status") == "incomplete" and request.schema is not None:
             raise AiError("The answer was too long and got cut off. Try with less text.")
         if data.get("status") == "failed":
-            raise AiError("The AI provider could not finish the answer.")
+            raise response_failure(data)
         return text
+
+
+# Why a Responses API answer can come back "failed" although the request was fine: the
+# provider's own fault, or its rate limit. Both arrive on a 200 answer, in ``error.code``.
+RESPONSES_RETRY_CODES = frozenset({"server_error", "rate_limit_exceeded"})
+
+
+def response_failure(data: dict) -> AiError:
+    """The error to raise for a Responses API answer with status ``failed``: worth another
+    try when the provider says the failure was its own, like the same thing said with an
+    HTTP status."""
+    error = data.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    log.warning("Responses API answer failed: %.60r", code)
+    if isinstance(code, str) and code in RESPONSES_RETRY_CODES:
+        return AiTransient("The AI provider could not finish the answer. Try again shortly.")
+    return AiError("The AI provider could not finish the answer.")
 
 
 def response_text(data: Any) -> tuple[str, bool]:

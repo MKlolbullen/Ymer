@@ -35,6 +35,7 @@ from ymer.app import settings_for
 from ymer.db import SessionLocal, db_session
 from ymer.factory.agent import (
     TOOLS,
+    AnthropicAgent,
     ChatCompletionsAgent,
     ResponsesAgent,
     ToolResult,
@@ -517,6 +518,30 @@ def test_the_responses_driver_handles_cut_off_refused_and_failed_answers():
         ResponsesAgent(Scripted({"status": "completed"}), system="s", context="c", first="f").step()
 
 
+@pytest.mark.parametrize(
+    ("error", "retried"),
+    [
+        ({"code": "server_error", "message": "x"}, True),
+        ({"code": "rate_limit_exceeded", "message": "x"}, True),
+        ({"code": "invalid_prompt", "message": "x"}, False),
+        ({"code": ["server_error"]}, False),  # not a code at all
+        (None, False),
+    ],
+)
+def test_a_failed_responses_answer_is_retried_when_the_fault_is_the_providers(error, retried):
+    # The Responses API reports its own failures and its rate limit on a 200 answer too.
+    answer = {**_answer(status="failed"), "error": error}
+    with pytest.raises(AiError, match="could not finish") as failed:
+        ResponsesAgent(Scripted(answer), system="s", context="c", first="f").step()
+    assert isinstance(failed.value, AiTransient) is retried
+    assert _classify(failed.value)[1] is (RetryClass.PROVIDER if retried else None)
+    # What the failed call used goes to the ledger with it.
+    assert failed.value.usage == Usage(input=200, output=50, cache_read=800)
+    with pytest.raises(AiError, match="could not finish") as failed:
+        Scripted(answer).complete(ChatRequest(task="t", system="s", messages=[]))
+    assert isinstance(failed.value, AiTransient) is retried
+
+
 @pytest.mark.parametrize("lost", [DROP, CUT], ids=["before the answer", "mid-answer"])
 def test_a_lost_connection_is_worth_another_try_on_both_openai_drivers(server, monkeypatch, lost):
     monkeypatch.setattr("ymer.ai.providers.time.sleep", lambda seconds: None)
@@ -552,6 +577,72 @@ def test_an_answer_that_is_not_text_is_an_answer_ymer_could_not_read(server):
     with pytest.raises(AiError, match="could not read") as failed:
         chat.complete(ChatRequest(task="t", system="s", messages=[]))
     assert not isinstance(failed.value, AiTransient)
+
+
+class _ClaudeStream:
+    def __init__(self, message):
+        self.message = message
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get_final_message(self):
+        return self.message
+
+
+def test_a_refusal_carries_what_it_used_on_every_driver():
+    # The ledger settles a refused call with this (metered_step), instead of releasing it.
+    claude = SimpleNamespace(
+        model="claude-x",
+        effort=None,
+        fallbacks=False,
+        _anthropic=SimpleNamespace(APIStatusError=KeyError, APIConnectionError=OSError),
+        client=SimpleNamespace(
+            beta=SimpleNamespace(
+                messages=SimpleNamespace(
+                    stream=lambda **kw: _ClaudeStream(
+                        SimpleNamespace(
+                            stop_reason="refusal",
+                            content=[],
+                            usage=SimpleNamespace(
+                                input_tokens=300,
+                                output_tokens=20,
+                                cache_creation_input_tokens=40,
+                                cache_read_input_tokens=500,
+                            ),
+                        )
+                    )
+                )
+            )
+        ),
+    )
+    chat = OpenAICompatibleProvider(model="m", base_url="http://h", api_key=None, timeout=5)
+    chat.chat = lambda body, max_tokens, retries=0: {
+        "choices": [{"message": {"refusal": "no"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 800,
+            "prompt_tokens_details": {"cached_tokens": 500},
+            "completion_tokens": 20,
+        },
+    }
+    spec = {"system": "s", "context": "c", "first": "f"}
+    for agent, used in (
+        (
+            AnthropicAgent(claude, **spec),
+            Usage(input=300, output=20, cache_write=40, cache_read=500),
+        ),
+        (ChatCompletionsAgent(chat, **spec), Usage(input=300, output=20, cache_read=500)),
+        (
+            ResponsesAgent(Scripted(_answer(refusal=True)), **spec),
+            Usage(input=200, output=50, cache_read=800),
+        ),
+    ):
+        with pytest.raises(AiRefused) as refused:
+            agent.step()
+        assert refused.value.usage == used, type(agent).__name__
 
 
 def test_planning_answers_use_the_responses_api_too(monkeypatch):
@@ -750,6 +841,41 @@ def test_a_codex_build_that_loses_its_connection_waits_and_is_retried(
     rows = db_session.query(AiUsage).filter(AiUsage.run_id == uuid.UUID(run["id"])).all()
     assert [r.state for r in rows] == [UsageState.RELEASED.value]
     assert run["tokens"] == 0 and run["usage"]["reserved_open"] == 0
+
+
+@pytest.mark.db
+def test_a_failed_or_refused_call_that_said_what_it_used_is_in_the_ledger(
+    app, client, team, catalog, server
+):
+    used = {"input_tokens": 400, "output_tokens": 30}
+    settings_for(app).factory_retry_base_seconds = 600  # the retry waits; it is not run here
+    _planned(client, team)
+    server.instead = [
+        {"status": "failed", "error": {"code": "server_error"}, "output": [], "usage": used}
+    ]
+    failed = _build(app, client, team, {"build": "codex"})["run"]
+    assert (failed["status"], failed["end_reason"]) == ("failed", "provider")
+    assert "tried again automatically" in failed["error"]
+    assert [r.status for r in _retries(failed)] == ["retry_wait"]
+
+    other = _another_factory(client, team)
+    _planned(client, other)
+    refusal = {"type": "message", "content": [{"type": "refusal", "refusal": "No."}]}
+    server.instead = [{"status": "completed", "output": [refusal], "usage": used}]
+    refused = _build(app, client, other, {"build": "codex"})["run"]
+    assert (refused["status"], refused["end_reason"]) == ("failed", "provider")
+    assert refused["error"] == "The model declined to continue this build."
+    assert _retries(refused) == []
+
+    for run in (failed, refused):
+        assert run["tokens"] == 430  # counted against the budgets
+        usage = run["usage"]
+        assert (usage["calls"], usage["input_tokens"], usage["output_tokens"]) == (1, 400, 30)
+        assert usage["tokens"] == 430 and usage["reserved_open"] == 0
+        rows = db_session.query(AiUsage).filter(AiUsage.run_id == uuid.UUID(run["id"])).all()
+        assert [r.state for r in rows] == [UsageState.SETTLED.value]
+    budget = client.get(f"{team.base}/factory-budget", headers=team.viewer.headers).get_json()
+    assert budget["budget"]["used"] == 860 and budget["budget"]["reserved"] == 0
 
 
 # --- reservations under real concurrency ----------------------------------------------------
