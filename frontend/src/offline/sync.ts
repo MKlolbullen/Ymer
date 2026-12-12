@@ -19,7 +19,7 @@ import * as Y from "yjs";
 
 import { collabUrl, DENIED, openPages, tokenSource } from "@/editor/collab";
 
-import { clearPending, docName, pendingPages } from "./store";
+import { clearPending, docName, pendingMark, pendingPages } from "./store";
 
 const TIMEOUT_MS = 20_000;
 
@@ -86,10 +86,13 @@ export function syncPendingPages(userId: string): Promise<void> {
   running ??= (async () => {
     for (const pageId of pendingPages(userId)) {
       if (openPages.has(pageId) || !navigator.onLine) continue;
+      const mark = pendingMark(userId, pageId);
       const result = await syncPage(userId, pageId);
       // On "denied" the local copy stays (access may come back), but there is no point
-      // retrying it on every start.
-      if (result !== "timeout" && result !== "unavailable") clearPending(userId, pageId);
+      // retrying it on every start. A page marked again meanwhile (opened, edited and
+      // closed before its own connection was let in) has edits the copy synced here
+      // was loaded without, so it stays.
+      if (result !== "timeout" && result !== "unavailable" && pendingMark(userId, pageId) === mark) clearPending(userId, pageId);
     }
   })().finally(() => {
     running = null;

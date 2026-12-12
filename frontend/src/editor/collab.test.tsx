@@ -407,3 +407,34 @@ test("pending pages are tried when the app comes back to the front", async () =>
   visibility.mockRestore();
   hook.unmount();
 });
+
+test("an edit made while a background sync of the page is under way keeps the page pending", async () => {
+  // The background run loads the page's local copy and connects for it.
+  markPending("u1", "p1");
+  const run = syncPendingPages("u1");
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  const background = latest();
+
+  // Before the server has answered it, the user opens the page, types while the page is
+  // still connecting, and closes it again: that edit is only in this device's copy.
+  const { hook, provider } = open();
+  act(() => hook.result.current.session!.doc.getText("t").insert(0, "late edit"));
+  provider.hasUnsyncedChanges = true;
+  hook.unmount();
+
+  // The background run then finishes with the copy it loaded, which lacks the edit.
+  background.isSynced = true;
+  background.config.onUnsyncedChanges?.({ number: 0 });
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  await run;
+  expect(pendingPages("u1")).toEqual(["p1"]);
+
+  // The next run loads the copy with the edit in it and pushes that.
+  const again = syncPendingPages("u1");
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  latest().isSynced = true;
+  latest().config.onUnsyncedChanges?.({ number: 0 });
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  await again;
+  expect(pendingPages("u1")).toEqual([]);
+});

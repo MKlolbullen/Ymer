@@ -97,8 +97,18 @@ export function markKnown(userId: string, pageId: string): void {
   update(userId, (l) => ({ ...l, known: add(l.known, pageId) }));
 }
 
+/** How often each page was marked pending in this tab, so a sync can tell it missed an edit. */
+const marks = new Map<string, number>();
+
 export function markPending(userId: string, pageId: string): void {
+  const key = docName(userId, pageId);
+  marks.set(key, (marks.get(key) ?? 0) + 1);
   update(userId, (l) => ({ ...l, known: add(l.known, pageId), pending: add(l.pending, pageId) }));
+}
+
+/** Changes whenever the page is marked pending again. */
+export function pendingMark(userId: string, pageId: string): number {
+  return marks.get(docName(userId, pageId)) ?? 0;
 }
 
 export function clearPending(userId: string, pageId: string): void {
