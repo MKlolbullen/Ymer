@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "@/lib/api";
-import { IN_APP } from "@/lib/app";
+import { useShareOrigin } from "@/lib/shareOrigin";
 import { useOnline } from "@/offline/connectivity";
 import type { Page } from "@/lib/types";
 
@@ -9,19 +9,8 @@ type Share = { token: string; title: string; content: string };
 export function PublicShare({ page }: { page: Page }) {
   const qc = useQueryClient();
   const online = useOnline();
-  const [origin, setOrigin] = useState(IN_APP ? "" : window.location.origin);
+  const origin = useShareOrigin();
   const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!IN_APP) return;
-    let active = true;
-    fetch("/__ymer/server", { cache: "no-store" }).then((res) => {
-      if (!res.ok) throw new Error("Server address unavailable");
-      return res.json() as Promise<{ server: string | null }>;
-    }).then(({ server }) => {
-      if (active && server) setOrigin(new URL(server).origin);
-    }).catch(() => { if (active) setOrigin(""); });
-    return () => { active = false; };
-  }, []);
   const key = ["public-share", page.workspace_id, page.id];
   const path = "/workspaces/" + page.workspace_id + "/pages/" + page.id + "/public-share";
   const share = useQuery({ queryKey: key, queryFn: () => api<{ share: Share | null }>(path), staleTime: 0, enabled: online });

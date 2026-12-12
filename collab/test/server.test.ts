@@ -75,6 +75,11 @@ before(async () => {
     collabSecret: SECRET,
     debounce: 50,
     maxDebounce: 200,
+    saveRetry: 1000,
+    saveRetryMax: 30000,
+    reauthInterval: 60000,
+    reauthTimeout: 20000,
+    shutdownGrace: 8000,
     quiet: true,
     version: "test",
   });

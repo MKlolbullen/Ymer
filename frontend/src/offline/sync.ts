@@ -6,20 +6,33 @@
  * what the server lacks), and once the server has confirmed everything the page is
  * taken off the list. Runs one page at a time, on start-up and whenever the browser
  * comes back online.
+ *
+ * A page also leaves the list when the server refuses it (the user lost access). It
+ * stays on it when access could not be checked (the API was down, or the token could
+ * not be fetched) and when the collab service says it cannot save the page right now:
+ * it has the edits then, but only in memory, so this device keeps offering them.
  */
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import { useEffect } from "react";
 import { IndexeddbPersistence } from "y-indexeddb";
 import * as Y from "yjs";
 
-import { collabToken } from "@/lib/api";
-import { collabUrl, openPages } from "@/editor/collab";
+import { collabUrl, DENIED, openPages, tokenSource } from "@/editor/collab";
 
 import { clearPending, docName, pendingPages } from "./store";
 
 const TIMEOUT_MS = 20_000;
 
-export type SyncResult = "synced" | "read-only" | "denied" | "timeout";
+/** The type of a message the collab service sent to everyone on the page, if it has one. */
+function noticeType(payload: string): unknown {
+  try {
+    return (JSON.parse(payload) as { type?: unknown }).type;
+  } catch {
+    return undefined;
+  }
+}
+
+export type SyncResult = "synced" | "read-only" | "denied" | "unavailable" | "timeout";
 
 /** Sync one page's local copy with the server, then disconnect. */
 export async function syncPage(userId: string, pageId: string): Promise<SyncResult> {
@@ -27,6 +40,7 @@ export async function syncPage(userId: string, pageId: string): Promise<SyncResu
   const persistence = new IndexeddbPersistence(docName(userId, pageId), doc);
   await persistence.whenSynced;
   let provider: HocuspocusProvider | null = null;
+  const token = tokenSource();
   try {
     return await new Promise<SyncResult>((resolve) => {
       const timer = setTimeout(() => resolve("timeout"), TIMEOUT_MS);
@@ -34,18 +48,27 @@ export async function syncPage(userId: string, pageId: string): Promise<SyncResu
         clearTimeout(timer);
         resolve(result);
       };
+      // The service tells a newcomer when the page's last save failed ("save-failed").
+      let unsaved = false;
       provider = new HocuspocusProvider({
         url: collabUrl(),
         name: pageId,
         document: doc,
-        token: collabToken,
+        token: token.get,
         onAuthenticated: ({ scope }) => {
           if (scope === "readonly") finish("read-only");
         },
-        onAuthenticationFailed: () => finish("denied"),
+        onAuthenticationFailed: ({ reason }) => finish(!token.failed && reason === DENIED ? "denied" : "unavailable"),
+        onStateless: ({ payload }) => {
+          const type = noticeType(payload);
+          if (type === "save-failed") unsaved = true;
+          else if (type === "save-recovered") unsaved = false;
+        },
         onUnsyncedChanges: ({ number }) => {
-          // Give the server a moment to answer our reply to its own sync step.
-          if (number === 0 && provider?.isSynced) setTimeout(() => finish("synced"), 300);
+          // Give the server a moment to answer our reply to its own sync step. The sync
+          // is finished either way, so the service has the edits and saves them when it
+          // can; "synced" is only for edits it has no trouble storing.
+          if (number === 0 && provider?.isSynced) setTimeout(() => finish(unsaved ? "unavailable" : "synced"), 300);
         },
       });
     });
@@ -66,7 +89,7 @@ export function syncPendingPages(userId: string): Promise<void> {
       const result = await syncPage(userId, pageId);
       // On "denied" the local copy stays (access may come back), but there is no point
       // retrying it on every start.
-      if (result !== "timeout") clearPending(userId, pageId);
+      if (result !== "timeout" && result !== "unavailable") clearPending(userId, pageId);
     }
   })().finally(() => {
     running = null;

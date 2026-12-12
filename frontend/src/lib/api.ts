@@ -136,13 +136,13 @@ async function reloadCsrfToken(): Promise<boolean> {
   return session !== null && getCsrfToken() !== before;
 }
 
-/** A two-minute token for the collab service, fetched on every (re)connect. */
+/**
+ * A two-minute token for the collab service, fetched on every (re)connect and whenever
+ * the service asks for a fresh one. Throws when the API cannot be reached: an empty token
+ * would be refused like a real "no access", and callers must tell the two apart.
+ */
 export async function collabToken(): Promise<string> {
-  try {
-    return (await api<{ token: string }>("/auth/collab-token", { method: "POST" })).token;
-  } catch {
-    return "";
-  }
+  return (await api<{ token: string }>("/auth/collab-token", { method: "POST" })).token;
 }
 
 /** Unauthenticated GET, kept for the health indicator. */

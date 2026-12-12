@@ -17,8 +17,11 @@ setup: ## Create .env, backend venv and install collab and frontend packages
 	cd $(COLLAB) && npm install
 	cd $(FRONTEND) && npm install
 
+# The bucket job runs once and exits. `up --wait` fails as soon as a container exits,
+# also with status 0, so it is run on its own after the services are healthy.
 infra-up: ## Start Postgres, Redis and MinIO
-	docker compose up -d --wait
+	docker compose up -d --wait postgres redis minio
+	docker compose run --rm --no-deps minio-init
 
 infra-down: ## Stop the services (data volumes are kept)
 	docker compose down

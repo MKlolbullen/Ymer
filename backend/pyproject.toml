@@ -41,6 +41,11 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+# First in this table: an older uv then says which version it needs instead of failing
+# on the build constraints below, whose format it cannot read. 0.12.16 is the first uv
+# that reads them. Keep this at what the project needs and not at the newer version CI
+# pins: uv refuses to run at all below it, and Dependabot brings its own, older uv.
+required-version = ">=0.12.16"
 build-constraint-dependencies = [
   { requirement = "setuptools==84.2.1", hashes = ["sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"] },
 ]
