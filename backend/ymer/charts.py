@@ -20,10 +20,12 @@ Rows with no value go into a "No value" group (key ``None``), shown last unless 
 config hides it.
 """
 
+import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
+from fractions import Fraction
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -291,8 +293,13 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
                 return sum(parts)
             except OverflowError:
                 # Whole numbers that add up to more than the largest fraction, and then
-                # a fraction. Added up as fractions, the total is infinity.
-                return sum(map(float, parts))
+                # a fraction. Added up exactly, later series can bring the total back
+                # into range; only a total that is still too large sorts as infinity.
+                exact = sum(map(Fraction, parts))
+                try:
+                    return float(exact)
+                except OverflowError:
+                    return math.inf if exact > 0 else -math.inf
 
         x_list.sort(key=total, reverse=config.sort == "value_desc")
     x_list = x_list[: config.limit]

@@ -332,6 +332,37 @@ def test_chart_of_many_rows_takes_as_long_as_reading_them():
     assert len(data["series"]) == 8_000
 
 
+def test_chart_sorted_by_value_adds_up_totals_past_the_largest_number_exactly():
+    # Totals are sent whole when they are whole, and two numbers near the largest add
+    # up to a whole number past it. Then adding a fraction failed, and the fallback
+    # added the series up as fractions: infinity from the second series on, so a group
+    # whose later series bring the total back down sorted as the largest of all.
+    huge = int(1.5e308)
+    amount = DatabaseProperty(id=uuid.uuid4(), name="Amount", type=PropertyType.NUMBER, config={})
+    group = DatabaseProperty(id=uuid.uuid4(), name="Group", type=PropertyType.TEXT, config={})
+    part = DatabaseProperty(id=uuid.uuid4(), name="Part", type=PropertyType.TEXT, config={})
+    cells = {
+        "cancels": [huge, huge, 0.5, -huge, -huge],  # adds up to 0.5
+        "small": [3],
+        "large": [huge],
+        "too large": [huge, huge, 0.5],  # still past the largest number
+        "too small": [-huge, -huge, 0.5],
+    }
+    rows = [
+        LoadedRow(
+            row=None,
+            values={str(amount.id): v, str(group.id): g, str(part.id): f"s{i}"},
+        )
+        for g, values in cells.items()
+        for i, v in enumerate(values)
+    ]
+    config = ChartConfig(
+        x=group.id, split_by=part.id, aggregate="sum", measure=amount.id, sort="value_desc"
+    )
+    data = chart_data([amount, group, part], rows, config)
+    assert data["labels"] == ["too large", "large", "small", "cancels", "too small"]
+
+
 def test_chart_applies_a_views_filters(client, sales):
     view = client.post(
         f"{sales.url}/views",
