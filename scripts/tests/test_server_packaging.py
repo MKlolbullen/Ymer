@@ -267,29 +267,27 @@ class YmerctlTests(unittest.TestCase):
         result = self.ymerctl("start", STUB_STATES="ai-worker running 2,factory-worker running 7")
         self.assertIn("Ymer is running at", result.stdout)
 
-    def test_switched_off_workers_are_neither_started_nor_expected(self):
-        # With these settings the workers leave at once by design ("Builds are off").
+    def test_workers_run_also_with_their_feature_switched_off(self):
+        # The workers stay up and idle then, and the Factory worker still deploys, serves
+        # previews and sends queued email: leaving one out stops those for good, and its
+        # missing heartbeat raises YmerWorkerStalled.
         self.set("YMER_FACTORY_SANDBOX=off", "YMER_AI_EMBEDDING_PROVIDER=off")
-        result = self.ymerctl("start", STUB_STATES="")
+        result = self.ymerctl("start", STUB_STATES=WORKERS_UP)
         calls = self.calls()
         self.assertIn("Ymer is running at", result.stdout)
-        self.assertIn("rm -sf ai-worker", calls)
-        self.assertIn("rm -sf factory-worker", calls)
-        ups = [line for line in calls.splitlines() if " up -d" in line]
-        # Only the `up` for web: one without service names would start every service.
-        self.assertEqual(len(ups), 1, ups)
-        self.assertTrue(ups[0].endswith(" web"), ups)
-        check = self.ymerctl("check", check=False, STUB_RUNNING="web api collab",
-                             STUB_STATES="web running 0,api running 0,collab running 0")
-        self.assertIn("ok    all Ymer services are running", check.stdout)
-
-        # One switched off, the other still runs.
-        self.set("YMER_AI_EMBEDDING_PROVIDER=fake")
-        result = self.ymerctl("start", check=False, STUB_STATES="")
-        calls = self.calls()
-        self.assertEqual(result.returncode, 3)
-        self.assertIn("did not stay up: ai-worker ", result.stderr)
-        self.assertRegex(calls, r"(?m) up -d ai-worker$")
+        self.assertRegex(calls, r"(?m) up -d ai-worker factory-worker$")
+        self.assertNotRegex(calls, r" rm .*worker")
+        # A worker that is not there is reported, whatever the settings say.
+        for missing in ("ai-worker", "factory-worker"):
+            with self.subTest(missing=missing):
+                up = WORKERS_UP.replace(f"{missing} running", f"{missing} exited")
+                result = self.ymerctl("start", check=False, STUB_STATES=up)
+                self.assertEqual(result.returncode, 3)
+                self.assertIn(f"did not stay up: {missing} ", result.stderr)
+                check = self.ymerctl(
+                    "check", check=False, STUB_RUNNING="web api collab",
+                    STUB_STATES=f"web running 0,api running 0,collab running 0,{up}")
+                self.assertRegex(check.stdout, rf"FAIL  not running, or restarting in a loop: {missing}\n")
 
     def test_check_reports_a_restart_loop(self):
         up = "web running 0,api running 0,collab running 0,ai-worker running 0"
