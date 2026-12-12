@@ -57,10 +57,17 @@ mod desktop {
         url.origin().ascii_serialization()
     }
 
-    /// The launcher's error names the command it ran, with the whole link in it.
+    /// When a launcher ran and failed, the error names the command it ran, with the
+    /// whole link in it. The link is written there as Rust prints a command, with
+    /// some characters escaped, so it cannot be found in that text and cut out.
+    /// Only the system's own words ("No such file or directory" when no launcher
+    /// is installed) are repeated.
     fn failure_for_log(url: &Url, error: &std::io::Error) -> String {
-        let error = error.to_string().replace(url.as_str(), "(the link)");
-        format!("Could not open a link to {} in the browser: {error}", for_log(url))
+        let why = match error.raw_os_error() {
+            Some(_) => error.to_string(),
+            None => "the launcher failed".to_string(),
+        };
+        format!("Could not open a link to {} in the browser: {why}", for_log(url))
     }
 
     /// One link a second. Not every web view wants a click before window.open
@@ -302,18 +309,39 @@ mod desktop {
             assert_eq!(for_log(&share), "https://ymer.example.com");
         }
 
-        /// The error text is what the `open` crate builds when a launcher fails.
-        #[test]
-        fn a_logged_failure_does_not_repeat_the_link() {
-            let url = Url::parse(SIGNED).unwrap();
+        /// What the `open` crate reports when a launcher ran and failed: the command
+        /// as Rust prints it, link included.
+        fn launcher_failed(url: &Url) -> std::io::Error {
             let mut launcher = std::process::Command::new("xdg-open");
             launcher.arg(url.as_str());
-            let error = std::io::Error::other(format!("Launcher {launcher:?} failed with ExitStatus(unix_wait_status(768))"));
-            assert!(error.to_string().contains("X-Amz-Signature"));
-            let line = failure_for_log(&url, &error);
-            assert!(line.starts_with("Could not open a link to http://ymer.lan:8080 in the browser: Launcher "), "{line}");
-            assert!(line.ends_with("\"(the link)\" failed with ExitStatus(unix_wait_status(768))"), "{line}");
-            assert!(!line.contains("report.pdf") && !line.contains("X-Amz"), "{line}");
+            std::io::Error::other(format!("Launcher {launcher:?} failed with ExitStatus(unix_wait_status(768))"))
+        }
+
+        #[test]
+        fn a_logged_failure_does_not_repeat_the_link() {
+            for link in [
+                SIGNED,
+                // Printed as part of a command a backslash is doubled, so the text
+                // no longer holds the link as it is and a search for it finds nothing.
+                "http://ymer.lan:8080/public/share-token-123?next=a\\b&X-Amz-Signature=5ec2e7",
+            ] {
+                let url = Url::parse(link).unwrap();
+                let error = launcher_failed(&url);
+                assert!(error.to_string().contains("X-Amz-Signature"));
+                let line = failure_for_log(&url, &error);
+                assert_eq!(line, "Could not open a link to http://ymer.lan:8080 in the browser: the launcher failed");
+            }
+        }
+
+        /// "No launcher installed" is worth reading and has no link in it.
+        #[test]
+        fn a_logged_failure_keeps_the_systems_own_words() {
+            let url = Url::parse(SIGNED).unwrap();
+            let line = failure_for_log(&url, &std::io::Error::from_raw_os_error(2));
+            assert_eq!(
+                line,
+                "Could not open a link to http://ymer.lan:8080 in the browser: No such file or directory (os error 2)"
+            );
         }
     }
 }
