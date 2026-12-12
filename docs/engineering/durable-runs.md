@@ -31,9 +31,9 @@ is the first moment of `running`, succeeded is `passed`, canceled is `stopped`;
 `waiting_approval` belongs to releases, which already have their own gate.
 
 **Retries with backoff (YM-02-03).** Three kinds of failure are worth trying again: a
-worker that stopped responding (lease ran out), a provider outage (rate limits,
-timeouts, 5xx: `AiTransient`) and a sandbox failure. For these the run ends `failed` and a
-new attempt is created in `retry_wait` with `retry_at` = now + backoff
+worker that stopped responding (lease ran out), a provider outage (rate limits, timeouts,
+lost connections, 5xx: `AiTransient`) and a sandbox failure. For these the run ends
+`failed` and a new attempt is created in `retry_wait` with `retry_at` = now + backoff
 (`YMER_FACTORY_RETRY_BASE_SECONDS` doubling per attempt, capped at
 `YMER_FACTORY_RETRY_MAX_SECONDS`), at most `YMER_FACTORY_RUN_RETRIES` in a row. Workers
 claim a waiting retry only once it is due. Permanent errors (a bad key, a refused

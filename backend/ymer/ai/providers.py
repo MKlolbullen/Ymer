@@ -13,6 +13,7 @@ without touching the features that use it.
   its screenshots work without any key. The UI labels their output as a demo.
 """
 
+import http.client
 import json
 import logging
 import time
@@ -215,12 +216,15 @@ def _post_json(url: str, body: dict, api_key: str | None, timeout: float, retrie
                 raise AiTransient("The AI provider is rate limiting requests.") from exc
             error = AiTransient if exc.code in RETRY_STATUS else AiError
             raise error(f"The AI provider answered with an error ({exc.code}).") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # Not reached, or reached and then lost: a connection that is reset or closed
+            # before the whole answer arrived is not a URLError, and a long answer (a
+            # build step) is where that happens. All of it is worth another try.
             if attempt < retries:
                 time.sleep(min(2**attempt, 8))
                 continue
             raise AiTransient("Could not reach the AI provider.") from exc
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:  # not JSON, or not text at all
             raise AiError("The AI provider sent an answer Ymer could not read.") from exc
     raise AssertionError("unreachable")
 

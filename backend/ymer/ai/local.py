@@ -5,6 +5,7 @@ HTTP redirects or environment proxy. Probes send synthetic data, never page cont
 """
 
 import hashlib
+import http.client
 import json
 import math
 import time
@@ -72,8 +73,13 @@ def request_json(
     try:
         with opener.open(req, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE + 1)
+            # What the server announced and did not send (None when it gave no length).
+            missing = getattr(response, "length", None)
         if len(raw) > MAX_RESPONSE:
             raise AiError("Local model response exceeded the size limit.")
+        if missing:
+            # The connection ended in the middle of the answer: lost, not a bad answer.
+            raise AiTransient("Local model endpoint closed the connection mid-answer.")
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise AiError("Local model returned an invalid response.")
@@ -83,7 +89,7 @@ def request_json(
         # build that ends on AiTransient waits and is retried.
         error = AiTransient if exc.code in RETRY_STATUS else AiError
         raise error(f"Local model endpoint returned HTTP {exc.code}.") from exc
-    except (OSError, TimeoutError, urllib.error.URLError) as exc:
+    except (OSError, http.client.HTTPException) as exc:  # not reached, or lost mid-answer
         raise AiTransient(
             "Local model endpoint is unreachable. Check the inference server."
         ) from exc
