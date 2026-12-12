@@ -286,7 +286,13 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
                 found[x_key].append(rank[s_key])
 
         def total(g: _Group) -> float:
-            return sum(value(g.key, series_list[i].key) or 0 for i in sorted(found[g.key]))
+            parts = [value(g.key, series_list[i].key) or 0 for i in sorted(found[g.key])]
+            try:
+                return sum(parts)
+            except OverflowError:
+                # Whole numbers that add up to more than the largest fraction, and then
+                # a fraction. Added up as fractions, the total is infinity.
+                return sum(map(float, parts))
 
         x_list.sort(key=total, reverse=config.sort == "value_desc")
     x_list = x_list[: config.limit]

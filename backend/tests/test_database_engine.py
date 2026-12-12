@@ -952,6 +952,18 @@ def test_a_rollup_or_chart_too_large_for_a_number_is_empty(client, team, project
         assert resp.status_code == 200
         assert strict_json(resp)["chart"]["series"][0]["data"] == [None]
 
+    # Sorting the groups by value adds up their series. Two numbers that large are
+    # whole numbers when they are sent, and adding a fraction to their sum failed.
+    patch_row(client, team, team.tasks, p.t2["id"], {p.points: 0.5})
+    patch_row(client, team, team.tasks, p.t3["id"], {p.points: huge})
+    by_value = chart | {"aggregate": "max", "split_by": p.t_title, "sort": "value_desc"}
+    resp = client.post(
+        db_url(team, team.tasks, "/chart"), json={"config": by_value}, headers=team.viewer.headers
+    )
+    assert resp.status_code == 200
+    series = {s["name"]: float(s["data"][0]) for s in strict_json(resp)["chart"]["series"]}
+    assert series == {"one": huge, "three": huge, "two": 0.5}
+
 
 def test_a_chart_groups_by_a_formula_that_is_a_list_in_some_rows_only(client, team, projects):
     # The groups of a list were put in order as (0, text) and those of one value as
