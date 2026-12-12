@@ -404,3 +404,30 @@ def test_a_task_update_is_refused_when_its_target_is_gone(app, client, team):
     resp = _decide(client, team, asked["request_id"])
     assert resp.status_code == 409 and "Detail" in resp.get_json()["message"]
     assert db_session.get(McpRequest, uuid.UUID(asked["request_id"])).status == "pending"
+
+
+def test_task_requests_follow_the_tasks_database_permissions(app, client, team):
+    from ymer.models import PagePermission, Role
+
+    _build(app, client, team)
+    writer = _writer(client, team)
+    task = _tasks(team)[0]
+    asked = _ok(
+        _call(
+            client,
+            writer,
+            "propose_task_update",
+            project_id=str(_fid(team)),
+            task_id=task["row_id"],
+            status="Done",
+            idempotency_key="perm-0001",
+        )
+    )
+    project = db_session.get(FactoryProject, _fid(team))
+    # A nearer grant makes the editor a viewer of the Tasks database only.
+    db_session.add(
+        PagePermission(page_id=project.tasks_page_id, user_id=team.editor.user.id, role=Role.VIEWER)
+    )
+    db_session.commit()
+    assert _decide(client, team, asked["request_id"]).status_code == 403
+    assert _decide(client, team, asked["request_id"], decision="reject").status_code == 200

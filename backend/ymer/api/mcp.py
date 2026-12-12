@@ -244,8 +244,15 @@ def _person(user_id: uuid.UUID | None) -> dict | None:
 
 def _visible(scope, row: McpRequest, minimum: Role = Role.VIEWER):
     """The request's project page when the person may see it with ``minimum``; else 404
-    (or 403 when they see it but may not change it)."""
+    (or 403 when they see it but may not change it). A task update shows a task's title
+    and detail, so it also needs read access to the Tasks database itself, which a nearer
+    page grant can take away from someone who sees the project."""
     page = scope.get_page(row.factory_id, minimum)
+    if row.kind == "task_update":
+        project = db_session.get(FactoryProject, row.factory_id)
+        if project is None or project.tasks_page_id is None:
+            raise NotFound()
+        scope.get_page(project.tasks_page_id)
     return page
 
 
@@ -304,7 +311,7 @@ def decide_request(workspace_id: uuid.UUID, request_id: uuid.UUID):
         raise NotFound("Request not found.")
     try:
         page = _visible(scope, row)
-    except NotFound as exc:
+    except (NotFound, Forbidden) as exc:
         raise NotFound("Request not found.") from exc
     # Applying changes the project, so it takes the editor role, as in the UI.
     _visible(scope, row, Role.EDITOR)
