@@ -73,6 +73,44 @@ newest_deb_version() {
     | last // empty'
 }
 
+# True when stdin is a list, as GitHub's list of releases is. A request GitHub refuses is
+# answered with an object ({"message": ...}), and a proxy in between may answer with a page.
+is_release_list() {
+  jq -e 'type == "array"' >/dev/null 2>&1
+}
+
+# True when every file of the unpacked package is installed, unchanged.
+package_files_installed() {
+  local pkg=$1 root=${2:-} file
+  while IFS= read -r file; do
+    cmp -s "$pkg/$file" "$root/$file" || return 1
+  done < <(cd "$pkg" && find . -type f)
+  return 0
+}
+
+# Prints --reinstall when apt-get needs it to install this package. apt-get leaves a
+# package alone when its version is already installed, but what is installed can be another
+# build of that version: an earlier --build, or a source build when this is the release.
+# It would keep the old ymerctl, compose.yaml and alert rules, and the source build's mark.
+# Arguments: the .deb, the package unpacked, whether it replaces a source build (true or
+# false), and for tests the root the package is installed under.
+reinstall_option() {
+  local deb=$1 pkg=$2 leaves_source_build=$3 root=${4:-}
+  [ "$(dpkg-query -W -f '${Version}' ymer 2>/dev/null || true)" = "$(dpkg-deb -f "$deb" Version)" ] || return 0
+  if $leaves_source_build || ! package_files_installed "$pkg" "$root"; then echo --reinstall; fi
+}
+
+# When ymer.service last became active (0 while the package is not installed).
+ymer_started() {
+  systemctl show -p ActiveEnterTimestampMonotonic --value ymer.service 2>/dev/null || true
+}
+
+# True when Ymer was started since ymer_started gave $1, and is up. A package that is
+# installed or replaced starts Ymer itself; one that was already installed does not.
+package_started_ymer() {
+  [ "$(ymer_started)" != "$1" ] && systemctl is-active --quiet ymer.service
+}
+
 # True when the unpacked package's Caddy can start. Releases up to 1.0.3 passed Caddy empty
 # values for the names its Caddyfile gives a default, which made a site address "*." and
 # Caddy stop at once, so no HTTPS install with them ever worked.
@@ -289,6 +327,8 @@ else
   version=${version:-$RELEASE_VERSION}
   releases=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100") \
     || fail "Could not list Ymer's releases on GitHub (network or API rate limit). Try again later, or use --deb FILE or --build."
+  is_release_list <<<"$releases" \
+    || fail "GitHub did not answer with Ymer's list of releases$(jq -r '.message? // empty | " (\"" + . + "\")"' <<<"$releases" 2>/dev/null || true). Try again later, or use --deb FILE or --build."
   if [ -z "$version" ]; then
     version=$(newest_deb_version <<<"$releases" || true)
     [ -n "$version" ] || fail "No published release has a server .deb yet. Run with --build to build from source."
@@ -389,8 +429,14 @@ if [ -z "$(sed -n 's/^YMER_BACKUP_PASSPHRASE=//p' "$ENV_FILE")" ]; then
 fi
 
 say "Installing the Ymer server package"
+note "A new package starts Ymer; the first start downloads about 1.5 GB of images."
 # The package (re)starts Ymer with the settings above; without systemd it starts below.
-apt-get install -y -qq "$deb" >/dev/null
+leaves_source_build=false
+if [ -z "$src_tag" ] && [ -f /opt/ymer/SOURCE_BUILD ]; then leaves_source_build=true; fi
+started_before=""
+if $has_systemd; then started_before=$(ymer_started); fi
+# shellcheck disable=SC2046
+apt-get install -y -qq $(reinstall_option "$deb" "$work/pkg" "$leaves_source_build") "$deb" >/dev/null
 command -v ymerctl >/dev/null || fail "The package did not install ymerctl."
 
 if [ -n "$src_tag" ]; then
@@ -399,11 +445,17 @@ if [ -n "$src_tag" ]; then
   echo "$build_ref $src_tag" >/opt/ymer/SOURCE_BUILD
 fi
 
-say "Starting Ymer (the first start downloads about 1.5 GB of images)"
 if $has_systemd; then
-  systemctl restart ymer || fail "Ymer did not start. See: sudo journalctl -u ymer -e; sudo ymerctl status"
+  # A package that was installed or replaced has just started Ymer with these settings;
+  # a second start would only take Ymer down for another minute or two. Start it here
+  # when that did not happen (this package was already installed) or did not work.
+  if ! package_started_ymer "$started_before"; then
+    say "Starting Ymer"
+    systemctl restart ymer || fail "Ymer did not start. See: sudo journalctl -u ymer -e; sudo ymerctl status"
+  fi
   systemctl enable --now ymer-backup.timer >/dev/null 2>&1 || true
 else
+  say "Starting Ymer"
   # 3: Ymer is up but a side service is not; the readiness check below says which.
   rc=0
   ymerctl restart || rc=$?
@@ -443,6 +495,9 @@ cat <<DONE
 DONE
 if [ -n "$src_tag" ]; then
   note "Built from source ($build_ref): to update, run this installer with --build again (ymerctl update has no images to pull)."
+fi
+if $leaves_source_build; then
+  note "This replaced a build from source. If that build had the same version ($version), its images are still in use: sudo ymerctl update swaps them for the published ones."
 fi
 if $monitoring; then
   cat <<DONE

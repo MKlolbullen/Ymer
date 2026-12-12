@@ -99,6 +99,93 @@ class ReleaseChoiceTests(unittest.TestCase):
         self.assertEqual(newest_deb_version([release("v9", "ymer_9.0.0_all.deb", draft=True)]), "")
 
 
+    def test_an_answer_that_is_not_a_list_is_not_taken_for_no_releases(self):
+        # GitHub answers a refused request with an object, a proxy perhaps with a page;
+        # "no published release has a server package" would be the wrong thing to say.
+        def is_list(answer):
+            return subprocess.run(["bash", "-c", bash_function("is_release_list") + "is_release_list"],
+                                  input=answer, capture_output=True, text=True).returncode == 0
+        self.assertTrue(is_list("[]"))
+        self.assertTrue(is_list(json.dumps([release("v1.0.4", "ymer_1.0.4_all.deb")])))
+        self.assertFalse(is_list('{"message": "API rate limit exceeded"}'))
+        self.assertFalse(is_list("<html>Sign in to the network</html>"))
+        self.assertFalse(is_list(""))
+
+
+class InstallerPackageTests(unittest.TestCase):
+    """What install-ymer.sh passes to apt-get, with stand-ins for dpkg."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        for name, answer in (("dpkg-query", "$STUB_INSTALLED"), ("dpkg-deb", "$STUB_PACKAGE")):
+            tool = bin_dir / name
+            tool.write_text(f'#!/bin/sh\n[ -n "{answer}" ] || exit 1\nprintf %s "{answer}"\n')
+            tool.chmod(0o755)
+        self.path = f"{bin_dir}:{os.environ['PATH']}"
+        # The unpacked package, and the same files as an installed system.
+        self.pkg, self.root = self.tmp / "pkg", self.tmp / "root"
+        for tree in (self.pkg, self.root):
+            (tree / "opt/ymer/monitoring").mkdir(parents=True)
+            (tree / "opt/ymer/ymerctl").write_text("#!/bin/sh\n")
+            (tree / "opt/ymer/monitoring/alerts.yml").write_text("groups: []\n")
+        (self.root / "opt/ymer/SOURCE_BUILD").write_text("main 1.0.4-src.abc1234\n")
+
+    def option(self, installed, package="1.0.4", leaves_source_build="false"):
+        script = bash_function("package_files_installed") + bash_function("reinstall_option") + \
+            'set -euo pipefail\nreinstall_option ymer.deb "$1" "$2" "$3"'
+        result = subprocess.run(
+            ["bash", "-c", script, "-", str(self.pkg), leaves_source_build, str(self.root)],
+            env={"PATH": self.path, "STUB_INSTALLED": installed, "STUB_PACKAGE": package},
+            capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def test_the_same_version_with_other_files_is_reinstalled(self):
+        # apt-get does nothing for a version that is already installed, so a second
+        # --build of an unchanged VERSION kept the old ymerctl, compose.yaml and rules.
+        self.assertEqual(self.option("1.0.4"), "")
+        (self.root / "opt/ymer/monitoring/alerts.yml").write_text("groups: [] # older build\n")
+        self.assertEqual(self.option("1.0.4"), "--reinstall")
+        (self.root / "opt/ymer/monitoring/alerts.yml").unlink()
+        self.assertEqual(self.option("1.0.4"), "--reinstall")
+
+    def test_the_release_replaces_a_source_build_of_the_same_version(self):
+        # The same files, but the installed package is marked as built from source
+        # (`ymerctl update` refuses); only installing the package again clears that.
+        self.assertEqual(self.option("1.0.4", leaves_source_build="true"), "--reinstall")
+
+    def test_apt_is_left_alone_for_a_new_install_and_another_version(self):
+        (self.root / "opt/ymer/ymerctl").write_text("#!/bin/sh\n# older\n")
+        self.assertEqual(self.option(""), "")
+        self.assertEqual(self.option("1.0.3"), "")
+        self.assertEqual(self.option("1.0.3", leaves_source_build="true"), "")
+        # Debian writes a pre-release as 1.0.4~rc.1.
+        self.assertEqual(self.option("1.0.4~rc.1", package="1.0.4~rc.1"), "--reinstall")
+
+
+    def test_ymer_is_started_once(self):
+        # The package's postinst starts Ymer; the installer restarted it straight after,
+        # on every install and upgrade. It must still start Ymer when the package was
+        # left alone (settings changed) or its own start failed.
+        systemctl = self.tmp / "bin/systemctl"
+        systemctl.write_text('#!/bin/sh\ncase $1 in show) echo "$STUB_STARTED" ;; is-active) [ -n "${STUB_ACTIVE:-}" ] ;; esac\n')
+        systemctl.chmod(0o755)
+
+        def started_by_package(before, now, active="1"):
+            script = bash_function("ymer_started") + bash_function("package_started_ymer") + 'package_started_ymer "$1"'
+            return subprocess.run(
+                ["bash", "-c", script, "-", before], capture_output=True, text=True,
+                env={"PATH": self.path, "STUB_STARTED": now, "STUB_ACTIVE": active}).returncode == 0
+
+        self.assertTrue(started_by_package("0", "5000111"))        # a first install
+        self.assertTrue(started_by_package("5000111", "9000222"))  # an upgrade
+        self.assertFalse(started_by_package("5000111", "5000111"))  # the package was left alone
+        self.assertFalse(started_by_package("5000111", "9000222", active=""))  # its start failed
+        self.assertFalse(started_by_package("", ""))
+
+
 class BundleFiles(unittest.TestCase):
     def test_caddy_placeholders_get_a_real_default_from_compose(self):
         # Caddy applies {$VAR:default} only when VAR is unset; compose always sets the
