@@ -169,7 +169,11 @@ def _groups_of(
             return empty
         return [_Group(key=key, label=label, order=(0, key))]
     if isinstance(value, list):  # rollup "show original"
-        return [_Group(key=str(v), label=str(v), order=(0, str(v).lower())) for v in value] or empty
+        # Ordered as text is below: a formula can be a list in one row and a number or
+        # a text in the next, and the groups of both are sorted together.
+        return [
+            _Group(key=str(v), label=str(v), order=(0, 1, str(v).lower())) for v in value
+        ] or empty
     if isinstance(value, bool):
         value = "Yes" if value else "No"
     if isinstance(value, int | float):

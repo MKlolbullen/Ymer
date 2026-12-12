@@ -953,6 +953,26 @@ def test_a_rollup_or_chart_too_large_for_a_number_is_empty(client, team, project
         assert strict_json(resp)["chart"]["series"][0]["data"] == [None]
 
 
+def test_a_chart_groups_by_a_formula_that_is_a_list_in_some_rows_only(client, team, projects):
+    # The groups of a list were put in order as (0, text) and those of one value as
+    # (0, 0, number) or (0, 1, text): sorting a chart that had both compared a text
+    # with a number, a server error.
+    p = projects
+    mixed = formula(
+        client, team, p.projects, "Mixed", 'if(prop("Name") == "Alpha", prop("Tasks"), 5)'
+    )
+    values = by_title(client, team, p.projects, p.p_title)
+    assert (values["Alpha"][mixed], values["Beta"][mixed]) == (["one", "two"], 5)
+    resp = client.post(
+        db_url(team, p.projects, "/chart"),
+        json={"config": {"x": mixed}},
+        headers=team.viewer.headers,
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["chart"]["labels"] == ["5", "one", "two"]
+    assert resp.get_json()["chart"]["series"][0]["data"] == [1, 1, 1]
+
+
 def test_every_rollup_function_takes_any_mix_of_values():
     mixed = [{"start": "2026-01-01", "end": None}, "text", 3, 2.5, True, {"odd": [1]}, "Open"]
     for function in ROLLUP_FUNCTIONS:
