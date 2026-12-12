@@ -733,7 +733,7 @@ jobs:
         if: matrix.name == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb xdotool
       - name: Build
         working-directory: desktop
         shell: bash
@@ -745,6 +745,12 @@ jobs:
           npm ci
           npm run icons
           npx tauri build --ci ${{ matrix.args }}
+      # What the AppImage's start script changes in the environment, and what the
+      # browser must get instead. After the build, which makes the icons.
+      - name: Unit tests
+        if: matrix.name == 'Linux'
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib
       - name: Collect the installers
         shell: bash
         env:
@@ -792,6 +798,16 @@ jobs:
             for f in dist/*; do mv "$f" "dist/Ymer-Desktop-${f#*_}"; done
           fi
           ls -l dist
+      # The AppImage too: it starts the app with its own libraries first in the
+      # environment, and the browser must not inherit that.
+      - name: Links that open a new tab reach the browser
+        if: matrix.name == 'Linux'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          desktop/scripts/new-window-smoke.sh desktop/src-tauri/target/release/ymer-desktop
+          desktop/scripts/new-window-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.AppImage"
       # Each installer must really install and open its window, on a machine that
       # has only what the installer itself brings or asks for.
       - name: Install and start the Linux packages
@@ -871,6 +887,21 @@ jobs:
           # Apple Silicon refuses code without at least an ad-hoc signature.
           codesign --verify --deep --strict "$RUNNER_TEMP/Ymer.app"
           codesign -dv "$RUNNER_TEMP/Ymer.app" 2>&1 | grep -E 'Signature|Identifier|TeamIdentifier' || true
+          # Plain-http servers by name (http://ymer.lan:8080) need the App Transport
+          # Security exception from desktop/src-tauri/Info.macos.plist. Any of the
+          # narrower keys would make macOS ignore NSAllowsArbitraryLoads.
+          plist="$RUNNER_TEMP/Ymer.app/Contents/Info.plist"
+          ats="$(plutil -extract NSAppTransportSecurity.NSAllowsArbitraryLoads raw -o - "$plist" || true)"
+          if [[ "$ats" != true ]]; then
+            echo "::error::Info.plist lacks NSAppTransportSecurity.NSAllowsArbitraryLoads = true (got '$ats')."
+            exit 1
+          fi
+          for key in NSAllowsLocalNetworking NSAllowsArbitraryLoadsInWebContent NSAllowsArbitraryLoadsForMedia; do
+            if plutil -extract "NSAppTransportSecurity.$key" raw -o - "$plist" >/dev/null 2>&1; then
+              echo "::error::Info.plist sets NSAppTransportSecurity.$key, which makes macOS ignore NSAllowsArbitraryLoads."
+              exit 1
+            fi
+          done
           "$binary" > "$RUNNER_TEMP/app.log" 2>&1 &
           pid=$!
           sleep 20
@@ -908,8 +939,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # Caches Gradle and its downloaded plugins between runs.
+      # Caches Gradle and its downloaded plugins between runs. By default the action
+      # only saves on the default branch, and tag runs never run there, so every
+      # release downloaded Gradle and its dependencies cold (and met Maven Central's
+      # 429s). Tag and manual runs save too (a rerun of a tag finds its own cache);
+      # a manual "build" run on main saves the cache that every later tag restores.
+      # Pull requests only read it.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable ref, explicit toolchain
         with:
           toolchain: '1.100.1'

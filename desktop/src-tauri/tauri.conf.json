@@ -10,6 +10,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Ymer",
         "width": 1280,
         "height": 820,
@@ -34,6 +35,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "macOS": {
+      "infoPlist": "Info.macos.plist"
+    },
     "windows": {
       "wix": {
         "version": "1.0.3900"

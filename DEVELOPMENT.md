@@ -1536,6 +1536,30 @@ goes back to the page. The server's pages get no access to Tauri commands. To bu
 cd desktop && npm ci && npm run icons && npx tauri build
 ```
 
+Links that open a new tab or window (attachments, database file cells, Factory previews and release links) open
+in the default browser. The app has one window, built in `src-tauri/src/lib.rs` (`"create": false` in
+`tauri.conf.json`) so that it can handle those requests: `http` and `https` addresses go to the browser, anything
+else (`blob:`, `data:`, `file:`) is refused.
+
+- It opens one link a second. A second link clicked within a second of the first is ignored, with a line in the
+  app's output and nothing in the window; a double click opens one tab.
+- Not every web view wants a click before a page may open a window: WebKitGTK on Linux does, WebView2 on Windows
+  passes every request on. So a page in the window, including an app preview framed in it, may be able to open
+  the browser on an address of its choosing without a click, once a second.
+- What the app prints about a link is only the server it points to: a file link carries its signature in the
+  query, and a public share or customer portal link its token in the path.
+- The AppImage's start script points GTK, GIO, `PATH`, `LD_LIBRARY_PATH` and more at the image. The browser is
+  started with the environment and folder Ymer itself was started with, not with those.
+- `desktop/scripts/new-window-smoke.sh <ymer-desktop or .AppImage>` checks this on Linux: it starts the app on a
+  virtual display with a stand-in `xdg-open` and clicks a `target="_blank"` link, a `window.open` button and a
+  `blob:` one (needs `python3`, `Xvfb` and `xdotool`). The release workflow runs it on the built binary and the
+  AppImage. Nothing clicks a link in the Windows and macOS builds: try one by hand after changing this code.
+
+On macOS, `src-tauri/Info.macos.plist` (`bundle.macOS.infoPlist`) sets `NSAllowsArbitraryLoads`, because the
+server is whatever address the user types, often plain http on a local name, which App Transport Security
+otherwise blocks. Keep `NSAllowsLocalNetworking` and the other narrower keys out of it: with one of them present
+macOS ignores `NSAllowsArbitraryLoads`. The release workflow checks the built app for both.
+
 ### Phone apps (iOS and Android)
 
 The phone apps are the same Tauri project as the desktop client: `desktop/src-tauri` builds a library that both
@@ -1555,10 +1579,19 @@ How it fits together:
   `/api`, `/collab` (WebSocket) and `/ymer-files/` to the server, so the web app keeps its same-origin paths,
   httpOnly cookies and CSRF header unchanged. Cookies lose `Domain` and `Secure` on the way back, and redirects to
   the server become relative.
-- The relay keeps the service worker's job for API reads: GET requests under `/api` (except auth, health, AI and
-  downloads) are network first with a 10 second timeout, saved in the app's private data folder, and answered from
-  there with `X-Ymer-Offline: 1` when the server can't be reached. Signing in or out, and changing the server,
-  drop them. Everything else answers 503 while offline, which the web app already treats as "server down".
+- The relay keeps the service worker's job for API reads: GET requests under `/api` (except auth, health, AI,
+  public shares, the customer portal, intake forms and downloads) are network first with a 10 second timeout,
+  saved in the app's private data folder, and answered from there with `X-Ymer-Offline: 1` when the server can't
+  be reached. Signing in or out, and changing the server, drop them. Everything else answers 503 while offline,
+  which the web app already treats as "server down".
+- Images and attachments load through the relay too. The server signs file links for its public address
+  (`YMER_PUBLIC_URL`), and the web view may not load plain http from there itself, so in the app build
+  `appFileUrl` (`frontend/src/lib/app.ts`) turns a link to `/ymer-files/` on the chosen server into the same path
+  and query on the relay, which asks the server for it under the server's own `Host`, as the signature requires.
+  That only works when the app is connected to the address in `YMER_PUBLIC_URL`. Connected to the same server by
+  another address (its IP address, say), file links point at an origin the relay does not forward to and are left
+  alone: over https they load directly, over plain http Android refuses them and iOS loads them only from a local
+  name.
 - Other apps on the phone can reach the port too, so every request must carry the `ymer_app` cookie, which the web
   view gets from the first page the app opens (`/__ymer/start?t=<random token per launch>`).
 - `/__ymer/` is the server picker. It checks `GET /api/health` before saving the address. Changing the server
