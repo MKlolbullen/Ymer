@@ -371,6 +371,20 @@ def test_every_compare_of_a_filter_is_counted_as_work(client, team, projects, mo
     assert names() == ["one"]
     assert caplog.text.count("computed more than one read may (view)") == 1
 
+    # A row is shown when it has passed every filter: none has, once the work ran out
+    # before the last of them.
+    caplog.clear()
+    passes = {"property_id": p.t_title, "op": "is_not_empty"}
+    resp = client.patch(
+        db_url(team, team.tasks, f"/views/{view}"),
+        json={"config": {"filters": [passes, passes, passes]}},
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 200, resp.get_json()
+    monkeypatch.setattr("ymer.databases.MAX_READ_WORK", 3 * (STEP + len("None")) + 1)
+    assert names() == []
+    assert caplog.text.count("computed more than one read may (view)") == 1
+
 
 def test_what_rollups_return_is_bounded_with_what_formulas_return(
     client, team, projects, monkeypatch, caplog

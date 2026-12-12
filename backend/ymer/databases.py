@@ -1465,7 +1465,7 @@ def apply_view(
     Every compare is counted as work, like the filters of a rollup: a view can have
     twenty filters, each with a list of values, over rows that each hold a long list.
     When the filters have done what a read may (``MAX_READ_WORK``), the rows not yet
-    compared are left out and a warning is logged."""
+    compared with every one of them are left out and a warning is logged."""
     by_id = {str(p.id): p for p in props}
     work = Work(MAX_READ_WORK)
     for flt in config.get("filters") or []:
@@ -1480,14 +1480,16 @@ def apply_view(
         kept = []
         for row in rows:
             value = row.values.get(key)
+            spent = work.left <= 0  # by an earlier filter, which has logged it
             work.left -= _compare_work(value, *target_work)
             if work.left <= 0:
-                log.warning(
-                    "A read computed more than one read may (view), at a filter on "
-                    "property %s of database %s: the rows from there on are left out.",
-                    prop.id,
-                    prop.database_id,
-                )
+                if not spent:
+                    log.warning(
+                        "A read computed more than one read may (view), at a filter on "
+                        "property %s of database %s: the rows from there on are left out.",
+                        prop.id,
+                        prop.database_id,
+                    )
                 break
             if _matches(prop, value, op, target, names):
                 kept.append(row)
