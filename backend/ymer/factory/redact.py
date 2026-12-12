@@ -88,18 +88,23 @@ def _env_secrets(extra_names: Iterable[str] = ()) -> set[str]:
 
 def _catalog_key_names(settings: object | None) -> list[str]:
     """The environment variables that hold the keys of the model catalog
-    (``api_key_env`` in ``YMER_AI_MODELS``): secrets whatever the admin called them."""
+    (``api_key_env`` in ``YMER_AI_MODELS``): secrets whatever the admin called them.
+
+    The names are read the way the catalog reads them, without the spaces or line breaks
+    around them: the catalog accepts ``" CODEX_LOGIN "`` and uses the key in
+    ``CODEX_LOGIN``, so that is the variable to mask."""
     try:
         items = json.loads(getattr(settings, "ai_models", None) or "[]")
     except (TypeError, ValueError):  # a bad list is reported elsewhere
         return []
     if not isinstance(items, list):
         return []
-    return [
-        item["api_key_env"]
+    names = [
+        item["api_key_env"].strip()
         for item in items
         if isinstance(item, dict) and isinstance(item.get("api_key_env"), str)
     ]
+    return [name for name in names if name]
 
 
 def known_secrets(settings: object | None = None) -> set[str]:

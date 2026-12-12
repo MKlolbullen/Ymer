@@ -883,15 +883,17 @@ def test_a_failed_or_refused_call_that_said_what_it_used_is_in_the_ledger(
 
 
 @pytest.mark.db
+@pytest.mark.parametrize("key_env", ["CODEX_LOGIN", " CODEX_LOGIN\n"])
 def test_what_a_codex_model_says_and_runs_is_redacted_in_the_build_log(
-    app, client, team, catalog, server, monkeypatch
+    app, client, team, catalog, server, monkeypatch, key_env
 ):
     # The key of a catalog model is a secret whatever its variable is called, and so is
-    # anything shaped like a credential that the model repeats.
+    # anything shaped like a credential that the model repeats. The catalog reads the
+    # variable's name without the spaces around it, so the padded name is the same key.
     login = "codex-login-0123456789"
     token = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"  # split: no real token here
     monkeypatch.setenv("CODEX_LOGIN", login)
-    items = [{**i, "api_key_env": "CODEX_LOGIN"} if i["id"] == "codex" else i for i in catalog]
+    items = [{**i, "api_key_env": key_env} if i["id"] == "codex" else i for i in catalog]
     app.extensions["ymer_settings"] = settings_for(app).model_copy(
         update={"ai_models": json.dumps(items)}
     )
