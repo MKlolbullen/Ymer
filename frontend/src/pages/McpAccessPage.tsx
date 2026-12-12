@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
+import { invalidateWorkspaceDatabases } from "@/database/live";
 import { api, apiOrigin } from "@/lib/api";
 
 export type McpToken = {
@@ -18,6 +19,22 @@ export type McpToken = {
   mine: boolean;
 };
 type TokenList = { enabled: boolean; max_days: number; tokens: McpToken[] };
+
+type Person = { id: string; display_name: string } | null;
+export type McpRequest = {
+  request_id: string;
+  project_id: string;
+  project_title: string;
+  kind: "task_update" | "patch" | "check" | "approval";
+  status: string;
+  summary: string;
+  created_at: string | null;
+  review_note: string | null;
+  result: Record<string, unknown> | null;
+  payload: Record<string, unknown>;
+  requested_by: Person;
+  token_name: string | null;
+};
 
 const field = "mt-1.5 w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900";
 const muted = "text-sm text-zinc-600 dark:text-zinc-400";
@@ -51,6 +68,7 @@ export function McpAccessPage() {
   const query = useQuery({ queryKey: key, queryFn: ({ signal }) => api<TokenList>(path, { signal }) });
   const [name, setName] = useState("");
   const [days, setDays] = useState("");
+  const [write, setWrite] = useState(false);
   const [secret, setSecret] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -62,12 +80,14 @@ export function McpAccessPage() {
     setBusy(true);
     setError("");
     try {
-      const json: { name: string; days?: number } = { name: name.trim() };
+      const json: { name: string; days?: number; scope?: "write" } = { name: name.trim() };
       if (days) json.days = Number(days);
+      if (write) json.scope = "write";
       const made = await api<{ secret: string }>(path, { method: "POST", json });
       setSecret(made.secret);
       setName("");
       setDays("");
+      setWrite(false);
       await qc.invalidateQueries({ queryKey: key });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not make the token.");
@@ -92,7 +112,9 @@ export function McpAccessPage() {
         <h1 className="text-2xl font-semibold tracking-tight">AI tools</h1>
         <p className={muted}>
           Let Claude Code, Codex or another MCP client read this workspace's Factory projects: approved briefs,
-          architecture and tasks. A token can read only what you can read, and nothing else. It cannot change anything.
+          architecture and tasks. A token can read only what you can read. A token that may ask for changes can
+          propose task updates and file changes, run checks and ask for approval, but a person applies every change
+          here, and no token can release or deploy.
         </p>
       </header>
       {query.isError ? (
@@ -113,6 +135,10 @@ export function McpAccessPage() {
               Days until it expires
               <input className={field} type="number" min={1} max={query.data.max_days} value={days} placeholder={String(query.data.max_days)} onChange={(e) => setDays(e.target.value)} />
             </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={write} onChange={(e) => setWrite(e.target.checked)} />
+              May ask for changes (needs the editor role)
+            </label>
             <button className={button} disabled={busy || !name.trim()}>Make token</button>
           </form>
           {secret && (
@@ -130,6 +156,7 @@ export function McpAccessPage() {
             <p className="text-sm">Codex</p>
             <code className={code} aria-label="Codex setup">{setup.codex}</code>
           </div>
+          <McpRequests workspaceId={workspaceId} />
           <div className="space-y-2">
             <h2 className="font-medium">Tokens</h2>
             {query.data.tokens.length === 0 ? (
@@ -141,7 +168,7 @@ export function McpAccessPage() {
                     <div>
                       <div className="font-medium">{t.name}{!t.mine && <span className={muted}> (someone else's)</span>}</div>
                       <div className={muted}>
-                        <code className="font-mono">{t.prefix}…</code> · last used {when(t.last_used_at)} ·{" "}
+                        <code className="font-mono">{t.prefix}…</code> · {t.scope === "write" ? "reads, asks for changes" : "reads"} · last used {when(t.last_used_at)} ·{" "}
                         {t.revoked_at ? "revoked" : t.active ? `expires ${when(t.expires_at)}` : "expired"}
                       </div>
                     </div>
@@ -158,5 +185,113 @@ export function McpAccessPage() {
         </>
       )}
     </section>
+  );
+}
+
+function RequestDetail({ request }: { request: McpRequest }) {
+  const p = request.payload;
+  if (request.kind === "task_update") {
+    return (
+      <div className={muted}>
+        {p.status != null && <div>Status: {String(p.status_before)} → {String(p.status)}</div>}
+        {p.detail != null && <div className="whitespace-pre-wrap">New detail: {String(p.detail)}</div>}
+        {Boolean(p.reason) && <div>Why: {String(p.reason)}</div>}
+      </div>
+    );
+  }
+  if (request.kind === "patch") {
+    const files = (p.files ?? {}) as Record<string, string | null>;
+    return (
+      <div className="space-y-1">
+        {Object.entries(files).map(([path, content]) => (
+          <details key={path} className="text-sm">
+            <summary className="cursor-pointer font-mono text-xs">{content === null ? `delete ${path}` : path}</summary>
+            {content !== null && <code className={code}>{content}</code>}
+          </details>
+        ))}
+      </div>
+    );
+  }
+  if (request.kind === "approval") {
+    return (
+      <div className={muted}>
+        <div>Why: {String(p.reason)}</div>
+        <div>Approving only records your answer. Release or deploy from the project page.</div>
+      </div>
+    );
+  }
+  return null;
+}
+
+/** What AI tools asked for with write tokens, for a person to apply or reject. */
+export function McpRequests({ workspaceId }: { workspaceId: string }) {
+  const path = `/workspaces/${workspaceId}/mcp-requests`;
+  const key = ["mcp-requests", workspaceId] as const;
+  const qc = useQueryClient();
+  const query = useQuery({
+    queryKey: key,
+    queryFn: ({ signal }) => api<{ requests: McpRequest[] }>(`${path}?status=pending`, { signal }),
+    // New requests arrive from AI tools, not from this page: look again now and then.
+    refetchInterval: 15_000,
+  });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState("");
+
+  async function decide(id: string, decision: "apply" | "reject") {
+    setBusy(id);
+    setError("");
+    try {
+      const out = await api<{ request: McpRequest }>(`${path}/${id}/decision`, { method: "POST", json: { decision } });
+      if (out.request.status === "failed") {
+        const conflicts = (out.request.result?.conflicts as string[] | undefined) ?? [];
+        setError(`Not applied: ${conflicts.join(", ")} changed since the AI tool asked.`);
+      }
+      // An applied task update changed a Tasks row that other views may have cached.
+      if (out.request.status === "applied") invalidateWorkspaceDatabases(qc, workspaceId);
+      await qc.invalidateQueries({ queryKey: key });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save your answer.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const requests = query.data?.requests ?? [];
+  return (
+    <div className="space-y-2">
+      <h2 className="font-medium">Waiting for you</h2>
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      {query.isError ? (
+        <p role="alert" className="text-sm">Could not load the requests.</p>
+      ) : requests.length === 0 ? (
+        <p className={muted}>{query.data ? "Nothing to review." : "Loading…"}</p>
+      ) : (
+        <ul className="divide-y divide-zinc-200 dark:divide-zinc-800">
+          {requests.map((r) => (
+            <li key={r.request_id} className="space-y-2 py-3 text-sm">
+              <div>
+                <div className="font-medium">{r.summary}</div>
+                <div className={muted}>
+                  {r.project_title} · asked by {r.token_name ?? "a deleted token"} for {r.requested_by?.display_name ?? "someone"}
+                </div>
+              </div>
+              <RequestDetail request={r} />
+              <div className="flex gap-2">
+                <button className={button} disabled={busy === r.request_id} onClick={() => void decide(r.request_id, "apply")}>
+                  {r.kind === "approval" ? "Approve" : "Apply"}
+                </button>
+                <button
+                  className="rounded-md border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700"
+                  disabled={busy === r.request_id}
+                  onClick={() => void decide(r.request_id, "reject")}
+                >
+                  Reject
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

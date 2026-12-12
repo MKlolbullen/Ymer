@@ -28,7 +28,7 @@ from ymer.db import db_session
 from ymer.factory.ci import ACTIVE_CI, checks_json, ci_json, latest_ci, queue_ci
 from ymer.factory.releases import current_files
 from ymer.factory.runner import sandbox_for, start_checks_inline
-from ymer.models import CiTrigger, FactoryCiRun, Role
+from ymer.models import CiTrigger, FactoryCiRun, FactoryProject, Role
 
 ci_bp = Blueprint(
     "factory_ci",
@@ -59,6 +59,13 @@ def list_checks(workspace_id: uuid.UUID, page_id: uuid.UUID):
 def run_checks(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
+    # The same lock as an AI tool's run_check (ymer.mcp_write): one check decision at a
+    # time per project, so two starts never both see no running checks.
+    db_session.execute(
+        select(FactoryProject.page_id)
+        .where(FactoryProject.page_id == project.page_id)
+        .with_for_update()
+    )
     if project.stage not in ITERABLE:
         raise Conflict("Approve the architecture and build the app before checking it.")
     if _active_run(project) is not None:

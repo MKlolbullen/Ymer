@@ -10,7 +10,15 @@ from flask import current_app
 from ymer.app import settings_for
 
 log = logging.getLogger(__name__)
-_MUTATION_GROUPS = {"databases", "pages", "templates", "files", "workspaces", "proposals"}
+_MUTATION_GROUPS = {
+    "databases",
+    "pages",
+    "templates",
+    "files",
+    "workspaces",
+    "proposals",
+    "mcp_requests",  # applying a request can change a task row
+}
 
 
 def workspace_change(endpoint: str | None, method: str, args: dict | None) -> uuid.UUID | None:

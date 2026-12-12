@@ -1,9 +1,8 @@
 # Skills for Claude Code and Codex, and Ymer as an MCP server
 
-Roadmap YM-06-02 (package the skills for Claude and Codex) and YM-06-03 (read-only MCP
-gateway). YM-06-01 (the canonical skill registry) and the client side of MCP connectors
-are described in [agent-runtime.md](agent-runtime.md). YM-06-04 (governed write tools)
-comes next and is not in this slice.
+Roadmap YM-06-02 (package the skills for Claude and Codex), YM-06-03 (read-only MCP
+gateway) and YM-06-04 (governed write tools). YM-06-01 (the canonical skill registry) and
+the client side of MCP connectors are described in [agent-runtime.md](agent-runtime.md).
 
 ## The skills plugin (YM-06-02)
 
@@ -70,9 +69,10 @@ can read a workspace's Factory projects with a person's token:
 | `get_brief` | The approved brief (the requirements) and the answered questions behind it; refused before approval |
 | `get_architecture` | The architecture and system map |
 | `list_tasks` | The tasks in order, with status, detail and dependencies (optionally one status) |
+| `get_request` | How a request this person's write token made stands (see YM-06-04) |
 
-Every tool is read-only (`readOnlyHint`). There are no resources or prompts. Write tools
-are YM-06-04.
+These tools are read-only (`readOnlyHint`). There are no resources or prompts. The write
+tools are described under [Governed write tools](#governed-write-tools-ym-06-04).
 
 **Transport.** Streamable HTTP without sessions or server-sent events. Each POST carries
 one JSON-RPC message and gets one JSON answer, or `202` for a notification. Batches are
@@ -88,7 +88,8 @@ rebinding.
 
 - A token is shown once (`ymr_...`). Only its SHA-256 is stored (table `mcp_tokens`,
   migration 0038).
-- It has a name and the `read` scope.
+- It has a name and a scope: `read`, or `write` (reads too, and may ask for changes;
+  making one needs the editor role in the workspace).
 - It can be narrowed to some Factory projects, but only ones the person can see.
 - It expires after `YMER_MCP_TOKEN_DAYS` (30) or sooner.
 - A person sees and revokes their own tokens. A workspace owner sees and revokes
@@ -138,6 +139,52 @@ bearer_token_env_var = "YMER_MCP_TOKEN"
 - By hand, the official MCP Python SDK (2.3.0, `streamable_http_client` +
   `ClientSession`) ran initialize, `tools/list` and `tools/call` against it.
 
+## Governed write tools (YM-06-04)
+
+A `write` token lets a client ask for changes. Asking is all it can do: a person applies
+or rejects each request on the AI tools page ("Waiting for you"; API
+`GET /api/workspaces/<id>/mcp-requests`, `POST .../<request_id>/decision` with
+`{"decision": "apply" | "reject", "note"}`), signed in as themselves. A token cannot
+review.
+
+| Tool | What it does |
+| --- | --- |
+| `propose_task_update` | Asks to change a task's status (one of its Status options) and/or detail. Applying it is refused with 409 if the task changed since it was asked |
+| `apply_patch_to_attempt` | Hands in file changes (`{path: whole new text, or null to delete}`, at most 50 files) as an attempt kept apart from the working files, with what each path held when asked. Applying it three-way merges it into the working files (`ymer/factory/merge.py`); if any path overlaps a newer change, nothing is written and the request becomes `failed` with the conflicting paths |
+| `run_check` | Queues the project's checks on the working files at once (trigger `mcp`): checks only read the files and run in the sandbox. If checks are already running it answers with those instead of starting more |
+| `request_approval` | Asks a person to approve a release, or a deploy of release N. A yes only records the answer |
+
+**Nothing releases or deploys.** No tool releases, publishes or deploys, and approving a
+request does not either: the person still does it with the Release and Deploy buttons,
+and every gate behind them (passed checks, billing, customer sign-off) still applies.
+Applying a patch changes the working files only, never a release.
+
+**Duplicates are safe.** Every write tool needs an `idempotency_key` (8-64 of
+`A-Z a-z 0-9 . _ : -`). The same key returns the first request with `"replayed": true`
+and does nothing else; the same key with other arguments is refused. Two calls racing
+with one key meet at a unique index (workspace, person, key), and the second answers
+with the first one's request.
+
+**Strict schemas.** Arguments are checked against each tool's input schema (types,
+lengths, patterns, enums, unknown and missing properties) before the tool runs, and are
+refused with JSON-RPC `-32602`. A tool that refuses (`isError`) leaves nothing behind:
+the call runs in a savepoint that is rolled back.
+
+**Access on every call.** Write tools need the `write` scope and the editor role on the
+project, checked again on every call, so a person moved to viewer keeps reading but can
+no longer ask. Applying needs the editor role too, and waits while a build runs.
+Read tokens do not list the write tools and are told they can only read.
+
+**Audit.** `mcp.request_create` for each new request and `mcp.request_review` for each
+answer, besides `mcp.tool_call` for every call. Requests are kept in `mcp_requests`
+(migration 0039) with the token, the person, the payload, the result and the reviewer.
+
+**Tested.** `tests/test_mcp_write.py`: read tokens and viewers cannot write, strict
+argument checks, task updates (replay, key reuse, unknown status, review, stale task),
+patches (unsafe paths, held apart, merged on apply, conflicts write nothing), checks
+(once per key, never twice at a time, trigger `mcp`), approvals that release and deploy
+nothing, and access checked per call.
+
 ## Settings and rollback
 
 | Setting | Default | Meaning |
@@ -147,6 +194,8 @@ bearer_token_env_var = "YMER_MCP_TOKEN"
 | `YMER_MCP_RATE_LIMIT` | `120` | Calls a minute per token |
 
 To roll back the gateway, set `YMER_MCP_GATEWAY=false`. Migration 0038 only adds the
-`mcp_tokens` table; its downgrade drops it, and with it every token. The plugin is plain
+`mcp_tokens` table; its downgrade drops it, and with it every token. Migration 0039 adds
+`mcp_requests` and the `write` scope; its downgrade drops the requests, revokes write
+tokens and turns them into read tokens. The plugin is plain
 files: delete `plugins/` and the CI job to remove it, or change a skill and run the
 package command again.
