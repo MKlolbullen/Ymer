@@ -118,6 +118,25 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   Paddle sandbox) move no real money. See [Billing](engineering/billing.md).
 - Alert receivers and backup settings, below.
 
+### Live editing
+
+The collab service needs no settings. These in `ymer.env` change how long it waits, in
+milliseconds; run `ymerctl restart` afterwards:
+
+- `YMER_COLLAB_REAUTH_MS` (60000): how often an open page has to prove that its user
+  still has access, so that a removed member loses open pages within about a minute.
+  `0` turns this off; access is then checked only when a page is opened.
+- `YMER_COLLAB_REAUTH_TIMEOUT_MS` (20000): how long an app has to answer that check
+  before it is disconnected and has to connect again.
+- `YMER_COLLAB_SAVE_RETRY_MS` (1000) and `YMER_COLLAB_SAVE_RETRY_MAX_MS` (30000): the
+  first and the longest pause before a save that failed is tried again.
+- `YMER_COLLAB_SHUTDOWN_GRACE_MS` (8000): how long a stop keeps trying to save what
+  could not be saved. Keep it under 10 seconds: Docker ends a container that long after
+  asking it to stop.
+
+A value that is not a number, or too small or too large to work, keeps the service from
+starting; `ymerctl compose logs collab` names the setting.
+
 ### Secrets
 
 Every secret lives in `ymer.env`, readable only by its owner (root for the package).
@@ -251,12 +270,12 @@ side service that does not stay up; Ymer itself keeps running.
 | YmerApiDown | the API has not answered a scrape for 2 minutes | critical |
 | YmerCollabDown | the live-editing service has not answered for 2 minutes | critical |
 | YmerCollabCannotSave | the live-editing service has held unsaved documents in memory for 5 minutes | critical |
-| YmerCollabSaveErrors | a save from the live-editing service to the API failed in the last 10 minutes | warning |
+| YmerCollabSaveErrors | saves from the live-editing service to the API have failed on and off for 15 minutes (a few failures while the API restarts are retried and raise nothing) | warning |
 | YmerDependencyDown | the API cannot reach Postgres, Redis or MinIO for 2 minutes | critical |
 | YmerDiskSpaceLow | less than 10% of the root disk is free | critical |
 | YmerHighErrorRate | over 5% of API requests return 5xx for 10 minutes | warning |
 | YmerSlowRequests | the 95th percentile of non-AI requests is over 2 s for 15 minutes | warning |
-| YmerWorkerStalled | the AI or Factory worker process has not reported in for 5 minutes (not running, or cannot reach Redis; a worker that runs but is stuck shows up as a build or index backlog, if at all) | warning |
+| YmerWorkerStalled | the AI or Factory worker process has not reported in for about 10 minutes (not running, or cannot reach Redis; a worker that runs but is stuck shows up as a build or index backlog, if at all) | warning |
 | YmerSearchIndexBacklog | a page has waited over 30 minutes to be indexed | warning |
 | YmerFactoryBuildsWaiting | builds are queued and none has run for 30 minutes | warning |
 | YmerBackupMissing | no successful backup in 26 hours | warning |

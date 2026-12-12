@@ -13,6 +13,7 @@ without touching the features that use it.
   its screenshots work without any key. The UI labels their output as a demo.
 """
 
+import http.client
 import json
 import logging
 import time
@@ -215,12 +216,15 @@ def _post_json(url: str, body: dict, api_key: str | None, timeout: float, retrie
                 raise AiTransient("The AI provider is rate limiting requests.") from exc
             error = AiTransient if exc.code in RETRY_STATUS else AiError
             raise error(f"The AI provider answered with an error ({exc.code}).") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # Not reached, or reached and then lost: a connection that is reset or closed
+            # before the whole answer arrived is not a URLError, and a long answer (a
+            # build step) is where that happens. All of it is worth another try.
             if attempt < retries:
                 time.sleep(min(2**attempt, 8))
                 continue
             raise AiTransient("Could not reach the AI provider.") from exc
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:  # not JSON, or not text at all
             raise AiError("The AI provider sent an answer Ymer could not read.") from exc
     raise AssertionError("unreachable")
 
@@ -309,14 +313,32 @@ class OpenAICompatibleProvider:
                 }
             }
         data = self.respond(body, request.max_tokens)
+        # Looked at before the text is read: a failed answer can come without any output.
+        if isinstance(data, dict) and data.get("status") == "failed":
+            raise response_failure(data)
         text, refused = response_text(data)
         if refused:
             raise AiRefused("The model declined this request.")
         if data.get("status") == "incomplete" and request.schema is not None:
             raise AiError("The answer was too long and got cut off. Try with less text.")
-        if data.get("status") == "failed":
-            raise AiError("The AI provider could not finish the answer.")
         return text
+
+
+# Why a Responses API answer can come back "failed" although the request was fine: the
+# provider's own fault, or its rate limit. Both arrive on a 200 answer, in ``error.code``.
+RESPONSES_RETRY_CODES = frozenset({"server_error", "rate_limit_exceeded"})
+
+
+def response_failure(data: dict) -> AiError:
+    """The error to raise for a Responses API answer with status ``failed``: worth another
+    try when the provider says the failure was its own, like the same thing said with an
+    HTTP status."""
+    error = data.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    log.warning("Responses API answer failed: %.60r", code)
+    if isinstance(code, str) and code in RESPONSES_RETRY_CODES:
+        return AiTransient("The AI provider could not finish the answer. Try again shortly.")
+    return AiError("The AI provider could not finish the answer.")
 
 
 def response_text(data: Any) -> tuple[str, bool]:

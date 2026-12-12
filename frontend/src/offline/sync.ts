@@ -4,8 +4,8 @@
  * Each page listed as pending (offline/store.ts) gets a short-lived connection: its local
  * copy is loaded from IndexedDB, the provider syncs it with the server (Yjs sends only
  * what the server lacks), and once the server has confirmed everything the page is
- * taken off the list. Runs one page at a time, on start-up and whenever the browser
- * comes back online.
+ * taken off the list. Runs one page at a time: on start-up, whenever the browser comes
+ * back online or the app comes back to the front, and once a minute while it is open.
  *
  * A page also leaves the list when the server refuses it (the user lost access). It
  * stays on it when access could not be checked (the API was down, or the token could
@@ -19,7 +19,7 @@ import * as Y from "yjs";
 
 import { collabUrl, DENIED, openPages, tokenSource } from "@/editor/collab";
 
-import { clearPending, docName, pendingPages } from "./store";
+import { clearPending, docName, pendingMark, pendingPages } from "./store";
 
 const TIMEOUT_MS = 20_000;
 
@@ -86,16 +86,22 @@ export function syncPendingPages(userId: string): Promise<void> {
   running ??= (async () => {
     for (const pageId of pendingPages(userId)) {
       if (openPages.has(pageId) || !navigator.onLine) continue;
+      const mark = pendingMark(userId, pageId);
       const result = await syncPage(userId, pageId);
       // On "denied" the local copy stays (access may come back), but there is no point
-      // retrying it on every start.
-      if (result !== "timeout" && result !== "unavailable") clearPending(userId, pageId);
+      // retrying it on every start. A page marked again meanwhile (opened, edited and
+      // closed before its own connection was let in) has edits the copy synced here
+      // was loaded without, so it stays.
+      if (result !== "timeout" && result !== "unavailable" && pendingMark(userId, pageId) === mark) clearPending(userId, pageId);
     }
   })().finally(() => {
     running = null;
   });
   return running;
 }
+
+/** How often the list is gone through again while the app stays open. */
+const RETRY_MS = 60_000;
 
 /** Keep pushing offline edits for the signed-in user. */
 export function useBackgroundSync(userId: string | undefined): void {
@@ -104,6 +110,20 @@ export function useBackgroundSync(userId: string | undefined): void {
     const run = () => void syncPendingPages(userId);
     run();
     window.addEventListener("online", run);
-    return () => window.removeEventListener("online", run);
+    // A page can land on the list, or stay on it, while the browser is online all along:
+    // the collab service said it cannot save it, or access could not be checked. Without
+    // another look it would stay listed until the next start, long after the server has
+    // saved it, and signing out would warn about edits that are not at risk. A phone
+    // stops timers while the app is in the background, hence the look on coming back.
+    const timer = setInterval(run, RETRY_MS);
+    const visible = () => {
+      if (document.visibilityState === "visible") run();
+    };
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      window.removeEventListener("online", run);
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", visible);
+    };
   }, [userId]);
 }

@@ -50,6 +50,11 @@ export function tokenSource() {
 const RETRY_MS = 1000;
 const RETRY_MAX_MS = 15_000;
 
+/** The wait before sending a token again on an open socket: 1 s, 2 s, 4 s ... at most 15 s. */
+export function retryDelay(attempts: number): number {
+  return Math.min(RETRY_MS * 2 ** attempts, RETRY_MAX_MS);
+}
+
 /** Pages open in this tab; the background sync leaves these to their own session. */
 export const openPages = new Set<string>();
 
@@ -89,6 +94,8 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
     /** The last permission check could not be made; a retry is on its way. */
     let unchecked = false;
     let serverUnsaved = false;
+    /** The server lets us read only: nothing typed here is an edit of the page. */
+    let viewer = false;
     let attempts = 0;
     let retry: ReturnType<typeof setTimeout> | undefined;
     /** Edits reach the server (and other people) right now. */
@@ -111,13 +118,17 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
     /** Send a fresh token on the open socket. `resync`: the server forgot us, so start over. */
     const tryAgain = (resync: boolean) => {
       clearTimeout(retry);
-      const delay = Math.min(RETRY_MS * 2 ** attempts, RETRY_MAX_MS);
+      const delay = retryDelay(attempts);
       attempts += 1;
       retry = setTimeout(() => {
         // A new socket authenticates by itself when it opens.
         if (socket !== "connected") return;
         void provider.sendToken().then(() => {
-          if (resync && !token.failed) provider.startSync();
+          if (token.failed) return;
+          if (resync) provider.startSync();
+          // The server's request on an open connection is answered. Its next one must
+          // not start with the wait this one had grown to: it has 20 seconds for an answer.
+          else attempts = 0;
         });
       }, delay);
     };
@@ -156,9 +167,10 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
         unchecked = false;
         attempts = 0;
         clearTimeout(retry);
-        setReadOnly(scope === "readonly");
+        viewer = scope === "readonly";
+        setReadOnly(viewer);
         // A read-only connection cannot save edits, so there is nothing left to push.
-        if (scope === "readonly" && userId) clearPending(userId, pageId);
+        if (viewer && userId) clearPending(userId, pageId);
         publish();
       },
       // The local copy is kept either way.
@@ -184,9 +196,10 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
           const { type } = JSON.parse(payload) as { type: Notice | "save-failed" | "save-recovered" };
           if (type === "save-failed") {
             // The server has our edits in memory only. Keep the page on the list of
-            // those to push, in case the server loses them before it can save.
+            // those to push, in case the server loses them before it can save. A viewer
+            // has none, and must not be told about offline edits waiting to sync.
             setServerUnsaved(true);
-            if (userId) markPending(userId, pageId);
+            if (userId && !viewer) markPending(userId, pageId);
           } else if (type === "save-recovered") {
             setServerUnsaved(false);
             if (userId && live() && provider.isSynced && !provider.hasUnsyncedChanges) clearPending(userId, pageId);

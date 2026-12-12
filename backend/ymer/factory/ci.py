@@ -387,7 +387,9 @@ def _execute_ci(
             log.exception("Could not add checks %s to the history database", ci_id)
         if status is CiStatus.PASSED:
             project.ci_fix_streak = 0
-        elif status is CiStatus.FAILED:
+        elif status is CiStatus.FAILED and ci.trigger != CiTrigger.MCP.value:
+            # Checks an AI tool asked for (ymer.mcp_write) only report: a person
+            # decides whether a failure becomes fix tasks and a new build.
             open_fix(session, project, ci)
             fix_run_id = auto_fix(session, project, ci, settings)
         session.commit()
