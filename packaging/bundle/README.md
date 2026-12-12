@@ -39,8 +39,8 @@ random secrets. Edit it and run `ymerctl restart`:
   proxy sits in front.
 - AI (`YMER_AI_PROVIDER`, `ANTHROPIC_API_KEY`, ...) and Factory (`YMER_FACTORY_SANDBOX`)
   settings, listed in the file. Any `YMER_*` setting from the project's DEVELOPMENT.md works.
-  With `YMER_FACTORY_SANDBOX=off` or `YMER_AI_EMBEDDING_PROVIDER=off`, the Linux `ymerctl`
-  does not run that feature's worker.
+  With `YMER_FACTORY_SANDBOX=off` or `YMER_AI_EMBEDDING_PROVIDER=off`, `ymerctl` does not
+  run that feature's worker.
 
 `ymerctl start` waits until Ymer answers, then watches the services without a health
 check (the workers, and Caddy and the monitoring services when they are on) for 15
