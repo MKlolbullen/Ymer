@@ -31,6 +31,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ymer.models import Page, PageLink, PageType
+from ymer.text import NUL
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +64,10 @@ def summarize(state: bytes, page_type: PageType = PageType.DOCUMENT) -> Document
     except Exception:  # noqa: BLE001 - any undecodable state is treated alike
         log.warning("Could not decode a page's Yjs state; skipping text and links.")
         return None
-    summary.text = " ".join("".join(parts).split())[:_MAX_TEXT] if parts else ""
+    # PostgreSQL cannot store NUL, and str.split() does not count it as a space. A page
+    # holding one (it comes along in a paste) must still save, so it separates words here.
+    text = "".join(parts).replace(NUL, " ")
+    summary.text = " ".join(text.split())[:_MAX_TEXT] if parts else ""
     return summary
 
 
@@ -174,6 +178,7 @@ def outline(state: bytes | None, page_type: PageType) -> str:
     except Exception:  # noqa: BLE001
         log.warning("Could not decode a page's Yjs state for its outline.")
         return ""
+    lines = [line.replace(NUL, " ") for line in lines]  # as in summarize()
     return "\n".join(line for line in lines if line.strip())[:_MAX_TEXT]
 
 

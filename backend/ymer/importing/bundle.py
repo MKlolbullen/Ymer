@@ -35,11 +35,17 @@ from ymer.importing import markdown
 from ymer.importing.relational import humanize, link_tables
 from ymer.importing.tables import json_rows, read_rows, table_spec
 from ymer.models import PageType
+from ymer.text import NUL, storable
 
 MAX_FILES = 3000
 MAX_PAGES = 1000
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_TEXT_BYTES = 5 * 1024 * 1024
+# Lists and objects inside each other in a JSON file. Tables and their schemas need a
+# handful and a mind map two for each level of ideas, which other tools write dozens
+# deep; reading them goes as deep as the file does, and Python only some 500 that way.
+MAX_JSON_LEVELS = 200
+_ENCRYPTED = 0x1  # a zip entry's flag bit: its content needs a password
 
 DOC_EXTENSIONS = (".md", ".markdown")
 _NOTION_ID = re.compile(r"\s+([0-9a-f]{32})$")
@@ -113,6 +119,7 @@ class _Reader:
         self.total = 0
 
     def add(self, name: str, data: bytes, *, depth: int = 0) -> None:
+        name = name.replace(NUL, "")  # names become titles, which cannot hold one
         if name.lower().endswith(".zip"):
             if depth > 1:
                 return
@@ -131,22 +138,36 @@ class _Reader:
         self.files.append(SourceFile(path, data))
 
     def unzip(self, data: bytes, *, depth: int) -> None:
+        # A zip that is damaged, or made by something unusual, fails inside the zip
+        # library in many ways (BadZipFile, zlib.error, OSError, ValueError, ...). Only
+        # the library is called inside these try blocks, so any of them means that.
         try:
             archive = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile as exc:
+        except Exception as exc:  # noqa: BLE001
             raise ImportProblem("That zip file could not be opened.") from exc
         with archive:
             for info in archive.infolist():
                 if info.is_dir():
                     continue
+                if info.flag_bits & _ENCRYPTED:
+                    raise ImportProblem(
+                        "That zip file is password-protected. Unpack it and import the "
+                        "files or the folder instead."
+                    )
                 if self.total + info.file_size > MAX_TOTAL_BYTES:
                     raise ImportProblem(
                         "That import is larger than "
                         f"{MAX_TOTAL_BYTES // (1024 * 1024)} MB unpacked."
                     )
-                with archive.open(info) as handle:
-                    # Read at most one byte more than allowed, whatever the header claims.
-                    content = handle.read(MAX_TOTAL_BYTES - self.total + 1)
+                try:
+                    with archive.open(info) as handle:
+                        # Read at most one byte more than allowed, whatever the header claims.
+                        content = handle.read(MAX_TOTAL_BYTES - self.total + 1)
+                except Exception as exc:  # noqa: BLE001
+                    raise ImportProblem(
+                        "That zip file could not be read: it is damaged, or packed in a "
+                        "way Ymer cannot unpack."
+                    ) from exc
                 self.add(info.filename, content, depth=depth)
 
 
@@ -184,9 +205,30 @@ def _kind_and_stem(filename: str) -> tuple[PageType, str] | None:
 
 
 def _text(file: SourceFile) -> str:
+    """A file's text, without the NUL characters PostgreSQL cannot store."""
     if len(file.data) > MAX_TEXT_BYTES:
         raise ImportProblem(f"{file.path} is larger than {MAX_TEXT_BYTES // (1024 * 1024)} MB.")
-    return file.data.decode("utf-8", errors="replace")
+    return file.data.decode("utf-8", errors="replace").replace(NUL, "")
+
+
+def _json(text: str):
+    """Parsed JSON; ValueError when it is not JSON, or nested past MAX_JSON_LEVELS.
+
+    What PostgreSQL cannot store (see ymer.text) can also be written as an escape, which
+    only shows here."""
+    try:
+        value = json.loads(text)
+    except RecursionError as exc:  # deeper than the parser itself goes
+        raise ValueError("JSON nested too deeply") from exc
+    todo = [(value, 0)]
+    while todo:
+        item, level = todo.pop()
+        if isinstance(item, list | dict):
+            if level == MAX_JSON_LEVELS:
+                raise ValueError("JSON nested too deeply")
+            children = item.values() if isinstance(item, dict) else item
+            todo.extend((child, level + 1) for child in children)
+    return storable(value)
 
 
 def _strip_properties(text: str, names: set[str]) -> str:
@@ -243,7 +285,7 @@ class _Planner:
 
         def parse(file: SourceFile):
             try:
-                return json.loads(file.data.decode("utf-8", errors="replace"))
+                return _json(file.data.decode("utf-8", errors="replace"))
             except ValueError:
                 return None
 
@@ -305,7 +347,7 @@ class _Planner:
             schema = None
             if schema_file is not None:
                 try:
-                    schema = json.loads(_text(schema_file))
+                    schema = _json(_text(schema_file))
                 except ValueError:
                     self.plan.skipped.append(schema_file.path)
             node.schema = schema if isinstance(schema, dict) else None
@@ -313,7 +355,7 @@ class _Planner:
             node.spec = table_spec(*node.table, node.schema)
         else:
             try:
-                spec = json.loads(self.substitute(_text(file)))
+                spec = _json(self.substitute(_text(file)))
             except ValueError:
                 spec = None
             if not isinstance(spec, dict):

@@ -7,7 +7,9 @@ the HTTP layer (``ymer.api.databases``) applies:
 - :class:`Engine` computes columns for one user: stored values, relations, rollups and
   formulas, across databases. Computed properties can build on each other (a rollup of
   a formula of a lookup), so columns are computed on demand and remembered for the
-  request; a loop of properties that depend on each other comes back empty.
+  request; a loop of properties that depend on each other comes back empty, and a long
+  chain of them is computed from its far end. What one read may compute in all is
+  bounded (``MAX_READ_WORK``, ``MAX_COMPUTED``).
 - :class:`RowReader` loads one database's rows with every value filled in (relations
   into a database the user cannot see come back without titles, and rollups over it
   come back empty).
@@ -23,18 +25,29 @@ type (including rollups, which are computed) on one code path; it is fine for th
 thousand rows a team database holds and can move into SQL when it needs to.
 """
 
+import logging
 import math
 import re
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from json.encoder import encode_basestring_ascii
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ymer.formulas import FormulaError, compile_formula, evaluate, references
+from ymer.formulas import (
+    LIST_ITEM,
+    STEP,
+    FormulaError,
+    Work,
+    compile_formula,
+    evaluate,
+    references,
+)
+from ymer.formulas import size as formula_size
 from ymer.models import (
     DatabaseProperty,
     DatabaseRelation,
@@ -49,6 +62,8 @@ from ymer.models import (
     WorkspaceMember,
 )
 from ymer.permissions import WorkspaceScope
+
+log = logging.getLogger(__name__)
 
 T = PropertyType
 
@@ -102,11 +117,42 @@ FILTER_OPS = {
 MAX_TEXT = 10_000
 MAX_TITLE = 2_000
 MAX_FILES = 50
+# What one read may compute. Every read computes the whole database, and computed
+# properties build on each other: one formula can make 100 000 characters from nothing,
+# for every row, and a rollup hands on what it reads once for every linked row, so that
+# rollups of rollups multiply. Without a bound on the read as a whole a small database
+# could keep a worker busy for minutes or answer in gigabytes. Past a limit the computed
+# values still to come are empty, and a warning is logged.
+#
+# The work of formulas and rollups together, as formulas count it (ymer.formulas.Work):
+# some ten nanoseconds a unit, so several seconds at the very worst. An ordinary formula
+# over ten thousand rows takes about two percent of it, a rollup over as many links less.
+# The filters of a view may do as much again (apply_view): the rows they could not get
+# to are left out.
+MAX_READ_WORK = 200_000_000
+# The text and lists that formulas and rollups return, in about the bytes they take in
+# the response (computed_size). A response near this size is of no use to anyone.
+MAX_COMPUTED = 20_000_000
+ITEM_SIZE = 8  # what an item of a list takes besides its text or its digits
+# How many computed properties are computed inside one another (Engine.column): each
+# takes five calls, and Python allows a thousand in all.
+MAX_NESTED = 40
+# A filter compares with text, a number, {"this": property} or a list of those. JSON can
+# nest thousands deep, which no filter means and which cannot be compared or written out.
+FILTER_VALUE_LEVELS = 4
 FILE_LINK = re.compile(r"^(https?|s3|gs|minio|ftp|sftp)://\S+$", re.IGNORECASE)
 
 
 class InvalidValue(ValueError):
     """A value or config the client sent does not fit the property."""
+
+
+class _TooDeep(Exception):
+    """Computing ``prop`` would be MAX_NESTED properties inside one another."""
+
+    def __init__(self, prop: "DatabaseProperty"):
+        super().__init__(prop.id)
+        self.prop = prop
 
 
 # --- creating a database --------------------------------------------------------------
@@ -149,8 +195,14 @@ def title_property(props: list[DatabaseProperty]) -> DatabaseProperty | None:
 
 
 def next_row_position(session: Session, database_id: uuid.UUID) -> float:
+    """After the last row. Not after one stored at NaN or Infinity (before the API
+    refused those): the row would get the same, which JSON cannot carry."""
     top = session.scalar(
-        select(func.max(DatabaseRow.position)).where(DatabaseRow.database_id == database_id)
+        select(func.max(DatabaseRow.position)).where(
+            DatabaseRow.database_id == database_id,
+            DatabaseRow.position > -math.inf,
+            DatabaseRow.position < math.inf,  # NaN sorts above Infinity in PostgreSQL
+        )
     )
     return (top or 0) + 1
 
@@ -583,14 +635,20 @@ class Engine:
         self.scope = scope
         self.session: Session = scope.session
         self._props: dict[uuid.UUID, list[DatabaseProperty]] = {}
+        self._by_id: dict[uuid.UUID, dict[uuid.UUID, DatabaseProperty]] = {}
+        self._by_name: dict[uuid.UUID, tuple[dict[str, DatabaseProperty], ...]] = {}
         self._rows: dict[uuid.UUID, list[DatabaseRow]] = {}
         self._links: dict[uuid.UUID, dict[uuid.UUID, list[uuid.UUID]]] = {}
         self._columns: dict[uuid.UUID, dict[uuid.UUID, Any]] = {}
         self._plain: dict[uuid.UUID, dict[uuid.UUID, Any]] = {}
         self._active: set[uuid.UUID] = set()
+        self._waiting: set[uuid.UUID] = set()
         self._visible: dict[uuid.UUID, bool] = {}
         self._users: dict[str, str] = {}
         self._members: dict[str, str] | None = None
+        self._work = Work(MAX_READ_WORK)
+        self._computed = 0
+        self._warned: set[str] = set()
 
     # schema and rows
 
@@ -603,13 +661,33 @@ class Engine:
 
     def use_props(self, database_id: uuid.UUID, props: list[DatabaseProperty]) -> None:
         self._props[database_id] = props
+        self._by_id.pop(database_id, None)
+        self._by_name.pop(database_id, None)
 
     def prop(self, database_id: uuid.UUID | None, prop_id: Any) -> DatabaseProperty | None:
         try:
             wanted = uuid.UUID(str(prop_id))
         except ValueError:
             return None
-        return next((p for p in self.props(database_id) if p.id == wanted), None)
+        if database_id is None:
+            return None
+        # Found by id and by name (below) without reading through the properties each
+        # time: every rollup and formula looks some up, and a database can have
+        # thousands of them.
+        if database_id not in self._by_id:
+            self._by_id[database_id] = {p.id: p for p in self.props(database_id)}
+        return self._by_id[database_id].get(wanted)
+
+    def prop_named(self, database_id: uuid.UUID, name: str) -> DatabaseProperty | None:
+        """The property a formula means by ``name``: that name, or else whatever the case."""
+        if database_id not in self._by_name:
+            props = self.props(database_id)
+            self._by_name[database_id] = (
+                {p.name: p for p in props},
+                {p.name.lower(): p for p in props},
+            )
+        by_name, by_lower = self._by_name[database_id]
+        return by_name.get(name) or by_lower.get(name.lower())
 
     def rows(self, database_id: uuid.UUID) -> list[DatabaseRow]:
         if database_id not in self._rows:
@@ -677,8 +755,33 @@ class Engine:
         """Row id -> value as the API returns it, for every row of the property's database."""
         if prop.id in self._columns:
             return self._columns[prop.id]
-        if prop.id in self._active:
+        if prop.id in self._active or prop.id in self._waiting:
             return {}  # a loop of computed properties: the inner reference is empty
+        if self._active:
+            if len(self._active) >= MAX_NESTED:
+                raise _TooDeep(prop)
+            return self._worked_out(prop)
+        # Asked for from outside. A property is computed inside the one that builds on
+        # it, and a chain of hundreds of them is deeper than Python calls can go. So a
+        # chain is taken MAX_NESTED at a time: the property it stopped at is computed
+        # first, on its own, and then the one that was waiting for it is tried again.
+        # Nothing is lost by stopping, because a property asks for all the columns it
+        # reads before it computes anything.
+        waiting = [prop]
+        try:
+            while waiting:
+                self._waiting.add(waiting[-1].id)
+                try:
+                    self._worked_out(waiting[-1])
+                except _TooDeep as stopped:
+                    waiting.append(stopped.prop)
+                else:
+                    self._waiting.discard(waiting.pop().id)
+        finally:
+            self._waiting.clear()
+        return self._columns[prop.id]
+
+    def _worked_out(self, prop: DatabaseProperty) -> dict[uuid.UUID, Any]:
         self._active.add(prop.id)
         try:
             values = self._compute(prop)
@@ -692,8 +795,9 @@ class Engine:
         key = str(prop.id)
         if prop.type in STORED_TYPES:
             out = {}
+            known = option_ids(prop)
             for row in rows:
-                value = _stored(prop, row.values.get(key))
+                value = _stored(prop, row.values.get(key), known)
                 if prop.type is T.PERSON and value:
                     value = self._person_refs(value) or None
                 out[row.id] = value
@@ -730,9 +834,53 @@ class Engine:
         out = {}
         for row_id, value in self.column(prop).items():
             out[row_id] = plain_value(prop, value, names)
-        if prop.id not in self._active:
+        if prop.id in self._columns:  # not the empty stand-in for one still being computed
             self._plain[prop.id] = out
         return out
+
+    # what one read may compute
+
+    def _stopped(self, prop: DatabaseProperty) -> bool:
+        """True once this read has passed a limit: what is computed after that is empty,
+        numbers as well. A count or a length of values that were left empty would be a
+        wrong number, which is worse than a missing one."""
+        return bool(self._warned) or self._spent(prop) or self._full(prop)
+
+    def _spent(self, prop: DatabaseProperty) -> bool:
+        """True once this read has done the work it may (MAX_READ_WORK)."""
+        if self._work.left > 0:
+            return False
+        self._warn("work", prop)
+        return True
+
+    def _full(self, prop: DatabaseProperty) -> bool:
+        """True once this read has computed the text and lists it may (MAX_COMPUTED)."""
+        if self._computed <= MAX_COMPUTED:
+            return False
+        self._warn("size", prop)
+        return True
+
+    def _kept(self, prop: DatabaseProperty, value: Any) -> Any:
+        """A computed value, counted; a text or a list past MAX_COMPUTED is empty."""
+        if not isinstance(value, str | list):
+            return value
+        # A list is at least this large: no need to measure one that cannot fit.
+        least = ITEM_SIZE * len(value) if isinstance(value, list) else len(value)
+        if self._computed + least <= MAX_COMPUTED:
+            least = computed_size(value)
+        self._computed += least
+        return None if self._full(prop) else value
+
+    def _warn(self, limit: str, prop: DatabaseProperty) -> None:
+        if limit not in self._warned:
+            self._warned.add(limit)
+            log.warning(
+                "A read computed more than one read may (%s), at property %s of database "
+                "%s: the formula and rollup values after that are empty.",
+                limit,
+                prop.id,
+                prop.database_id,
+            )
 
     # rollups
 
@@ -778,24 +926,42 @@ class Engine:
         weights_of = self.plain_column(weight) if weight is not None else {}
         options = [o["name"] for o in target.config.get("options", [])]
 
-        out = {}
+        # Work is counted as formulas count it: a step for each row a relation leads
+        # to, every compare of a filter (_condition), and a list item for each value
+        # read. A row that the work runs out on is empty, and so is every row after it.
+        out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
+            if self._stopped(prop):
+                break
             reached = [row.id]
             for links, conditions in checks:
+                found = [other for here in reached for other in links.get(here, [])]
+                self._work.left -= STEP * len(found)
                 reached = [
                     other
-                    for here in reached
-                    for other in links.get(here, [])
+                    for other in found
                     if all(cond(row.id, other) for cond in conditions)  # type: ignore[misc]
                 ]
             values: list[Any] = []
             pairs: list[tuple[Any, Any]] = []
             for other in reached:
                 flat = _flatten(values_of.get(other))
+                self._work.left -= LIST_ITEM * len(flat)
+                if ITEM_SIZE * (len(values) + len(flat)) > MAX_COMPUTED:
+                    # Two relations can lead to the same rows many times over, each
+                    # time with all their values: more than a read could return.
+                    self._warn("size", prop)
+                    break
+                if self._work.left <= 0:
+                    break
                 values.extend(flat)
                 if weight is not None:
                     pairs.append((_one(values_of.get(other)), _one(weights_of.get(other))))
-            out[row.id] = rollup(function, values, len(reached), pairs=pairs, options=options)
+            else:
+                if self._work.left > 0:
+                    out[row.id] = self._kept(
+                        prop, rollup(function, values, len(reached), pairs=pairs, options=options)
+                    )
         return out
 
     def _condition(self, here_db: uuid.UUID, there_db: uuid.UUID | None, flt: Any):
@@ -806,8 +972,11 @@ class Engine:
         op = flt.get("op")
         if prop is None or op not in FILTER_OPS:
             return None
-        column = self.column(prop)
         value = flt.get("value")
+        if not nested_within(value, FILTER_VALUE_LEVELS):
+            return None  # stored before values were checked: it cannot be compared
+        column = self.column(prop)
+        names = _option_names(prop)
         if isinstance(value, dict) and "this" in value:
             mine = self.prop(here_db, value.get("this"))
             if mine is None:
@@ -815,18 +984,32 @@ class Engine:
             own = self.column(mine)
 
             def compare(this_id: uuid.UUID, other: uuid.UUID) -> bool:
+                if self._work.left <= 0:
+                    return False  # the row being computed comes out empty (_rollup)
                 wanted = _comparable(own.get(this_id))
                 if wanted in (None, []):
                     # Nothing to compare with: only "is not" style filters pass.
+                    self._work.left -= STEP
                     return op in {"not_equals", "not_contains", "not_in"}
-                return _matches(prop, column.get(other), op, wanted)
+                # Each of this row's values is compared with the related row's, for
+                # every pair of rows: work, when either is a long text or list.
+                theirs = column.get(other)
+                self._work.left -= _compare_work(theirs, *_target_work(wanted))
+                return _matches(prop, theirs, op, wanted, names)
 
             return compare
         cache: dict[uuid.UUID, bool] = {}
+        target_work = _target_work(value)
 
         def check(_this_id: uuid.UUID, other: uuid.UUID) -> bool:
+            # The same for every row that leads here, so it is compared (and counted)
+            # once for each related row.
             if other not in cache:
-                cache[other] = _matches(prop, column.get(other), op, value)
+                if self._work.left <= 0:
+                    return False
+                theirs = column.get(other)
+                self._work.left -= _compare_work(theirs, *target_work)
+                cache[other] = _matches(prop, theirs, op, value, names)
             return cache[other]
 
         return check
@@ -839,27 +1022,28 @@ class Engine:
             tree = compile_formula(str(prop.config.get("expression") or ""))
         except FormulaError:
             return {row.id: None for row in rows}
-        props = self.props(prop.database_id)
-        by_name = {p.name: p for p in props}
-        by_lower = {p.name.lower(): p for p in props}
         columns: dict[str, dict[uuid.UUID, Any]] = {}
         for name in references(tree):
-            ref = by_name.get(name) or by_lower.get(name.lower())
+            ref = self.prop_named(prop.database_id, name)
             columns[name] = self.plain_column(ref) if ref is not None else {}
-        out = {}
+        out: dict[uuid.UUID, Any] = {row.id: None for row in rows}
         for row in rows:
-            out[row.id] = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid))
+            if self._stopped(prop):
+                break
+            value = evaluate(tree, lambda name, rid=row.id: columns[name].get(rid), self._work)
+            out[row.id] = self._kept(prop, value)
         return out
 
 
-def _stored(prop: DatabaseProperty, raw: Any) -> Any:
-    """A stored value, minus option ids that were deleted from the property since."""
+def _stored(prop: DatabaseProperty, raw: Any, known: set[str]) -> Any:
+    """A stored value, minus option ids that were deleted from the property since.
+
+    ``known`` is :func:`option_ids` of the property, read once for the whole column."""
     if raw is None:
         return None
     if prop.type is T.SELECT:
-        return raw if raw in option_ids(prop) else None
+        return raw if raw in known else None
     if prop.type is T.MULTI_SELECT:
-        known = option_ids(prop)
         return [v for v in raw if v in known] or None
     return raw
 
@@ -886,12 +1070,45 @@ def plain_value(prop: DatabaseProperty, value: Any, names: dict[str, str] | None
     return value
 
 
+def computed_size(value: Any) -> int:
+    """About the bytes a computed value takes in a response.
+
+    Characters are not bytes: anything but printable ASCII is written as ``\\uXXXX``
+    (six bytes for a letter like "å" or a control character, twelve for an emoji) and
+    a quote or a backslash takes two, so text is counted exactly as it is sent."""
+    if isinstance(value, str):
+        return len(encode_basestring_ascii(value)) - 2  # less the quotes around it
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return len(repr(value))
+    if isinstance(value, list):
+        return ITEM_SIZE * len(value) + sum(map(computed_size, value))
+    if isinstance(value, dict):  # a date range
+        return ITEM_SIZE * len(value) + sum(map(computed_size, value.values()))
+    return 0
+
+
+def nested_within(value: Any, levels: int) -> bool:
+    """Whether lists and objects in ``value`` are nested at most ``levels`` deep."""
+    if not isinstance(value, list | dict):
+        return True
+    if levels == 0:
+        return False
+    items = value.values() if isinstance(value, dict) else value
+    return all(nested_within(item, levels - 1) for item in items)
+
+
 def _flatten(value: Any) -> list[Any]:
     if value is None or value == "":
         return []
-    if isinstance(value, list):
-        return [v for item in value for v in _flatten(item)]
-    return [value]
+    if not isinstance(value, list):
+        return [value]
+    out: list[Any] = []
+    for item in value:  # a loop, not a call for each item: rollups read long lists
+        if isinstance(item, list):
+            out.extend(_flatten(item))
+        elif item is not None and item != "":
+            out.append(item)
+    return out
 
 
 def _one(value: Any) -> Any:
@@ -954,6 +1171,21 @@ def rollup(
     pairs: list[tuple[Any, Any]] | None = None,
     options: list[str] | None = None,
 ) -> Any:
+    """One value of a rollup. A result too large to be a number is empty: a stored
+    number can be close to the largest there is, and two of those add up to more."""
+    try:
+        return _rolled_up(function, values, related_count, pairs, options)
+    except OverflowError:  # whole numbers past the largest fraction, as PostgreSQL has them
+        return None
+
+
+def _rolled_up(
+    function: str,
+    values: list[Any],
+    related_count: int,
+    pairs: list[tuple[Any, Any]] | None,
+    options: list[str] | None,
+) -> Any:
     numbers = [v for v in values if isinstance(v, int | float) and not isinstance(v, bool)]
     match function:
         case "show_original":
@@ -991,7 +1223,9 @@ def rollup(
             return _tidy(sum(v * w for v, w in usable) / total)
         case "top_option":
             order = {name: i for i, name in enumerate(options or [])}
-            ranked = [v for v in values if v in order]
+            # Option names are text. The target may have changed type since the rollup
+            # was set up, and a date range (a dict) cannot even be looked up.
+            ranked = [v for v in values if isinstance(v, str) and v in order]
             return min(ranked, key=order.__getitem__) if ranked else None
         case "min" | "max":
             pick = min if function == "min" else max
@@ -1012,7 +1246,11 @@ def rollup(
     return None
 
 
-def _tidy(n: float) -> float | int:
+def _tidy(n: float) -> float | int | None:
+    """A computed number as it is sent: whole when it is, and empty when it is not a
+    number JSON can carry (a sum past the largest there is comes out as infinity)."""
+    if not math.isfinite(float(n)):
+        return None
     return int(n) if float(n).is_integer() else round(n, 6)
 
 
@@ -1040,38 +1278,81 @@ def _ids(value: Any) -> list[str]:
     return out
 
 
-def _option_name(prop: DatabaseProperty, option_id: Any) -> str:
-    for option in prop.config.get("options", []):
-        if option["id"] == option_id:
-            return option["name"].lower()
-    return ""
+def _option_names(prop: DatabaseProperty) -> dict[str, str]:
+    """Option id -> name in lower case, as filters compare the names of a select."""
+    return {o["id"]: o["name"].lower() for o in prop.config.get("options", [])}
 
 
-def _matches(prop: DatabaseProperty, value: Any, op: str, target: Any) -> bool:
+def _target_work(target: Any) -> tuple[int, int]:
+    """A filter's value as work: what reading it counts for, and how many single values
+    it compares with (a list compares with each of its values, :func:`_matches`)."""
+    if not isinstance(target, list):
+        return len(str(target)), 1
+    read = singles = 0
+    for item in target:
+        more, single = _target_work(item)
+        read += LIST_ITEM + more
+        singles += single
+    return read, singles
+
+
+def _value_work(value: Any) -> int:
+    """A row's value as the work of comparing with it: as formulas count it, and the
+    text inside the items of a list of files or people as well."""
+    if not isinstance(value, list):
+        return formula_size(value)
+    work = LIST_ITEM * len(value)
+    for item in value:
+        if isinstance(item, str):
+            work += len(item)
+        elif isinstance(item, dict):
+            work += sum(len(text) for text in item.values() if isinstance(text, str))
+        else:
+            work += _value_work(item)
+    return work
+
+
+def _compare_work(value: Any, read: int, singles: int) -> int:
+    """What one compare of a filter counts for, as formulas count work: a step, the
+    filter's value (:func:`_target_work`), and the row's value once for each single
+    value it is compared with. Either can be a text or a list of thousands."""
+    return STEP + read + singles * _value_work(value)
+
+
+def _matches(
+    prop: DatabaseProperty, value: Any, op: str, target: Any, names: dict[str, str] | None = None
+) -> bool:
+    """Whether a property's value passes a filter.
+
+    ``names`` is :func:`_option_names` of the property. A caller that compares many
+    values makes it once: finding a name by reading through the options for every
+    compare took, on a select with thousands of options, seconds for a few rows."""
     if op == "is_empty":
         return _is_empty(value)
     if op == "is_not_empty":
         return not _is_empty(value)
     if target is None or target == "" or target == []:
         return True  # a filter still being filled in does not hide anything
+    if names is None:
+        names = _option_names(prop)
     if op in {"in", "not_in"} or isinstance(target, list):
         # "is any of" / "is none of"; a list also compares with each of its values.
         targets = target if isinstance(target, list) else [target]
         positive = op in {"in", "equals", "contains"}
         single = "contains" if op in {"contains", "not_contains"} else "equals"
-        hit = any(_matches(prop, value, single, t) for t in targets)
+        hit = any(_matches(prop, value, single, t, names) for t in targets)
         return hit if positive else not hit
     t = prop.type
     if t is T.SELECT:
-        same = value is not None and (
-            str(value) == str(target) or _option_name(prop, value) == str(target).lower()
-        )
+        name = names.get(value, "") if isinstance(value, str) else ""
+        same = value is not None and (str(value) == str(target) or name == str(target).lower())
         if op in {"contains", "not_contains"} and value is not None:
-            same = str(target).lower() in _option_name(prop, value)
+            same = str(target).lower() in name
         return same if op in {"equals", "contains"} else not same
     if t is T.MULTI_SELECT:
         ids = value if isinstance(value, list) else []
-        has = str(target) in ids or str(target).lower() in {_option_name(prop, v) for v in ids}
+        wanted = str(target).lower()
+        has = str(target) in ids or any(names.get(v) == wanted for v in ids)
         return has if op in {"contains", "equals"} else not has
     if t is T.DATE_RANGE:
         if not isinstance(value, dict):
@@ -1142,8 +1423,11 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def _sort_key(prop: DatabaseProperty, value: Any) -> tuple:
-    """(is_empty, key): empty values always sort last."""
+def _sort_key(prop: DatabaseProperty, value: Any, order: dict[str, int]) -> tuple:
+    """(is_empty, key): empty values always sort last.
+
+    ``order`` is where each option of a select comes in its property, made once for the
+    sort (not found again in the list of options for every value)."""
     if _is_empty(value) and prop.type is not T.CHECKBOX:
         return (1, 0)
     t = prop.type
@@ -1152,11 +1436,9 @@ def _sort_key(prop: DatabaseProperty, value: Any) -> tuple:
     if t is T.NUMBER:
         return (0, float(value))
     if t is T.SELECT:
-        order = [o["id"] for o in prop.config.get("options", [])]
-        return (0, order.index(value) if value in order else len(order))
+        return (0, order.get(value, len(order)))
     if t is T.MULTI_SELECT:
-        order = [o["id"] for o in prop.config.get("options", [])]
-        return (0, min((order.index(v) for v in value if v in order), default=len(order)))
+        return (0, min((order[v] for v in value if v in order), default=len(order)))
     if t in {T.PERSON, T.RELATION, T.FILE}:
         return (
             0,
@@ -1178,21 +1460,46 @@ def _sort_key(prop: DatabaseProperty, value: Any) -> tuple:
 def apply_view(
     props: list[DatabaseProperty], rows: list[LoadedRow], config: dict
 ) -> list[LoadedRow]:
-    """Filter (all conditions must hold) then sort rows by a view config."""
+    """Filter (all conditions must hold) then sort rows by a view config.
+
+    Every compare is counted as work, like the filters of a rollup: a view can have
+    twenty filters, each with a list of values, over rows that each hold a long list.
+    When the filters have done what a read may (``MAX_READ_WORK``), the rows not yet
+    compared are left out and a warning is logged."""
     by_id = {str(p.id): p for p in props}
+    work = Work(MAX_READ_WORK)
     for flt in config.get("filters") or []:
         prop = by_id.get(str(flt.get("property_id")))
         op = flt.get("op")
         if prop is None or op not in FILTER_OPS:
             continue  # filters on deleted properties are ignored
-        rows = [r for r in rows if _matches(prop, r.values.get(str(prop.id)), op, flt.get("value"))]
+        target = flt.get("value")
+        if not nested_within(target, FILTER_VALUE_LEVELS):
+            continue  # stored before values were checked: it cannot be compared
+        key, names, target_work = str(prop.id), _option_names(prop), _target_work(target)
+        kept = []
+        for row in rows:
+            value = row.values.get(key)
+            work.left -= _compare_work(value, *target_work)
+            if work.left <= 0:
+                log.warning(
+                    "A read computed more than one read may (view), at a filter on "
+                    "property %s of database %s: the rows from there on are left out.",
+                    prop.id,
+                    prop.database_id,
+                )
+                break
+            if _matches(prop, value, op, target, names):
+                kept.append(row)
+        rows = kept
     # Python's sort is stable: apply sorts from the least to the most significant.
     for srt in reversed(config.get("sorts") or []):
         prop = by_id.get(str(srt.get("property_id")))
         if prop is None:
             continue
         descending = srt.get("direction") == "desc"
-        keyed = [(_sort_key(prop, r.values.get(str(prop.id))), r) for r in rows]
+        order = {o["id"]: i for i, o in enumerate(prop.config.get("options", []))}
+        keyed = [(_sort_key(prop, r.values.get(str(prop.id)), order), r) for r in rows]
         filled = [(k[1], r) for k, r in keyed if k[0] == 0]
         empty = [r for k, r in keyed if k[0] == 1]
         filled.sort(key=lambda pair: pair[0], reverse=descending)
