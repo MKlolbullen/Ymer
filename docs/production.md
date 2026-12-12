@@ -118,6 +118,25 @@ generated secrets, which lock the existing data, and changes only `YMER_DOMAIN`,
   Paddle sandbox) move no real money. See [Billing](engineering/billing.md).
 - Alert receivers and backup settings, below.
 
+### Live editing
+
+The collab service needs no settings. These in `ymer.env` change how long it waits, in
+milliseconds; run `ymerctl restart` afterwards:
+
+- `YMER_COLLAB_REAUTH_MS` (60000): how often an open page has to prove that its user
+  still has access, so that a removed member loses open pages within about a minute.
+  `0` turns this off; access is then checked only when a page is opened.
+- `YMER_COLLAB_REAUTH_TIMEOUT_MS` (20000): how long an app has to answer that check
+  before it is disconnected and has to connect again.
+- `YMER_COLLAB_SAVE_RETRY_MS` (1000) and `YMER_COLLAB_SAVE_RETRY_MAX_MS` (30000): the
+  first and the longest pause before a save that failed is tried again.
+- `YMER_COLLAB_SHUTDOWN_GRACE_MS` (8000): how long a stop keeps trying to save what
+  could not be saved. Keep it under 10 seconds: Docker ends a container that long after
+  asking it to stop.
+
+A value that is not a number, or too small or too large to work, keeps the service from
+starting; `ymerctl compose logs collab` names the setting.
+
 ### Secrets
 
 Every secret lives in `ymer.env`, readable only by its owner (root for the package).
