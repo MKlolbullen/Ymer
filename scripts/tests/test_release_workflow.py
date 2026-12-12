@@ -515,9 +515,12 @@ class SmokePullTests(unittest.TestCase):
         bundle = self.root / "fixture/ymer-server-1.2.3"
         bundle.mkdir(parents=True)
         self.stub(bundle / "ymerctl", 'printf "ymerctl %s\\n" "$*" >> "$CALLS"\n'
-                  'if [ "$1" = compose ]; then\n'
+                  'if [ "$1" = init ]; then\n'
                   '  [ -n "${YMER_ENV_FILE:-}" ] && [ ! -e ymer.env ] || exit 43\n'
                   '  touch "$YMER_ENV_FILE"\n'
+                  'fi\n'
+                  'if [ "$1" = compose ]; then\n'
+                  '  [ -f "${YMER_ENV_FILE:-}" ] && [ ! -e ymer.env ] || exit 43\n'
                   '  count=$(grep -c "^ymerctl compose " "$CALLS")\n'
                   '  [ "$count" -gt "$FAILURES" ] || exit 37\n'
                   'fi\n'
@@ -541,7 +544,7 @@ class SmokePullTests(unittest.TestCase):
                                      capture_output=True, text=True)
                 self.assertEqual(run.returncode, 37 if failures == 3 else 42 if start_fail else 0,
                                  run.stderr)
-                expected = ["ymerctl compose pull postgres redis minio", "sleep 15",
+                expected = ["ymerctl init", "ymerctl compose pull postgres redis minio", "sleep 15",
                             "ymerctl compose pull postgres redis minio"]
                 expected += (["ymerctl start"] if failures == 1 else
                              ["sleep 30", "ymerctl compose pull postgres redis minio"])
