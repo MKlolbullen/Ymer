@@ -5,6 +5,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -560,14 +561,15 @@ class UploadedAssetsTests(unittest.TestCase):
         start = script.index("import json, os\n")
         end = script.index("\nPYASSETS", start)
         python = script[start:end]
-        for mutation in (None, "missing", "empty", "size", "duplicate", "published"):
+        for mutation in (None, "missing", "empty", "size", "duplicate", "published", "prerelease"):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 dist = root / "evidence" / "dist"
                 dist.mkdir(parents=True)
                 (dist / "fixture.apk").write_bytes(b"signed fixture")
                 asset = {"name": "fixture.apk", "size": len(b"signed fixture")}
-                data = {"assets": [asset], "isDraft": True, "url": "https://example.test/draft"}
+                data = {"assets": [asset], "isDraft": True, "isPrerelease": True,
+                        "url": "https://example.test/draft"}
                 if mutation == "missing":
                     data["assets"] = []
                 elif mutation == "empty":
@@ -578,11 +580,201 @@ class UploadedAssetsTests(unittest.TestCase):
                     data["assets"].append(asset.copy())
                 elif mutation == "published":
                     data["isDraft"] = False
+                elif mutation == "prerelease":
+                    data["isPrerelease"] = False
                 (root / "uploaded.json").write_text(json.dumps(data))
                 run = subprocess.run(["python3", "-c", python], cwd=root, capture_output=True, text=True,
                                      env={**os.environ, "GITHUB_STEP_SUMMARY": str(root / "summary"),
-                                          "PYTHONOPTIMIZE": ""})
+                                          "PRERELEASE": "true", "PYTHONOPTIMIZE": ""})
                 self.assertEqual(run.returncode == 0, mutation is None, run.stderr)
+
+    def test_existing_draft_gets_installing_notes_and_prerelease_flag(self):
+        # A draft saved on the Releases page (or left by an earlier attempt) keeps
+        # its text, gains the Installing section and takes the flag from the version.
+        signing = step_script("Say how the installers are signed")
+        publish = step_script("Create the draft release, or add the files to an existing one")
+        gh = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            with open(os.environ["CAPTURE"], "a") as capture:
+                capture.write(json.dumps(args) + "\\n")
+            if args[:2] == ["release", "view"] and "--jq" in args:
+                print("Notes the owner wrote on the Releases page.")
+            elif args[:2] == ["release", "view"]:
+                dist = "evidence/dist/"
+                assets = [{"name": n, "size": os.path.getsize(dist + n)}
+                          for n in sorted(os.listdir(dist))]
+                print(json.dumps({"isDraft": True, "url": "https://example.test/draft",
+                                  "isPrerelease": os.environ["PRERELEASE"] == "true",
+                                  "assets": assets}))
+            """)
+        for prerelease in ("true", "false"):
+            with self.subTest(prerelease=prerelease), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "bin").mkdir()
+                (root / "bin" / "gh").write_text(gh)
+                (root / "bin" / "gh").chmod(0o755)
+                guard = root / "scripts" / "security" / "release_evidence.py"
+                guard.parent.mkdir(parents=True)
+                guard.write_text('print("draft")\n')
+                (root / "evidence" / "dist").mkdir(parents=True)
+                (root / "evidence" / "dist" / "SHA256SUMS").write_text("fixture\n")
+                (root / "notes.md").write_text("")
+                env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                       "CAPTURE": str(root / "argv"), "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                       "GITHUB_REPOSITORY": "owner/repo", "RELEASE_TAG": "v1.0.4-rc.1",
+                       "VERSION": "1.0.4-rc.1", "PRERELEASE": prerelease,
+                       "WINDOWS_SIGNED": "false", "ANDROID_SIGNING": "test"}
+                for script in (signing, publish):
+                    run = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env,
+                                         capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                calls = [json.loads(line) for line in (root / "argv").read_text().splitlines()]
+                edits = [call for call in calls if call[:2] == ["release", "edit"]]
+                self.assertEqual(edits, [["release", "edit", "v1.0.4-rc.1",
+                                          "--notes-file", "body.md", f"--prerelease={prerelease}"]])
+                self.assertFalse(any(call[:2] == ["release", "create"] for call in calls))
+                body = (root / "body.md").read_text()
+                self.assertTrue(body.startswith("Notes the owner wrote on the Releases page."))
+                self.assertIn("## Installing", body)
+                self.assertIn("**Run anyway**", body)
+                # macOS 15 removed right-click > Open for apps that are not notarized.
+                self.assertIn("**Open Anyway**", body)
+                self.assertIn('xattr -dr com.apple.quarantine "/Applications/Ymer Desktop.app"',
+                              body)
+
+    def run_release_notes(self, root, existing=None, changelog_notes=""):
+        """Run the two notes steps against a stub gh; returns the gh calls."""
+        signing = step_script("Say how the installers are signed")
+        publish = step_script("Create the draft release, or add the files to an existing one")
+        gh = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            with open(os.environ["CAPTURE"], "a") as capture:
+                capture.write(json.dumps(args) + "\\n")
+            if args[:2] == ["release", "view"] and "--jq" in args:
+                sys.stdout.write(open("existing-body-fixture.md").read())
+            elif args[:2] == ["release", "view"]:
+                dist = "evidence/dist/"
+                assets = [{"name": n, "size": os.path.getsize(dist + n)}
+                          for n in sorted(os.listdir(dist))]
+                print(json.dumps({"isDraft": True, "url": "https://example.test/draft",
+                                  "isPrerelease": False, "assets": assets}))
+            """)
+        (root / "bin").mkdir()
+        (root / "bin" / "gh").write_text(gh)
+        (root / "bin" / "gh").chmod(0o755)
+        guard = root / "scripts" / "security" / "release_evidence.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text(f'print("{"missing" if existing is None else "draft"}")\n')
+        (root / "evidence" / "dist").mkdir(parents=True)
+        (root / "evidence" / "dist" / "SHA256SUMS").write_text("fixture\n")
+        (root / "notes.md").write_text(changelog_notes)
+        (root / "existing-body-fixture.md").write_text(existing or "")
+        (root / "argv").write_text("")
+        env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+               "CAPTURE": str(root / "argv"), "GITHUB_STEP_SUMMARY": str(root / "summary"),
+               "GITHUB_REPOSITORY": "owner/repo", "RELEASE_TAG": "v1.0.4", "VERSION": "1.0.4",
+               "PRERELEASE": "false", "WINDOWS_SIGNED": "true", "ANDROID_SIGNING": "release"}
+        for script in (signing, publish):
+            run = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        return [json.loads(line) for line in (root / "argv").read_text().splitlines()]
+
+    def test_new_draft_marks_its_installing_section_so_a_retry_can_replace_it(self):
+        start, end = "<!-- ymer-installing -->", "<!-- /ymer-installing -->"
+        for notes in ("### Fixed\n\n- A bug.\n", ""):
+            with self.subTest(notes=notes), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                calls = self.run_release_notes(root, changelog_notes=notes)
+                create = next(call for call in calls if call[:2] == ["release", "create"])
+                if notes:
+                    self.assertIn("--notes-file", create)
+                    body = (root / "body.md").read_text()
+                    self.assertTrue(body.startswith("### Fixed"))
+                else:
+                    self.assertIn("--generate-notes", create)
+                    body = create[create.index("--notes") + 1]
+                self.assertEqual((body.count(start), body.count(end)), (1, 1))
+                block = body.split(start, 1)[1].split(end, 1)[0]
+                self.assertTrue(block.startswith("\n## Installing\n"))
+                self.assertIn("sha256sum --check --ignore-missing SHA256SUMS", block)
+                self.assertEqual(body.count("## Installing"), 1)
+
+    def test_create_then_retry_leaves_one_installing_section(self):
+        # The real sequence: this job creates the draft, then runs again on it.
+        generated = "\n\n## What's Changed\n* A change\n"
+        for notes in ("### Fixed\n\n- A bug.\n", ""):
+            with self.subTest(notes=notes), tempfile.TemporaryDirectory() as temp:
+                first, second = Path(temp, "first"), Path(temp, "second")
+                first.mkdir()
+                second.mkdir()
+                calls = self.run_release_notes(first, changelog_notes=notes)
+                create = next(call for call in calls if call[:2] == ["release", "create"])
+                # GitHub puts its generated notes after the text given with --notes.
+                created = ((first / "body.md").read_text() if notes
+                           else create[create.index("--notes") + 1] + generated)
+                self.run_release_notes(second, existing=created, changelog_notes=notes)
+                body = (second / "body.md").read_text()
+                self.assertEqual(body.count("## Installing"), 1, body)
+                self.assertEqual(body.count("<!-- ymer-installing -->"), 1)
+                self.assertIn("A bug." if notes else "A change", body)
+                self.assertEqual(body.count("A bug."), 1 if notes else 0)
+
+    def test_draft_without_a_description_gets_the_changelog_notes(self):
+        notes = "### Fixed\n\n- A bug.\n"
+        # Only white space, or nothing but this job's own Installing section.
+        own = "<!-- ymer-installing -->\n## Installing\n\n- Old.\n<!-- /ymer-installing -->\n"
+        for existing in ("\n", own):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self.run_release_notes(root, existing=existing, changelog_notes=notes)
+                body = (root / "body.md").read_text()
+                self.assertTrue(body.startswith(notes), body)
+                self.assertEqual(body.count("## Installing"), 1)
+                self.assertNotIn("- Old.", body)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.run_release_notes(root, existing="My own notes.\n", changelog_notes=notes)
+            body = (root / "body.md").read_text()
+            self.assertTrue(body.startswith("My own notes."))
+            self.assertNotIn("A bug.", body)
+
+    def test_retry_replaces_the_installing_section_this_job_wrote(self):
+        # WINDOWS_SIGNED is true in these runs: the stale "not code-signed" line must go.
+        stale = ("## Installing\n\n- **Windows:** the installers are not code-signed.\n"
+                 "- Check any download with `sha256sum --check SHA256SUMS` and "
+                 "`gh attestation verify <file> --repo owner/repo`.\n")
+        marked = "<!-- ymer-installing -->\n" + stale + "<!-- /ymer-installing -->\n"
+        cases = {
+            # --generate-notes puts the block first; a CHANGELOG body has it last.
+            "unmarked first": stale + "\n## What's Changed\n* A change\n",
+            "unmarked last": "### Fixed\n\n- A bug.\n\n" + stale,
+            "marked": "### Fixed\n\n- A bug.\n\n" + marked,
+        }
+        for name, existing in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                calls = self.run_release_notes(root, existing=existing)
+                self.assertFalse(any(call[:2] == ["release", "create"] for call in calls))
+                body = (root / "body.md").read_text()
+                self.assertEqual(body.count("## Installing"), 1, body)
+                self.assertNotIn("not code-signed", body)
+                self.assertIn("--ignore-missing", body)
+                self.assertTrue("A change" in body or "A bug." in body)
+                self.assertEqual(body.count("<!-- ymer-installing -->"), 1)
+
+    def test_retry_keeps_an_installing_section_the_owner_wrote(self):
+        own = "## Installing\n\nRun the setup file.\n\n## Notes\n\nText.\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.run_release_notes(root, existing=own)
+            body = (root / "body.md").read_text()
+            self.assertTrue(body.startswith(own.rstrip()))
+            self.assertEqual(body.count("## Installing"), 2)
 
 
 if __name__ == "__main__":
