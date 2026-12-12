@@ -15,6 +15,7 @@ import { CollabNotice } from "./CollabNotice";
 import { colorFor, notify, useCollabSession, type CollabSession, type Notice } from "./collab";
 import { CommentsPanel, type Draft } from "./CommentsPanel";
 import { baseExtensions } from "./extensions";
+import { insertUploads } from "./insertFiles";
 import { downloadMarkdown } from "./markdownExport";
 import { printDocument } from "@/exports/files";
 import { Presence } from "./Presence";
@@ -107,18 +108,13 @@ function CollabEditor({
     const editor = editorRef.current;
     if (!editor || !list.length) return;
     setUploadError(null);
-    for (const file of list) {
-      try {
-        const stored = await uploadFile(page.workspace_id, page.id, file);
-        const node = stored.content_type.startsWith("image/") && stored.content_type !== "image/svg+xml"
-          ? { type: "image", attrs: { fileId: stored.id, alt: stored.filename } }
-          : { type: "fileAttachment", attrs: { fileId: stored.id, filename: stored.filename, size: stored.size_bytes } };
-        const chain = editor.chain().focus();
-        (at != null ? chain.insertContentAt(at, node) : chain.insertContent(node)).run();
-      } catch (e) {
-        setUploadError(`${file.name}: ${e instanceof Error ? e.message : "upload failed"}`);
-      }
-    }
+    await insertUploads(
+      editor,
+      list,
+      (file) => uploadFile(page.workspace_id, page.id, file),
+      at,
+      (file, e) => setUploadError(`${file.name}: ${e instanceof Error ? e.message : "upload failed"}`),
+    );
   };
   const insertFilesRef = useRef(insertFiles);
   insertFilesRef.current = insertFiles;

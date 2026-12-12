@@ -6,8 +6,7 @@ After=docker.service ymer.service
 
 [Service]
 Type=oneshot
-Environment=YMER_ENV_FILE=/etc/ymer/ymer.env
-Environment=YMER_BACKUP_DIR=/var/backups/ymer
-ExecStart=/opt/ymer/ymerctl backup
+# Through the wrapper, for the same settings and backup folder as ymer.service.
+ExecStart=/usr/bin/ymerctl backup
 Nice=10
 IOSchedulingClass=idle

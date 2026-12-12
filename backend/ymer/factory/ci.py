@@ -523,6 +523,13 @@ def auto_fix(
             "build the fix task yourself."
         )
         return None
+    # Starting a build locks the factory's row first (api/factory.py start_run), so a
+    # build someone starts as these checks fail is seen here, and not joined by a fix.
+    session.execute(
+        select(FactoryProject.page_id)
+        .where(FactoryProject.page_id == project.page_id)
+        .with_for_update()
+    )
     if session.scalar(
         select(func.count()).where(
             FactoryRun.factory_id == project.page_id, FactoryRun.status.in_(ACTIVE_RUN_STATUSES)

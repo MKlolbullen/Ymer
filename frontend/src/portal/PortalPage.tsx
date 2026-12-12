@@ -153,18 +153,42 @@ function Brief({ token, project }: { token: string; project: PortalProject }) {
   );
 }
 
+/** What holds a release's download back: a payment the customer can make, or one only the team can let go. */
+type DownloadWait = "payment" | "team" | null;
+
+export function ReleaseDownload({ token, number, waitsFor }: { token: string; number: number; waitsFor: DownloadWait }) {
+  if (waitsFor === null) {
+    return (
+      <a className={plain} href={portalDownloadUrl(token, number)} rel="noreferrer">
+        <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />Download
+      </a>
+    );
+  }
+  // A refunded or ended payment still holds the download, but nothing the customer pays opens it.
+  const forTeam = waitsFor === "team";
+  return (
+    <span
+      className={`${plain} cursor-not-allowed opacity-50`}
+      title={forTeam ? "The download is on hold for now. The team can open it for you." : "The download opens once the payment is made."}
+    >
+      <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />
+      {forTeam ? "Download on hold" : "Download after payment"}
+    </span>
+  );
+}
+
 function Release({
   token,
   release,
   latest,
   canChange,
-  waitsForPayment,
+  waitsFor,
 }: {
   token: string;
   release: PortalRelease;
   latest: boolean;
   canChange: boolean;
-  waitsForPayment: boolean;
+  waitsFor: DownloadWait;
 }) {
   const { accept, changes, preview } = usePortalActions(token);
   const [asking, setAsking] = useState(false);
@@ -207,15 +231,7 @@ function Release({
             <Icon icon={ExternalLink} size={14} className="mr-1 inline-block align-[-2px]" />Try it
           </button>
         )}
-        {waitsForPayment ? (
-          <span className={`${plain} cursor-not-allowed opacity-50`} title="The download opens once the payment is made.">
-            <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />Download after payment
-          </span>
-        ) : (
-          <a className={plain} href={portalDownloadUrl(token, release.number)} rel="noreferrer">
-            <Icon icon={Download} size={14} className="mr-1 inline-block align-[-2px]" />Download
-          </a>
-        )}
+        <ReleaseDownload token={token} number={release.number} waitsFor={waitsFor} />
         {latest && release.decision !== "accepted" && (
           <button className={button} disabled={accept.isPending} onClick={() => accept.mutate({ number: release.number, comment: "" })}>
             Accept this release
@@ -391,7 +407,7 @@ export function PortalPage() {
                   release={r}
                   latest={r.number === latest}
                   canChange={p.can_request_changes && r.number === latest}
-                  waitsForPayment={p.delivery_waits_for_payment}
+                  waitsFor={p.delivery_waits_for_team ? "team" : p.delivery_waits_for_payment ? "payment" : null}
                 />
               ))}
             </ul>

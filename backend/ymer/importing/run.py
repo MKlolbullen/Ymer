@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from botocore.exceptions import BotoCoreError, ClientError
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ymer.ai.generate import create_database, mindmap_state
@@ -32,6 +32,7 @@ from ymer.models import (
     PageType,
     PropertyType,
 )
+from ymer.pages import MAX_POSITION, next_position
 
 MAX_DATABASE_PROPERTIES = 40
 MAX_DATABASE_ROWS = 5000
@@ -74,16 +75,6 @@ class Result:
         }
 
 
-def _next_position(session: Session, target: Target) -> int:
-    parent = (
-        Page.parent_id.is_(None) if target.parent_id is None else Page.parent_id == target.parent_id
-    )
-    current = session.scalar(
-        select(func.max(Page.position)).where(Page.workspace_id == target.workspace_id, parent)
-    )
-    return (current or 0) + 1
-
-
 class _Runner:
     def __init__(self, session: Session, plan: Plan, target: Target) -> None:
         self.session = session
@@ -103,7 +94,7 @@ class _Runner:
                 parent_id=parent_id,
                 type=node.kind,
                 title=node.title,
-                position=start + i,
+                position=min(start + i, MAX_POSITION),
                 created_by_id=self.target.user_id,
             )
             self.session.add(page)
@@ -182,7 +173,7 @@ class _Runner:
         index_document(self.session, self.pages[node.id], state)
 
     def run(self) -> Result:
-        start = _next_position(self.session, self.target)
+        start = next_position(self.session, self.target.workspace_id, self.target.parent_id)
         self.create_pages(self.plan.roots, self.target.parent_id, start)
         self.session.flush()
         for node in self.plan.nodes():

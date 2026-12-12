@@ -43,11 +43,13 @@ Source: "..\assets\ymer.ico"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{userprograms}\Ymer\Start Ymer"; Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\ymerctl.ps1"" launch"; \
   WorkingDir: "{app}"; IconFilename: "{app}\ymer.ico"; Comment: "Start Ymer and open it in the browser"
+; "menu" makes ymerctl.ps1 wait for Enter after an error, so the message can be read
+; before the window closes.
 Name: "{userprograms}\Ymer\Stop Ymer"; Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\ymerctl.ps1"" stop"; \
+  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\ymerctl.ps1"" menu stop"; \
   WorkingDir: "{app}"; IconFilename: "{app}\ymer.ico"; Comment: "Stop Ymer (your data is kept)"
 Name: "{userprograms}\Ymer\Update Ymer"; Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\ymerctl.ps1"" update"; \
+  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\ymerctl.ps1"" menu update"; \
   WorkingDir: "{app}"; IconFilename: "{app}\ymer.ico"; Comment: "Download this version's images and restart"
 Name: "{userprograms}\Ymer\Ymer settings"; Filename: "notepad.exe"; Parameters: """{app}\ymer.env"""; \
   Comment: "Edit Ymer's settings, then Stop and Start Ymer"

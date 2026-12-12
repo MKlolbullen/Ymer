@@ -44,6 +44,9 @@ class FakeProvider:
     def cancel_subscription(self, request: Any) -> tuple[datetime | None, bool]:
         return datetime.now(UTC), True
 
+    def refund_aliases(self, event: ProviderEvent) -> list[str]:
+        return []
+
 
 def period_end(request: Any) -> datetime:
     days = 365 if request.interval == "year" else 30

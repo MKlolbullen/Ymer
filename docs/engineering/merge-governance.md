@@ -1,6 +1,6 @@
 # YM-01-03 — Merge governance
 
-Status: proposed configuration, NOT active enforcement. GitHub App access to repository administration is unavailable (403). Do not mark the ticket complete until activation and acceptance are independently verified.
+Status (checked 2026-12-11 with `gh api repos/MKlolbullen/Ymer/rulesets`): **active**. Ruleset 28756098 "Ymer main — engineering gate" protects `refs/heads/main`: pull request required with **0** approvals (not the 1 proposed below), review threads resolved, stale approvals dismissed, strict required checks Backend, Frontend, Collab and Native relay, no deletion or force push, no bypass actors. Ruleset 28226075 named below no longer exists. Release tags `refs/tags/v*` are covered by 28756058 "Immutable Ymer release tags" (no update or deletion, no bypass actors) and 28871054 "rules" (no deletion or force push). The rest of this page is the original proposal and activation plan, kept as a record; the acceptance matrix has not been recorded.
 
 ## Baseline (2026-12-03)
 

@@ -9,7 +9,10 @@ Routes, under ``/api/workspaces/<ws>/factories/<factory page id>``:
                                       forget_host_key?}: where the app is deployed (editor)
 - ``POST   /deploy/check``            try the SSH target: connect and ask Docker (editor)
 - ``POST   /releases/<n>/deploy``     deploy release n there (editor)
-- ``DELETE /deploy``                  take the live app down; its data is kept (editor)
+- ``DELETE /deploy``                  take the live app down; its data is kept (editor).
+                                      ``?confirm_reconcile=true`` after an uncertain SSH
+                                      cutover; with ``&abandon_remote=true`` the server is
+                                      given up without contacting it (workspace owner)
 
 The SSH private key is write-only: it is kept encrypted and never sent back, only its
 public half (to add to the server's ``authorized_keys``).
@@ -142,8 +145,7 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
         .where(FactoryDeployTarget.factory_id == project.page_id)
         .with_for_update()
     ).first()
-    if deploy.reconciliation_required(db_session, project.page_id):
-        raise Conflict("Reconcile the uncertain SSH deployment before changing its target.")
+    uncertain = deploy.reconciliation_required(db_session, project.page_id)
     busy = deploy.live_deployment(db_session, project.page_id) or deploy.in_progress(
         db_session, project.page_id
     )
@@ -160,7 +162,8 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
                 secrets.load(body.private_key)
     except ValueError as exc:
         raise UnprocessableEntity(str(exc)) from exc
-    if target is not None and busy is not None:
+    before = None
+    if target is not None:
         before = (
             ("hosted", target.name)
             if target.kind == DeployKind.HOSTED.value
@@ -172,11 +175,26 @@ def set_target(workspace_id: uuid.UUID, page_id: uuid.UUID):
                 target.public_port,
             )
         )
-        if before != where:
-            raise Conflict(
-                "The app is deployed (or deploying) where it is now. Take it down first, "
-                "then move it (or change its port)."
-            )
+    if uncertain:
+        # Nothing about where the app runs may change until the cutover is reconciled.
+        # How Ymer reaches that same server may (a new key, or forgetting the host key
+        # of a server that was rebuilt): without it the reconciliation could never run.
+        # Such a repair carries everything else as it is stored, the address people
+        # open and deploying on acceptance included.
+        repair = bool(body.private_key or body.new_key or body.forget_host_key)
+        same = (
+            body.kind == DeployKind.SSH.value
+            and before == where
+            and public_url == target.public_url
+            and body.auto_on_accept == target.auto_on_accept
+        )
+        if not repair or not same:
+            raise Conflict("Reconcile the uncertain SSH deployment before changing its target.")
+    if before is not None and busy is not None and before != where:
+        raise Conflict(
+            "The app is deployed (or deploying) where it is now. Take it down first, "
+            "then move it (or change its port)."
+        )
     if body.kind == DeployKind.HOSTED.value:
         clash = db_session.scalars(
             select(FactoryDeployTarget).where(
@@ -335,23 +353,31 @@ def deploy_release(workspace_id: uuid.UUID, page_id: uuid.UUID, number: int):
 def take_down(workspace_id: uuid.UUID, page_id: uuid.UUID):
     scope = scope_for(workspace_id)
     page, project = _factory(scope, page_id, Role.EDITOR)
+    abandon = request.args.get("abandon_remote") == "true"
+    if abandon:
+        # Closing the record of an app that may still run somewhere is the owner's call.
+        scope.require_workspace_role(Role.OWNER)
     try:
         rows = deploy.take_down(
             db_session,
             project.page_id,
             _targets(),
             confirm_reconcile=request.args.get("confirm_reconcile") == "true",
+            abandon_remote=abandon,
         )
     except deploy.DeployError as exc:
         db_session.rollback()
         raise Conflict(str(exc)) from exc
     if rows:
+        details: dict = {"deployments": [str(r.id) for r in rows]}
+        if abandon:
+            details["host"] = deploy.ssh_host_of(deploy.target_for(db_session, project.page_id))
         audit.record(
-            "factory.undeploy",
+            "factory.deploy_abandon" if abandon else "factory.undeploy",
             actor=current_user(),
             workspace_id=workspace_id,
             target=("page", page.id),
-            details={"deployments": [str(r.id) for r in rows]},
+            details=details,
             commit=True,
         )
     return jsonify(_state(page, project))

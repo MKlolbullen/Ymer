@@ -583,6 +583,22 @@ def test_generate_a_database_from_pasted_text(client, team):
 
 
 @pytest.mark.db
+def test_a_generated_page_goes_after_its_siblings(client, team):
+    # As any new page does (ymer.pages.next_position); it used to be given position 0,
+    # which after a drag and drop in the tree showed it second.
+    for position, title in enumerate(("first", "second", "third")):
+        make_page(team.ws, title).position = position
+    db_session.commit()
+    resp = client.post(
+        f"{team.base}/ai/generate",
+        json={"kind": "database", "text": "# Q1\n- Alpha", "title": "Launches"},
+        headers=team.editor.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    assert resp.get_json()["page"]["position"] == 3
+
+
+@pytest.mark.db
 def test_generate_checks_both_pages(client, team):
     source = make_page(team.ws, "Notes")
     store(client, source, NOTES)

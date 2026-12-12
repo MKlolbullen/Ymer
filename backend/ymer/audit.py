@@ -15,6 +15,7 @@ from sqlalchemy import delete
 
 from ymer.db import db_session
 from ymer.models import AuditEvent, User
+from ymer.text import storable_text
 
 
 def record(
@@ -32,7 +33,8 @@ def record(
         from ymer.ratelimit import client_ip
 
         ip = client_ip()[:64]
-        user_agent = (request.headers.get("User-Agent") or "")[:300] or None
+        # A header is text from outside like any other (see ymer.text).
+        user_agent = storable_text(request.headers.get("User-Agent") or "")[:300] or None
     event = AuditEvent(
         actor_id=actor_id,
         workspace_id=workspace_id,

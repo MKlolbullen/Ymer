@@ -27,6 +27,8 @@ from the reader. People are written as member ids or ``{"name"}`` and read back 
 are ``{start, end}``. Rollups and formulas are read-only. See :mod:`ymer.databases`.
 """
 
+import math
+import sys
 import uuid
 from typing import Any, Literal
 
@@ -37,13 +39,14 @@ from werkzeug.exceptions import BadRequest, Forbidden, NotFound
 
 from ymer.ai.indexing import mark_dirty
 from ymer.api.pages import page_json
-from ymer.api.validation import InvalidBody, parse_body
+from ymer.api.validation import InvalidBody, Position, parse_body
 from ymer.api.workspaces import scope_for
 from ymer.auth import current_user, login_required
 from ymer.charts import ChartConfig, ChartError, chart_data
 from ymer.databases import (
     CONVERTIBLE_TYPES,
     FILTER_OPS,
+    FILTER_VALUE_LEVELS,
     ROLLUP_FUNCTIONS,
     STORED_TYPES,
     InvalidValue,
@@ -54,6 +57,7 @@ from ymer.databases import (
     clean_value,
     convert_value,
     names_to_members,
+    nested_within,
     next_row_position,
     properties_of,
     relation_target_id,
@@ -75,6 +79,7 @@ from ymer.models import (
     Role,
     ViewType,
 )
+from ymer.pages import MAX_POSITION
 from ymer.permissions import WorkspaceScope
 
 T = PropertyType
@@ -121,10 +126,18 @@ def view_json(view: DatabaseView) -> dict:
     }
 
 
+def _sendable(position: float) -> float:
+    """A row's position as JSON can carry it. One stored as NaN or Infinity, before
+    those were refused, is the largest number there is, on the side where it sorts."""
+    if math.isfinite(position):
+        return position
+    return -sys.float_info.max if position == -math.inf else sys.float_info.max
+
+
 def row_json(lr: LoadedRow) -> dict:
     return {
         "id": str(lr.row.id),
-        "position": lr.row.position,
+        "position": _sendable(lr.row.position),
         "values": lr.values,
         "created_at": lr.row.created_at.isoformat() if lr.row.created_at else None,
         "updated_at": lr.row.updated_at.isoformat() if lr.row.updated_at else None,
@@ -178,7 +191,9 @@ def _escape_like(text: str) -> str:
 
 class RowBody(BaseModel):
     values: dict[str, Any] = Field(default_factory=dict)
-    position: float | None = None
+    # Python reads NaN and Infinity where JSON has a number, and writes them back as
+    # such: one row stored at NaN made every list of the database's rows unreadable.
+    position: float | None = Field(default=None, allow_inf_nan=False)
 
 
 def _write_values(
@@ -395,7 +410,7 @@ class UpdatePropertyBody(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     type: PropertyType | None = None
     config: dict[str, Any] | None = None
-    position: int | None = None
+    position: Position | None = None
 
 
 def _get_property(page: Page, prop_id: uuid.UUID) -> DatabaseProperty:
@@ -445,6 +460,9 @@ def _property_in(database_id: uuid.UUID | None, raw: Any, what: str) -> Database
     return prop
 
 
+TOO_NESTED = "A filter's value cannot be nested this deeply."
+
+
 def _clean_rollup_filters(
     raw: Any, there: uuid.UUID | None, here: uuid.UUID, what: str
 ) -> list[dict]:
@@ -475,6 +493,8 @@ def _clean_rollup_filters(
                     'A {"this": …} filter value must be a property of this database.'
                 )
             value = {"this": str(mine.id)}
+        elif not nested_within(value, FILTER_VALUE_LEVELS):
+            raise InvalidValue(TOO_NESTED)
         out.append({"property_id": str(prop.id), "op": op, "value": value})
     return out
 
@@ -545,7 +565,14 @@ def _next_property_position(database_id: uuid.UUID) -> int:
             DatabaseProperty.database_id == database_id
         )
     )
-    return (top if top is not None else -1) + 1
+    return _after(top)
+
+
+def _after(top: int | None) -> int:
+    """The position after ``top``, the largest one there (None: nothing is there). After
+    the largest number the column holds it is that again, level with it: what is level
+    shows by age."""
+    return min((top if top is not None else -1) + 1, MAX_POSITION)
 
 
 @databases_bp.post("/properties")
@@ -744,7 +771,7 @@ def delete_property(workspace_id: uuid.UUID, database_id: uuid.UUID, prop_id: uu
         raise BadRequest("The title property cannot be deleted.")
     key = str(prop.id)
     if prop.type is T.RELATION:
-        _detach_relation(prop)
+        _detach_relation(scope, prop)
     elif prop.type in STORED_TYPES:
         for row in db_session.scalars(
             select(DatabaseRow).where(
@@ -758,17 +785,28 @@ def delete_property(workspace_id: uuid.UUID, database_id: uuid.UUID, prop_id: uu
     return "", 204
 
 
-def _detach_relation(prop: DatabaseProperty) -> None:
+def _detach_relation(scope: WorkspaceScope, prop: DatabaseProperty) -> None:
     """Deleting either half of a two-way relation removes the whole relation.
 
-    The links are stored under the owning half, so they go with it (FK cascade).
+    The links are stored under the owning half, so they go with it (FK cascade). The
+    other half is a property of another database, so like creating the pair this needs
+    edit access there too.
     """
     other_id = prop.config.get("reverse_property_id") or prop.config.get("reverse_of")
     if not other_id:
         return
     other = db_session.get(DatabaseProperty, uuid.UUID(other_id))
-    if other is not None:
-        db_session.delete(other)
+    if other is None:
+        return
+    if other.database_id != prop.database_id:
+        try:
+            _database(scope, other.database_id, Role.EDITOR)
+        except (NotFound, Forbidden) as exc:
+            raise Forbidden(
+                "This relation is two-way: deleting it also removes its other half, "
+                "which needs edit access to the related database."
+            ) from exc
+    db_session.delete(other)
 
 
 # --- views ----------------------------------------------------------------------------
@@ -789,6 +827,13 @@ class Filter(BaseModel):
     def _known_op(cls, value: str) -> str:
         if value not in FILTER_OPS:
             raise ValueError(f"op must be one of {', '.join(sorted(FILTER_OPS))}.")
+        return value
+
+    @field_validator("value")
+    @classmethod
+    def _not_nested_without_end(cls, value: Any) -> Any:
+        if not nested_within(value, FILTER_VALUE_LEVELS):
+            raise ValueError(TOO_NESTED)
         return value
 
 
@@ -812,7 +857,7 @@ class UpdateViewBody(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     type: ViewType | None = None
     config: ViewConfig | None = None
-    position: int | None = None
+    position: Position | None = None
 
 
 def _get_view(page: Page, view_id: uuid.UUID | str) -> DatabaseView:
@@ -849,7 +894,7 @@ def create_view(workspace_id: uuid.UUID, database_id: uuid.UUID):
         name=body.name.strip() or body.type.value.title(),
         type=body.type,
         config=_config_json(body.config),
-        position=(top if top is not None else -1) + 1,
+        position=_after(top),
     )
     db_session.add(view)
     db_session.commit()

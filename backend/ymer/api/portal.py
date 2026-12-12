@@ -983,11 +983,15 @@ def customer_live_preview(secret: str):
 @public_bp.get("/portal/<secret>/releases/<int:number>/download")
 def customer_download(secret: str, number: int):
     from ymer.api.factory_deliver import _delivered_files
-    from ymer.billing.service import gate_problem
+    from ymer.billing.service import delivery_hold
 
     customer, page, project = _project(secret, write=True)
     release = _customer_release(customer, project, number)
-    if gate_problem(db_session, customer.id, "delivery"):
+    hold = delivery_hold(db_session, customer.id)
+    if hold == "team":
+        # Held by a payment that was refunded or ended: nothing the customer pays opens it.
+        raise Conflict("The download is on hold for now. The team can open it for you.")
+    if hold:
         raise Conflict("The download opens once the payment the team asked for is made.")
     folder = f"{slug(page.title)}-release-{release.number}"
     data = zip_bytes(_delivered_files(page, release), folder)

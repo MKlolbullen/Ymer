@@ -2,6 +2,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api, ApiError } from "./api";
+import { appFileUrl } from "./app";
 import type {
   ChartConfig,
   ChartData,
@@ -462,7 +463,9 @@ export function useFile(workspaceId: string, pageId: string, fileId: string | nu
   return useQuery({
     queryKey: keys.file(workspaceId, pageId, fileId ?? ""),
     queryFn: () =>
-      api<{ file: StoredFile }>(`${pg(workspaceId, pageId)}/files/${fileId}`).then((r) => r.file),
+      api<{ file: StoredFile }>(`${pg(workspaceId, pageId)}/files/${fileId}`).then(async ({ file }) =>
+        file.url ? { ...file, url: await appFileUrl(file.url) } : file,
+      ),
     enabled: !!fileId,
     staleTime: 4 * 60 * 1000,
     refetchInterval: 4 * 60 * 1000,

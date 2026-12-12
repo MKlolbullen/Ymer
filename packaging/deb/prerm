@@ -1,7 +1,12 @@
 #!/bin/sh
 set -e
-if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
-  systemctl disable --now ymer-backup.timer >/dev/null 2>&1 || true
-  systemctl disable --now ymer.service >/dev/null 2>&1 || true
+if [ "$1" = remove ]; then
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now ymer-backup.timer >/dev/null 2>&1 || true
+    systemctl disable --now ymer.service >/dev/null 2>&1 || true
+  fi
+  # Stopping the unit stops nothing when its last start failed (or without systemd), and
+  # the containers would outlive the package: they restart by themselves.
+  /usr/bin/ymerctl stop >/dev/null 2>&1 || true
 fi
 exit 0

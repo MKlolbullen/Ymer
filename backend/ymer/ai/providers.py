@@ -128,28 +128,45 @@ class AnthropicProvider:
         if self.fallbacks:
             kwargs["betas"] = [self.FALLBACK_BETA]
             kwargs["fallbacks"] = "default"
-        errors = self._anthropic
         try:
             with self.client.beta.messages.stream(**kwargs) as stream:
                 message = stream.get_final_message()
-        except errors.AuthenticationError as exc:
-            raise AiError("The AI provider rejected the API key.") from exc
-        except errors.RateLimitError as exc:
-            raise AiTransient(
-                "The AI provider is rate limiting requests. Try again shortly."
-            ) from exc
-        except errors.APIStatusError as exc:
-            log.warning("Claude request failed: %s", exc.status_code)
-            error = AiTransient if exc.status_code in RETRY_STATUS else AiError
-            raise error(f"The AI provider answered with an error ({exc.status_code}).") from exc
-        except errors.APIConnectionError as exc:
-            raise AiTransient("Could not reach the AI provider.") from exc
+        except (self._anthropic.APIStatusError, self._anthropic.APIConnectionError) as exc:
+            raise claude_error(self._anthropic, exc) from exc
         if message.stop_reason == "refusal":
             raise AiRefused("The model declined this request.")
         text = "".join(block.text for block in message.content if block.type == "text")
         if message.stop_reason == "max_tokens" and request.schema is not None:
             raise AiError("The answer was too long and got cut off. Try with less text.")
         return text
+
+
+# What the Messages API calls a failure that is not the request's fault. A stream that
+# breaks after it began reports one of these on a 200 answer, so the status alone is
+# not enough to tell.
+CLAUDE_RETRY_TYPES = frozenset(
+    {"rate_limit_error", "overloaded_error", "api_error", "timeout_error"}
+)
+
+
+def claude_error(errors: Any, exc: Exception) -> AiError:
+    """The error to raise for a failed Claude request (``errors`` is the SDK module).
+    One place for requests and build steps, so both agree on what is worth another try:
+    rate limits, an overloaded or failing provider, and one that cannot be reached."""
+    if isinstance(exc, errors.AuthenticationError):
+        return AiError("The AI provider rejected the API key.")
+    if isinstance(exc, errors.RateLimitError):
+        return AiTransient("The AI provider is rate limiting requests. Try again shortly.")
+    if isinstance(exc, errors.APIStatusError):
+        log.warning("Claude request failed: %s %s", exc.status_code, exc.type or "")
+        if exc.status_code >= 400:
+            retry = exc.status_code in RETRY_STATUS
+            text = f"The AI provider answered with an error ({exc.status_code})."
+        else:
+            retry = exc.type in CLAUDE_RETRY_TYPES
+            text = f"The AI provider stopped answering ({exc.type or 'error'})."
+        return (AiTransient if retry else AiError)(text)
+    return AiTransient("Could not reach the AI provider.")  # connection errors, timeouts
 
 
 # --- OpenAI-compatible (local models and gateways) -------------------------------------
@@ -170,8 +187,9 @@ class _NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-# Answers worth one more try: rate limits and overloaded or restarting servers.
-RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# Answers worth one more try: rate limits and overloaded or restarting servers
+# (529 is how Anthropic says "overloaded").
+RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 
 def _post_json(url: str, body: dict, api_key: str | None, timeout: float, retries: int = 0) -> dict:

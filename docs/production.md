@@ -156,7 +156,9 @@ encrypted), holding:
 The database is dumped first and the files copied after it, so every file the dump
 refers to is in the copy (a file deleted while the backup runs may be missing; one
 uploaded meanwhile may be extra). Redis holds only rate-limit counters and worker
-heartbeats and is not backed up. `ymerctl update` takes a backup before pulling new images.
+heartbeats and is not backed up. `ymerctl update` (the Linux `ymerctl`) takes a backup before pulling new images,
+and so does upgrading the `.deb` package (see [Upgrades](#7-upgrades)). The Windows
+`ymerctl.ps1` has no backup command, and its `update` takes no backup.
 
 Settings:
 
@@ -233,17 +235,28 @@ YMER_SMTP_USER=...
 YMER_SMTP_PASSWORD=...
 ```
 
+Alert emails need `YMER_SMTP_HOST` and `YMER_SMTP_FROM`: Alertmanager rejects an email
+receiver without them and would then send no alert at all, so `ymerctl` leaves the email
+out (with a warning) and `ymerctl check` fails until both are set. A host without a port
+means port 587, for alert emails as for Ymer's own.
+
+Alertmanager stops if it cannot read a setting (a webhook that is not a URL, for
+example). `ymerctl start` then ends with exit code 3 and names it, as it does for any
+side service that does not stay up; Ymer itself keeps running.
+
 **What alerts.** The rules are in `monitoring/alerts.yml`:
 
 | Alert | Fires when | Severity |
 | --- | --- | --- |
 | YmerApiDown | the API has not answered a scrape for 2 minutes | critical |
 | YmerCollabDown | the live-editing service has not answered for 2 minutes | critical |
+| YmerCollabCannotSave | the live-editing service has held unsaved documents in memory for 5 minutes | critical |
+| YmerCollabSaveErrors | a save from the live-editing service to the API failed in the last 10 minutes | warning |
 | YmerDependencyDown | the API cannot reach Postgres, Redis or MinIO for 2 minutes | critical |
 | YmerDiskSpaceLow | less than 10% of the root disk is free | critical |
 | YmerHighErrorRate | over 5% of API requests return 5xx for 10 minutes | warning |
 | YmerSlowRequests | the 95th percentile of non-AI requests is over 2 s for 15 minutes | warning |
-| YmerWorkerStalled | the AI or Factory worker has not reported in for 5 minutes | warning |
+| YmerWorkerStalled | the AI or Factory worker process has not reported in for 5 minutes (not running, or cannot reach Redis; a worker that runs but is stuck shows up as a build or index backlog, if at all) | warning |
 | YmerSearchIndexBacklog | a page has waited over 30 minutes to be indexed | warning |
 | YmerFactoryBuildsWaiting | builds are queued and none has run for 30 minutes | warning |
 | YmerBackupMissing | no successful backup in 26 hours | warning |
@@ -263,8 +276,11 @@ and MinIO are all fine and 503 otherwise.
   status, queue depths, worker heartbeats, account totals). It is outside `/api`, so
   the public nginx answers 404 for it. Set `YMER_METRICS_TOKEN` to require a bearer
   token as well.
-- Collab: `GET /metrics` on `collab:1234` (connections, loaded documents, saves, failed
-  saves, refused connections).
+- Collab: `GET /metrics` on `collab:1234` (connections, loaded documents, documents
+  waiting to be saved, saves, failed saves, refused connections, connections closed after
+  access was taken away). The public nginx answers 404 for `/collab/metrics`, and the
+  service itself answers 404 to requests that carry reverse-proxy headers
+  (`X-Forwarded-For`, `Via`, ...), so scrape it directly.
 
 ## 5. Logs
 
@@ -294,7 +310,8 @@ ymerctl check
 
 It checks the settings file's permissions, HTTPS, cookies, secrets, DNS, sign-up mode,
 the AI and Factory settings, backup age, encryption and off-site copies, whether alerts
-have a receiver, that every service runs and is healthy, and that
+have a receiver, that every service runs, stays up (it watches for 15 seconds, to catch
+one that is restarted in a loop) and is healthy, and that
 `https://<domain>/api/health` answers with a valid certificate. Fix every `FAIL` line;
 `WARN` lines are choices to make on purpose.
 
@@ -310,5 +327,13 @@ Then:
 
 Download the new bundle or package. For the bundle, copy `ymer.env` into the new folder
 and run `ymerctl update` there; for the package, `sudo apt install ./ymer_<version>_all.deb`.
-`update` backs up first, pulls the new images, applies migrations and restarts. To go
-back, install the previous version and restore the backup taken before the update.
+`update` backs up first (also when the old bundle is stopped), pulls the new images,
+applies migrations and restarts; if the backup fails, it stops before changing anything.
+The package backs up to `/var/backups/ymer` before it restarts Ymer on the new version;
+if that backup fails it prints a warning and upgrades anyway. To go back, install the
+previous version and restore the backup taken before the update. On Windows,
+`ymerctl.ps1 update` takes no backup.
+
+An installation built from source with `install-ymer.sh --build` is updated by running
+the installer with `--build` again. `ymerctl update` refuses there: the images were built
+on the server and are in no registry to pull from.

@@ -20,6 +20,21 @@ groups:
           summary: Live editing is down
           description: The collab service has not answered for 2 minutes. Documents cannot be opened or saved. Check `ymerctl logs collab`.
 
+      - alert: YmerCollabCannotSave
+        expr: ymer_collab_unsaved_documents > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: Live editing cannot save documents
+          description: "The collab service has held {{ $value }} document(s) in memory for 5 minutes because the API would not store them. A failed save is repeated every 30 seconds at most, a save the API refuses (wrong collab secret, document over the size limit) every 5 minutes; do not restart collab before they are saved. Check `ymerctl logs api` and `ymerctl logs collab`."
+
+      - alert: YmerCollabSaveErrors
+        expr: increase(ymer_collab_store_errors_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Saving a live document failed
+          description: "A save from the collab service to the API failed in the last 10 minutes. It is retried by itself; look at `ymerctl logs collab` if this keeps firing."
+
       - alert: YmerDependencyDown
         expr: ymer_dependency_up == 0
         for: 2m
@@ -67,7 +82,7 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "The {{ $labels.worker }} has stopped"
-          description: "It last reported in {{ $value | humanizeDuration }} ago. Check `ymerctl logs {{ $labels.worker }}`."
+          description: "It last reported in {{ $value | humanizeDuration }} ago: its process is not running or cannot reach Redis. Check `ymerctl logs {{ $labels.worker }}`. A worker that runs but is stuck does not raise this alert; look for a build or index backlog (YmerFactoryBuildsWaiting, YmerSearchIndexBacklog)."
 
       - alert: YmerSearchIndexBacklog
         expr: ymer_ai_index_queue_oldest_seconds > 1800

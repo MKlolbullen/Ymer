@@ -265,6 +265,19 @@ function SshSetup({ page, state }: { page: Page; state: DeployState }) {
   const { check, saveTarget } = useDeployActions(page.workspace_id, page.id);
   const [copied, setCopied] = useState<"no" | "yes" | "failed">("no");
   const result = check.data;
+  // A change to how Ymer reaches this same server. Everything else is sent as it is
+  // stored: while a cutover is uncertain the server accepts nothing else.
+  const repair = (what: Pick<DeployTargetInput, "forget_host_key" | "new_key">) =>
+    saveTarget.mutate({
+      kind: "ssh",
+      host: t.host ?? "",
+      port: t.port,
+      user: t.user ?? "",
+      public_port: t.public_port,
+      public_url: t.public_url ?? undefined,
+      auto_on_accept: t.auto_on_accept,
+      ...what,
+    });
   return (
     <div className="space-y-2 rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
       {t.public_key && (
@@ -323,20 +336,25 @@ function SshSetup({ page, state }: { page: Page; state: DeployState }) {
             type="button"
             className={quiet}
             disabled={saveTarget.isPending}
-            onClick={() =>
-              saveTarget.mutate({
-                kind: "ssh",
-                host: t.host ?? "",
-                port: t.port,
-                user: t.user ?? "",
-                public_port: t.public_port,
-                public_url: t.public_url ?? undefined,
-                auto_on_accept: t.auto_on_accept,
-                forget_host_key: true,
-              })
-            }
+            onClick={() => repair({ forget_host_key: true })}
           >
             Forget the host key (server rebuilt)
+          </button>
+        )}
+        {/* The form that holds the key is closed while a cutover is uncertain (the app
+            may not move), and a server that lost Ymer's key could then never be
+            reconciled. */}
+        {state.reconciliation_required && (
+          <button
+            type="button"
+            className={quiet}
+            disabled={saveTarget.isPending}
+            onClick={() => {
+              if (!window.confirm(`Make a new login key for ${t.user}@${t.host}? Ymer stops using the key it has now. Add the new public key to authorized_keys on the server, then reconcile.`)) return;
+              repair({ new_key: true });
+            }}
+          >
+            Make a new login key
           </button>
         )}
       </div>
@@ -362,7 +380,7 @@ function SshSetup({ page, state }: { page: Page; state: DeployState }) {
       )}
       {saveTarget.isError && (
         <p role="alert" className="text-rose-600">
-          {errorText(saveTarget.error, "The pinned host key could not be cleared.")}
+          {errorText(saveTarget.error, "The change could not be saved.")}
         </p>
       )}
     </div>
@@ -590,6 +608,32 @@ export function DeployPanel({
       {actions.takeDown.isError && (
         <p role="alert" className="mt-2 text-sm text-rose-600">
           {errorText(actions.takeDown.error, "The app could not be taken down.")}
+        </p>
+      )}
+      {/* A server that no longer exists can never be asked to stop the app, which
+          would leave the factory locked for good. Offered only once asking has failed. */}
+      {actions.takeDown.isError && t?.kind === "ssh" && page.my_role === "owner" && (
+        <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
+          Is the server gone for good?{" "}
+          <button
+            onClick={() => {
+              if (!window.confirm(`Stop tracking the app on ${t.host}? Ymer will not contact the server: if it still exists, the app's containers and data volume stay on it until you remove them there. Confirm that the old deployment worker and its Docker commands have stopped.`)) return;
+              actions.abandon.mutate(undefined, {
+                onSuccess: () => actions.takeDown.reset(),
+              });
+            }}
+            disabled={actions.abandon.isPending}
+            className={quiet}
+          >
+            {actions.abandon.isPending
+              ? "Closing…"
+              : "Stop tracking the app there"}
+          </button>
+        </p>
+      )}
+      {actions.abandon.isError && (
+        <p role="alert" className="mt-2 text-sm text-rose-600">
+          {errorText(actions.abandon.error, "The server could not be given up.")}
         </p>
       )}
       <History rows={state.history} />

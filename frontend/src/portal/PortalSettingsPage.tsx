@@ -6,8 +6,8 @@ import { errorText, primary, quiet } from "@/factory/ui";
 import { timeAgo } from "@/lib/format";
 import { useWorkspaceLayout } from "@/pages/workspace";
 
-import { absolute, STAGE_LABEL, useIntakePortal, useIntakePortalActions, type IntakePortal } from "./api";
-import { CopyLink } from "./IntakePage";
+import { STAGE_LABEL, useIntakePortal, useIntakePortalActions, type IntakePortal } from "./api";
+import { ShareLink } from "./IntakePage";
 import { BillingSettings } from "./Payments";
 
 function Settings({ portal }: { portal: IntakePortal | null }) {
@@ -51,7 +51,7 @@ function Settings({ portal }: { portal: IntakePortal | null }) {
       {portal && (
         <div className="space-y-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
           <p className="text-sm font-medium">Link to the form</p>
-          <CopyLink url={absolute(portal.path)} />
+          <ShareLink path={portal.path} />
           <button className={quiet} onClick={() => window.confirm("Replace the link? The current one stops working.") && rotate.mutate()}>
             Replace the link
           </button>

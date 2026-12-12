@@ -7,7 +7,9 @@ HMAC-SHA256 of ``"<t>.<raw body>"``).
 Ymer's payment request id travels as metadata on the Checkout Session, its
 PaymentIntent or subscription, so every later event finds its way back. Payloads of
 both older API versions (``invoice.subscription``) and newer ones
-(``invoice.parent.subscription_details``) are read.
+(``invoice.parent.subscription_details``) are read. A refund of a subscription payment
+names its invoice on older versions (``charge.invoice``); on newer ones Stripe is asked
+which invoice the charge's PaymentIntent paid (``refund_aliases``).
 """
 
 import hashlib
@@ -44,6 +46,16 @@ SUBSCRIPTION_STATUS = {
     "canceled": "canceled",
     "incomplete_expired": "canceled",
 }
+
+
+# The first API version with invoice payments (GET /v1/invoice_payments). That call
+# names it, so it works whatever version the account defaults to.
+INVOICE_PAYMENTS_VERSION = "2025-03-31.basil"
+# The longest, in seconds, that lookup waits for Stripe. It runs inside Stripe's own
+# webhook, with a database transaction open, for every refund Ymer cannot place (on a
+# shared Stripe account, refunds of things Ymer never sold too), so it gives up well
+# before the time other calls are allowed (YMER_BILLING_TIMEOUT).
+LOOKUP_TIMEOUT = 5.0
 
 
 def flatten(params: dict, prefix: str = "") -> list[tuple[str, str]]:
@@ -93,12 +105,22 @@ class StripeProvider:
         return self.key.startswith(("sk_test_", "rk_test_"))
 
     def _call(
-        self, method: str, path: str, params: dict | None = None, *, idempotency_key: str = ""
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        *,
+        idempotency_key: str = "",
+        version: str = "",
+        retries: int = 1,
+        timeout: float | None = None,
     ) -> dict:
         headers = {
             "Authorization": f"Bearer {self.key}",
             "Accept": "application/json",
         }
+        if version:
+            headers["Stripe-Version"] = version
         data = None
         if params is not None:
             data = urlencode(flatten(params)).encode()
@@ -111,8 +133,9 @@ class StripeProvider:
             self.base + path,
             headers=headers,
             data=data,
-            timeout=self.timeout,
+            timeout=self.timeout if timeout is None else timeout,
             message=_message,
+            retries=retries,
         )
 
     # --- checkout ----------------------------------------------------------------------
@@ -195,6 +218,37 @@ class StripeProvider:
             {"cancel_at_period_end": True},
         )
         return _period_end(sub), False
+
+    def refund_aliases(self, event: ProviderEvent) -> list[str]:
+        """The invoices the refunded PaymentIntent paid. A subscription's payment is
+        recorded under its invoice, and since API version 2025-03-31.basil a charge no
+        longer names its invoice, so Stripe is asked."""
+        if event.payment_aliases or not event.payment_id:
+            return []  # the charge named its invoice (older versions), or no PaymentIntent
+        query = urlencode(
+            {"payment[type]": "payment_intent", "payment[payment_intent]": event.payment_id}
+        )
+        # Asked once and not for long: this runs while Stripe waits for its webhook's
+        # answer, and a refund that could not be looked up is delivered again anyway.
+        found = self._call(
+            "GET",
+            f"/v1/invoice_payments?{query}",
+            version=INVOICE_PAYMENTS_VERSION,
+            retries=0,
+            timeout=min(self.timeout, LOOKUP_TIMEOUT),
+        )
+        rows = found.get("data")
+        if not isinstance(rows, list):
+            raise BillingError("Stripe sent an answer Ymer could not read.")
+        # Only invoices this PaymentIntent paid (Stripe's guide filters the same way): a
+        # payment still open or canceled put no money on its invoice, so a refund of it
+        # takes none back from what Ymer recorded there.
+        invoices = [
+            _id(row.get("invoice"))
+            for row in rows
+            if isinstance(row, dict) and row.get("status") == "paid"
+        ]
+        return [invoice for invoice in invoices if invoice]
 
     # --- webhooks ----------------------------------------------------------------------
 

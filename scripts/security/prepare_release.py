@@ -81,16 +81,38 @@ def matching_tag(repository, tag, source_sha):
         require(code == 200 and isinstance(annotated, dict) and annotated.get("sha") == sha,
                 "invalid GitHub annotated tag response")
         obj = tag_object(annotated)
-    require(obj["sha"] == source_sha, "release tag points to a different source SHA")
+    require(obj["sha"] == source_sha,
+            f"release tag points to a different source SHA: {tag} is already on "
+            f"{obj['sha'][:12]}, not on {source_sha[:12]}. Version tags never move. To release "
+            "this commit, bump the version (python scripts/version.py set <next>), add a "
+            "'## [<next>]' section to CHANGELOG.md, merge, and run mode=draft again")
     return True
 
 
-def prepare_release(repository, version, tag, source_sha, ref, default_branch):
+def changelog_has_notes(text, version):
+    """True when CHANGELOG text has a '## [version]' section with something in it."""
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("## ["):
+            if inside:
+                return False
+            inside = f"[{version}]" in line
+        elif inside and line.strip():
+            return True
+    return False
+
+
+def prepare_release(repository, version, tag, source_sha, ref, default_branch, changelog=None):
     tag = validate_inputs(repository, version, tag, source_sha, ref, default_branch)
     # Published releases are immutable, even if their tag already matches.
     guard_release(repository, tag)
     if matching_tag(repository, tag, source_sha):
         return tag
+    # Checked before the tag exists, while adding the section is still a normal pull
+    # request. Pre-releases may go out with the notes GitHub generates.
+    require(changelog is None or "-" in version or changelog_has_notes(changelog, version),
+            f"CHANGELOG.md has no '## [{version}]' section with notes. Add one, merge, and "
+            "run mode=draft again; the tag has not been created")
     try:
         # Raw fields preserve all-numeric SHAs as strings. Tokens stay in the environment.
         subprocess.run(
@@ -117,10 +139,19 @@ def main(argv=None):
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--ref", required=True)
     parser.add_argument("--default-branch", required=True)
+    parser.add_argument("--changelog", help="CHANGELOG.md; a new final release tag needs "
+                        "a section for its version there")
     args = parser.parse_args(argv)
     try:
+        changelog = None
+        if args.changelog:
+            try:
+                with open(args.changelog, encoding="utf-8") as handle:
+                    changelog = handle.read()
+            except (OSError, UnicodeError) as error:
+                raise ValueError(f"cannot read {args.changelog}") from error
         tag = prepare_release(args.repo, args.version, args.tag, args.source_sha,
-                              args.ref, args.default_branch)
+                              args.ref, args.default_branch, changelog)
     except ValueError as error:
         print(f"prepare-release: {error}", file=sys.stderr)
         return 1

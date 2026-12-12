@@ -1,6 +1,7 @@
 """Templates, imports (Markdown, Notion exports, CSV) and duplicating pages."""
 
 import io
+import json
 import zipfile
 from datetime import date
 
@@ -12,7 +13,7 @@ from tests.factories import make_page, make_user, make_workspace
 from tests.fakes import FakeS3
 from ymer.content import FRAGMENT, outline
 from ymer.documents import save_state
-from ymer.importing.bundle import ImportProblem, build_plan, read_uploads
+from ymer.importing.bundle import MAX_JSON_LEVELS, ImportProblem, build_plan, read_uploads
 from ymer.importing.markdown import Asset, Mention, blocks_preview, markdown_to_state, prepare
 from ymer.importing.tables import csv_spec, parse_date
 from ymer.models import (
@@ -267,6 +268,58 @@ def test_imports_with_nothing_to_import_or_bad_zips_are_refused():
         read_uploads([("broken.zip", b"not a zip")])
 
 
+def damaged_zips() -> dict[str, bytes]:
+    """Zips the library opens but then cannot read a file out of, one way or another."""
+
+    def packed(method: int = zipfile.ZIP_DEFLATED, body: bytes = b"# Hello\n\nworld") -> bytearray:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", method) as archive:
+            archive.writestr("Notes.md", body)
+        return bytearray(buffer.getvalue())
+
+    def directory(data: bytearray) -> int:
+        return data.find(b"PK\x01\x02")
+
+    def body_at(data: bytearray) -> int:
+        return data.find(b"Notes.md") + len("Notes.md")
+
+    protected = packed()
+    protected[6] |= 1  # the "encrypted" flag, in the file's header and in the directory
+    protected[directory(protected) + 8] |= 1
+    deflate = packed(body=b"x" * 5000)
+    deflate[body_at(deflate) + 5] ^= 0xFF
+    checksum = packed(zipfile.ZIP_STORED)
+    checksum[body_at(checksum)] ^= 0xFF
+    bzip = packed(zipfile.ZIP_BZIP2, body=b"x" * 5000)
+    bzip[body_at(bzip) + 12] ^= 0xFF
+    method = packed()
+    method[8] = method[directory(method) + 10] = 99  # a compression method nobody has
+    header = packed()  # the directory points at a file header that is not there
+    header[directory(header) + 42 : directory(header) + 46] = b"\xff\xff\xff\x7f"
+    start = packed()  # the directory is said to start further on than it does
+    start[start.rfind(b"PK\x05\x06") + 17] = 0x6F
+    return {
+        "protected": bytes(protected),
+        "deflate": bytes(deflate),
+        "checksum": bytes(checksum),
+        "bzip": bytes(bzip),
+        "method": bytes(method),
+        "header": bytes(header),
+        "start": bytes(start),
+    }
+
+
+@pytest.mark.parametrize("kind", sorted(damaged_zips()))
+def test_zips_that_cannot_be_read_are_refused(kind):
+    # Each of these raised something else than BadZipFile from inside the zip library
+    # (RuntimeError, zlib.error, OSError, NotImplementedError, ValueError): a 500.
+    wanted = "password-protected" if kind == "protected" else "could not be (read|opened)"
+    with pytest.raises(ImportProblem, match=wanted):
+        read_uploads([("export.zip", damaged_zips()[kind])])
+    with pytest.raises(ImportProblem, match=wanted):  # also one level down
+        read_uploads([("outer.zip", zipped({"inner.zip": damaged_zips()[kind]}))])
+
+
 def test_every_builtin_template_plans_cleanly():
     today = date(2026, 11, 25)
     for template in PAGE_TEMPLATES + WORKSPACE_TEMPLATES:
@@ -393,6 +446,11 @@ def test_import_permissions_and_bad_uploads(client, team, db):
     resp = upload(client, team, {"photo.png": PNG})
     assert resp.status_code == 422
     assert "Nothing to import" in resp.get_json()["message"]
+    for kind, data in damaged_zips().items():
+        resp = upload(client, team, {"export.zip": data})
+        assert resp.status_code == 422, kind
+        assert "zip" in resp.get_json()["message"]
+    assert db.query(Page).count() == 0
     resp = client.post(
         f"{team.base}/import",
         data={},
@@ -603,3 +661,45 @@ def test_duplicate_keeps_links_to_pages_outside_the_copy(client, team, db):
         f"{team.base}/pages/{elsewhere.id}/backlinks", headers=team.editor.headers
     ).get_json()["pages"]
     assert "Root (copy)" in {p["title"] for p in backlinks}
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("depth", [600, 100_000])
+def test_json_nested_without_end_is_not_a_server_error(app, client, team, depth):
+    # A table's cells, a schema and a mind map are read as deep as the file goes: 600
+    # levels overflowed the stack on the way (a 500), and 100 000 do not even parse.
+    # Such a file is read like any other .json that is not a table.
+    app.extensions["s3"] = FakeS3()
+    deep = "[" * depth + "]" * depth
+    files = {
+        "Deep.json": f'[{{"Name": "x", "Cell": {deep}}}]',
+        "Good.json": '[{"Name": "one", "Tags": ["a", ["b", {"c": [1, 2]}]]}]',
+        "T.csv": "Name,Size\none,2\n",
+        "T.schema.json": f'{{"properties": {deep}}}',
+    }
+    resp = upload(client, team, files)
+    assert resp.status_code == 201, resp.get_json()
+    assert sorted(p["title"] for p in resp.get_json()["pages"]) == ["Good", "T"]
+    resp = upload(client, team, {"Map.mindmap.json": f'{{"title": "M", "ideas": {deep}}}'})
+    assert resp.status_code == 422 and "not a valid mind map" in resp.get_json()["message"]
+
+
+@pytest.mark.db
+def test_a_mind_map_many_levels_deep_is_still_imported(app, client, team):
+    # Other tools write mind maps dozens of levels deep. The first levels are kept, as
+    # they always were, and the file is not refused for the rest: it was from 25 levels
+    # on, while any JSON nested past 50 lists and objects counted as nested without end.
+    app.extensions["s3"] = FakeS3()
+    node: dict = {"label": "leaf"}
+    for level in range(80):
+        node = {"label": f"level {level}", "children": [node]}
+    spec = json.dumps({"title": "Deep", "ideas": [node]})
+    resp = upload(client, team, {"Map.mindmap.json": spec})
+    assert resp.status_code == 201, resp.get_json()
+    assert [(p["title"], p["type"]) for p in resp.get_json()["pages"]] == [("Deep", "mindmap")]
+
+    # As deep as JSON is read at all, a table's cell is still written out.
+    deep = "[" * (MAX_JSON_LEVELS - 2) + '"x"' + "]" * (MAX_JSON_LEVELS - 2)
+    resp = upload(client, team, {"Cells.json": f'[{{"Name": "one", "Cell": {deep}}}]'})
+    assert resp.status_code == 201, resp.get_json()
+    assert [p["title"] for p in resp.get_json()["pages"]] == ["Cells"]
