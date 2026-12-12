@@ -118,7 +118,11 @@ export function Checks({ page, factory: f }: { page: Page; factory: Factory }) {
             <Icon icon={status.icon} className={run.status === "running" ? "animate-spin" : ""} />
             Checks #{run.number} {status.label}
             <span className="text-zinc-500">
-              · {run.trigger === "build" ? "after a build" : `run by ${run.started_by?.display_name ?? "someone"}`},{" "}
+              · {run.trigger === "build"
+                ? "after a build"
+                : run.trigger === "mcp"
+                  ? `asked by an AI tool for ${run.started_by?.display_name ?? "someone"}`
+                  : `run by ${run.started_by?.display_name ?? "someone"}`},{" "}
               {timeAgo(run.finished_at ?? run.created_at)}
             </span>
           </span>

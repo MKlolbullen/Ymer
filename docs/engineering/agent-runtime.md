@@ -130,8 +130,9 @@ The fake-model eval in CI is unchanged (22/22, same token counts).
 - Migration 0029 only adds the nullable `factory_projects.agent_tools` column; its
   downgrade drops it.
 
-Packaging the skills for Claude Code and Codex (YM-06-02) and Ymer's own read-only MCP
-server (YM-06-03) are in [skills-and-mcp-gateway.md](skills-and-mcp-gateway.md).
+Packaging the skills for Claude Code and Codex (YM-06-02), Ymer's own MCP server
+(YM-06-03) and its governed write tools (YM-06-04) are in
+[skills-and-mcp-gateway.md](skills-and-mcp-gateway.md).
 
 ## Models per role (YM-03-05)
 

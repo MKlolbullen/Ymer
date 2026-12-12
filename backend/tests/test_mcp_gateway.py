@@ -110,6 +110,7 @@ def test_the_handshake_and_the_tool_list(client, team):
         "get_brief",
         "get_architecture",
         "list_tasks",
+        "get_request",
     }
     assert all(t["annotations"]["readOnlyHint"] for t in tools)
     assert _rpc(client, secret, "resources/list").get_json()["error"]["code"] == -32601
