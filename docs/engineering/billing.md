@@ -173,8 +173,9 @@ Audit events: `billing.request`, `billing.cancel`, `billing.waive`, `billing.pai
    it gives up (after about three days in live mode). The refund is counted when the
    event comes again after the key was given the permission; if Stripe has stopped
    trying, resend it from Stripe's dashboard (within 15 days of the refund) or with
-   `stripe events resend <event id> --webhook-endpoint=<endpoint id>` (within 30; without
-   `--webhook-endpoint` the CLI sends it to its own local endpoint, not to Ymer). Refunds of other things sold in the same Stripe
+   `stripe events resend <event id> --webhook-endpoint=<endpoint id> --live` (within 30;
+   leave out `--live` for a sandbox event, and without `--webhook-endpoint` the CLI sends
+   it to its own local endpoint, not to Ymer). Refunds of other things sold in the same Stripe
    account are answered 503 in the same way: Ymer has to look those up too before it
    can ignore them.
 3. **Paddle:** Developer tools → Notifications → new destination at
