@@ -147,6 +147,14 @@ function Read-DockerLog {
   @(Get-Content $Log | ForEach-Object { $_.Replace('"', '').Trim() } | Where-Object { $_ })
 }
 
+# A failed case's details are printed at once, not at the end: should a later case hang
+# until the workflow step runs out of time, they are already in the log.
+function Add-Failure([string] $Name, [string] $Details) {
+  Write-Host "FAIL $Name" -ForegroundColor Red
+  Write-Host $Details
+  $Failures.Add($Name)
+}
+
 function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
     [string] $Output = "", [string] $Absent = "", [int] $InfoExit = 0, [int] $ComposeExit = 0,
     [switch] $Captured) {
@@ -168,8 +176,7 @@ function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
   if ($Output -and $r.Output -notmatch $Output) { $problems += "output does not match '$Output'" }
   if ($Absent -and $r.Output -match $Absent) { $problems += "output matches '$Absent'" }
   if ($problems) {
-    $Failures.Add("$Name`n  " + ($problems -join "`n  ") + "`n  output:`n$($r.Output)")
-    Write-Host "FAIL $Name" -ForegroundColor Red
+    Add-Failure $Name ("  " + ($problems -join "`n  ") + "`n  output:`n$($r.Output)")
   } else {
     Write-Host "ok   $Name"
     if ($Code -eq 0 -and -not $InfoExit -and -not $ComposeExit) { $Passed.Add($Arguments -join " ") }
@@ -206,7 +213,9 @@ function Test-Wait([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
   $stdout = $p.StandardOutput.ReadToEndAsync()
   $stderr = $p.StandardError.ReadToEndAsync()
   $want = $Calls -join "`n"
-  $giveUp = [DateTime]::UtcNow.AddMinutes(5)
+  # A minute, not the five of Start-Shell: these cases never look for a command that is
+  # not there, and four hanging ones must still end within the workflow step's 15 minutes.
+  $giveUp = [DateTime]::UtcNow.AddMinutes(1)
   while (-not $p.HasExited -and ((Read-DockerLog) -join "`n") -ne $want -and [DateTime]::UtcNow -lt $giveUp) {
     Start-Sleep -Milliseconds 200
   }
@@ -239,8 +248,7 @@ function Test-Wait([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
   if ($problems) {
     $read = $stdout.Wait(10000) -and $stderr.Wait(10000)
     $output = if ($read) { $stdout.Result + $stderr.Result } else { "(not read)" }
-    $Failures.Add("$Name`n  " + ($problems -join "`n  ") + "`n  output:`n$output")
-    Write-Host "FAIL $Name" -ForegroundColor Red
+    Add-Failure $Name ("  " + ($problems -join "`n  ") + "`n  output:`n$output")
   } else {
     Write-Host "ok   $Name"
   }
@@ -336,8 +344,7 @@ try {
     Sort-Object -Unique)
   $untested = @($used | Where-Object { $_ -notin $Passed })
   if ("launch" -notin $used -or $untested) {
-    $Failures.Add("ymer.iss runs: $($used -join ', ')`n  not among the passed cases: $($untested -join ', ')")
-    Write-Host "FAIL ymer.iss commands" -ForegroundColor Red
+    Add-Failure "ymer.iss commands" "  ymer.iss runs: $($used -join ', ')`n  not among the passed cases: $($untested -join ', ')"
   } else {
     Write-Host "ok   ymer.iss commands ($($used -join ', '))"
   }
@@ -355,8 +362,8 @@ try {
 }
 
 if ($Failures.Count) {
-  $Failures | ForEach-Object { Write-Host $_ }
-  Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
+  Write-Host "$($Failures.Count) of $Checked cases failed (details above):" -ForegroundColor Red
+  $Failures | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
   exit 1
 }
 if ($Checked -lt 40) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
