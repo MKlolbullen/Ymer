@@ -1550,7 +1550,9 @@ else (`blob:`, `data:`, `file:`) is refused.
   its own words, as in `xdg-open failed (exit status: 3)` (it found no browser), or only `the launcher failed`
   when it does not recognize the text.
 - On Linux the browser is started through `xdg-open`, or through `gio open`, `gnome-open` or `kde-open` when
-  `xdg-open` is missing or fails within a quarter of a second. The `.deb` and `.rpm` depend on `xdg-utils`
+  `xdg-open` is missing or fails within a quarter of a second. A launcher that fails later is not replaced,
+  since the link may be open by then; the AppImage prints `xdg-open took the link but ended with a failure:
+  exit status: 3`, the installed app nothing. The `.deb` and `.rpm` depend on `xdg-utils`
   (`bundle.linux` in `tauri.conf.json`), and `packaging/desktop-smoke.sh` fails when an installed package brought
   no `xdg-open`. The AppImage cannot ask for anything: it needs one of those programs on the machine. With none,
   a click does nothing in the window and the app prints `Could not open a link to <server> in the browser: No

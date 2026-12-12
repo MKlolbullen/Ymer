@@ -195,15 +195,21 @@ mod desktop {
                 launcher.current_dir(started_in.as_deref().unwrap_or("/".as_ref()));
                 launcher
             });
-            try_launchers(launchers, WATCHED_FOR)
+            try_launchers(launchers, WATCHED_FOR, |line| eprintln!("{line}"))
         }
 
         /// Starts the launchers in turn until one takes the link, as
         /// open::that_detached does for the installed app. A launcher that is not
         /// installed, or that ends with a failure while it is watched, hands over to
         /// the next: a broken xdg-open must not hide a working `gio open`. One that
-        /// is still running after that has the link.
-        fn try_launchers(launchers: impl IntoIterator<Item = Command>, watched_for: Duration) -> io::Result<()> {
+        /// is still running after that has the link. `say` gets a line for the app's
+        /// output about each launcher that ended with a failure; without the link,
+        /// see for_log.
+        fn try_launchers(
+            launchers: impl IntoIterator<Item = Command>,
+            watched_for: Duration,
+            mut say: impl FnMut(String),
+        ) -> io::Result<()> {
             let mut not_started = None;
             let mut failed = false;
             for mut launcher in launchers {
@@ -225,14 +231,22 @@ mod desktop {
                 match ended {
                     Some(status) if status.success() => return Ok(()),
                     Some(status) => {
-                        // Without the link: see for_log.
-                        eprintln!("{} could not open the link: {status}", launcher.get_program().to_string_lossy());
+                        say(format!("{} could not open the link: {status}", launcher.get_program().to_string_lossy()));
                         failed = true;
                     }
                     None => {
                         // The launcher may live as long as the browser; this thread
-                        // only waits so that it leaves no zombie.
-                        let _ = child.wait();
+                        // waits so that it leaves no zombie. A failure this late is
+                        // not handed over (the link may be open, and nobody wants it
+                        // twice), but it is said: on a slow machine it can be a
+                        // launcher that took its time to find no browser, and the
+                        // click would otherwise have done nothing without a word.
+                        if let Ok(status) = child.wait() {
+                            if !status.success() {
+                                let program = launcher.get_program().to_string_lossy();
+                                say(format!("{program} took the link but ended with a failure: {status}"));
+                            }
+                        }
                         return Ok(());
                     }
                 }
@@ -247,7 +261,7 @@ mod desktop {
             use std::process::Command;
             use std::time::Duration;
 
-            use super::{host_environment, try_launchers};
+            use super::host_environment;
 
             /// Longer than a stand-in launcher takes to fail, also on a busy machine.
             const WATCHED: Duration = Duration::from_secs(20);
@@ -260,6 +274,15 @@ mod desktop {
             }
             fn not_installed() -> Command {
                 Command::new("/nonexistent/ymer-test-launcher")
+            }
+            /// Runs the launchers; what came back, and the lines for the app's output.
+            fn try_launchers(
+                launchers: impl IntoIterator<Item = Command>,
+                watched_for: Duration,
+            ) -> (std::io::Result<()>, Vec<String>) {
+                let mut said = Vec::new();
+                let result = super::try_launchers(launchers, watched_for, |line| said.push(line));
+                (result, said)
             }
             /// A file a stand-in launcher writes when it is run.
             fn marker(test: &str) -> PathBuf {
@@ -275,35 +298,49 @@ mod desktop {
                 let opened = marker("hands-over");
                 let launchers =
                     [not_installed(), sh("exit 3"), sh(&format!(": > '{}'", opened.display())), sh("exit 4")];
-                let result = try_launchers(launchers, WATCHED);
+                let (result, said) = try_launchers(launchers, WATCHED);
                 let ran = opened.exists();
                 let _ = std::fs::remove_file(&opened);
                 assert!(result.is_ok(), "{result:?}");
                 assert!(ran, "the launcher after the failing one was not tried");
+                assert_eq!(said, ["sh could not open the link: exit status: 3"]);
             }
 
             /// A launcher may live as long as the browser it started. One that is
             /// still running after the watch has the link: no second tab, whatever
-            /// it returns in the end.
+            /// it returns in the end. A failure in the end is said all the same, or
+            /// a launcher that was slow to fail would leave nothing to read.
             #[test]
             fn a_launcher_that_keeps_running_has_the_link() {
                 let opened = marker("keeps-running");
-                let launchers = [sh("sleep 1; exit 1"), sh(&format!(": > '{}'", opened.display()))];
-                let result = try_launchers(launchers, Duration::from_millis(100));
+                let launchers = [sh("sleep 1; exit 3"), sh(&format!(": > '{}'", opened.display()))];
+                let (result, said) = try_launchers(launchers, Duration::from_millis(100));
                 let ran = opened.exists();
                 let _ = std::fs::remove_file(&opened);
                 assert!(result.is_ok(), "{result:?}");
                 assert!(!ran, "the link was handed to a second launcher");
+                assert_eq!(said, ["sh took the link but ended with a failure: exit status: 3"]);
+            }
+
+            /// The usual end of a launcher that waited for the browser.
+            #[test]
+            fn a_launcher_that_ends_well_later_says_nothing() {
+                let (result, said) = try_launchers([sh("sleep 1")], Duration::from_millis(100));
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(said, [""; 0]);
             }
 
             #[test]
             fn no_launcher_left_is_an_error() {
-                let error = try_launchers([not_installed()], WATCHED).unwrap_err();
-                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                let (result, said) = try_launchers([not_installed()], WATCHED);
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(said, [""; 0]);
                 // A launcher that ran and failed says more than one that is missing.
-                let error = try_launchers([sh("exit 3"), not_installed()], WATCHED).unwrap_err();
+                let (result, said) = try_launchers([sh("exit 3"), not_installed()], WATCHED);
+                let error = result.unwrap_err();
                 assert_eq!(error.raw_os_error(), None, "{error:?}");
-                assert!(try_launchers([], WATCHED).is_err());
+                assert_eq!(said, ["sh could not open the link: exit status: 3"]);
+                assert!(try_launchers([], WATCHED).0.is_err());
             }
 
             fn changes(appdir: &str, vars: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
