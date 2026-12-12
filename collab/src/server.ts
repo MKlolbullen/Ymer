@@ -37,8 +37,9 @@ const EVENTS_PATH = new RegExp("^/internal/database-changed/(" + UUID + ")$");
 export const DATABASE_CHANGED = JSON.stringify({ type: "database-changed" });
 
 /**
- * Sent to everyone on a document when its save starts failing and when it works again,
- * so the app can say so and keep its own copy marked as not yet on the server.
+ * Sent to everyone on a document when its save starts failing and when that is over (it
+ * was saved, or its page was deleted), so the app can say so and keep its own copy
+ * marked as not yet on the server meanwhile.
  */
 export const SAVE_FAILED = JSON.stringify({ type: "save-failed" });
 export const SAVE_RECOVERED = JSON.stringify({ type: "save-recovered" });
@@ -179,13 +180,18 @@ export function createServer(config: Config, backend = new Backend(config.backen
     if (refused > 0) onlyRefusedLeft();
   }
 
-  /** The document is saved, or can never be: stop retrying and let it unload. */
-  function saveSettled(instance: Hocuspocus, documentName: string, saved: boolean): void {
+  /**
+   * The document is saved, or can never be: stop retrying and let it unload. Whoever is
+   * still on it is told in both cases. When the page is gone there is nothing left to
+   * save, so their app must stop saying the server cannot save and stop keeping the
+   * page on its list of edits to push.
+   */
+  function saveSettled(instance: Hocuspocus, documentName: string): void {
     const entry = unsaved.get(documentName);
     if (!entry) return;
     if (entry.timer) clearTimeout(entry.timer);
     unsaved.delete(documentName);
-    if (saved) instance.documents.get(documentName)?.broadcastStateless(SAVE_RECOVERED);
+    instance.documents.get(documentName)?.broadcastStateless(SAVE_RECOVERED);
   }
 
   // --- Access that changes while a document is open -------------------------------------
@@ -300,7 +306,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
           } catch (error) {
             counters.storeErrors += 1;
             if (error instanceof DocumentGone) {
-              saveSettled(instance, documentName, false);
+              saveSettled(instance, documentName);
               // Hocuspocus keeps a document whose save failed. This one can never be
               // saved, so let it go once this save has returned, if nobody has it open.
               setTimeout(() => void instance.unloadDocument(document), 0);
@@ -314,7 +320,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
             }
             throw error;
           }
-          saveSettled(instance, documentName, true);
+          saveSettled(instance, documentName);
         },
       }),
     ],

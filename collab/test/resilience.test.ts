@@ -313,6 +313,26 @@ test("a page that Flask says is gone is dropped instead of being retried for eve
   assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
 });
 
+test("when a page whose save was failing turns out to be gone, those still on it are told the wait is over", async () => {
+  const { server, ws, http: base } = await start();
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 502;
+  alice.doc.getText("t").insert(0, "written during the outage");
+  await until(() => alice.notices.includes('{"type":"save-failed"}'), "the notice");
+
+  // Someone deletes the page before a save works. There is nothing left to wait for, so
+  // the app must not go on saying that the server cannot save right now.
+  flask.putStatus = 404;
+  await until(() => alice.notices.length > 1, "the notice that it is over");
+  assert.deepEqual(alice.notices, ['{"type":"save-failed"}', '{"type":"save-recovered"}']);
+  assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 0);
+  const attempts = flask.puts.length;
+  await sleep(200);
+  assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
+  alice.provider.destroy();
+  await until(() => server.hocuspocus.getDocumentsCount() === 0, "the document to unload");
+});
+
 for (const status of [400, 401, 413]) {
   test(`a save Flask refuses with ${status} is not repeated at the pace of an outage, and the document is kept`, async () => {
     // An outage would be retried after 20, 40, 80 and 100 ms; a refusal only after a second.
