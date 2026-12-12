@@ -157,7 +157,12 @@ Audit events: `billing.request`, `billing.cancel`, `billing.waive`, `billing.pai
    and copy its signing secret into `YMER_STRIPE_WEBHOOK_SECRET`. To allow
    self-service, turn on the customer portal under Settings → Billing → Customer portal.
    A restricted key must also be allowed to read invoices: Ymer asks Stripe which
-   invoice a refunded subscription payment belongs to.
+   invoice a refunded subscription payment belongs to. Without that permission Stripe
+   refuses the question, Ymer answers each such refund 503 and logs a warning ("Could
+   not ask stripe which payment refund ... is of"), and Stripe delivers it again until
+   it gives up (after about three days in live mode). The refund is counted when the
+   event comes again after the key was given the permission; resend it from Stripe's
+   dashboard if Stripe has stopped trying.
 3. **Paddle:** Developer tools → Notifications → new destination at
    `https://<your domain>/api/billing/webhooks/paddle`, with the events above. Copy its
    secret key into `YMER_PADDLE_WEBHOOK_SECRET`. Create a client-side token for
@@ -195,3 +200,9 @@ Known limits:
   test-mode charge before asking a customer for UGX.
 - Prices are sent as one-off ("non-catalog") prices, so nothing has to be set up in either
   provider's product catalog. Coupons, trials and quantity changes are out of scope.
+- When a payment is let go at the same moment as the customer accepts a release, or as
+  another payment of the same customer is let go, each may still see the other as
+  unfinished, and then neither starts the automatic deploy. Nothing is published that
+  should not be and no money is affected: deploy the accepted release by hand.
+- A Stripe restricted key that may not read invoices makes refunds Ymer has to look up
+  answer 503 until the key is fixed (setup step 2).
