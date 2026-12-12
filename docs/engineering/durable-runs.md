@@ -82,8 +82,11 @@ served from the same host as Ymer.
 **Event history (YM-02-06).** Every log line has a number from a per-run counter
 (`event_seq`), so lines are in order and none share a number even with parallel tasks.
 Lines carry the task and attempt they belong to. Titles and details are redacted before
-they are stored: known secret values from the settings, environment and connector
-headers, and common key and token shapes. The database refuses updates to log lines.
+they are stored: known secret values from the settings, environment, connector
+headers and the model catalog's keys, and common key and token shapes. What a model says
+when it ends a task (kept on the attempt, handed to later tasks and the review as notes,
+and the run's error when the task is blocked) is redacted the same way. The database
+refuses updates to log lines.
 `GET /runs/<id>?after=<n>` returns the next lines with `has_more`, and the page keeps
 reading until it has caught up, so a reload replays the whole history. Lines of runs that
 finished more than `YMER_FACTORY_EVENT_RETENTION_DAYS` ago are pruned hourly by the

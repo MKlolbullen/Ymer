@@ -14,6 +14,9 @@ a URL, a private key a test printed. :func:`redact` replaces, before a line is s
 
 The patterns are deliberately broad: a log line with a false positive is still useful,
 a leaked key is not.
+
+The summary a model gives when it ends a task is kept outside the log (on the attempt,
+in later tasks' notes); ``build.work_on_task`` passes it through :func:`redact` too.
 """
 
 import json

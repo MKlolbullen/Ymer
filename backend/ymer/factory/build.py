@@ -63,6 +63,7 @@ from ymer.factory.lease import (
 )
 from ymer.factory.packs import Pack, PackError, catalog, for_project, get_pack
 from ymer.factory.plan import PlanError, freeze, freeze_run
+from ymer.factory.redact import redact
 from ymer.factory.runtime.protocol import Outcome
 from ymer.factory.runtime.run_tools import RunTools
 from ymer.factory.sandbox import Sandbox, SandboxError, clip, run_in
@@ -758,7 +759,11 @@ def work_on_task(
             session.commit()
         if finished:
             outcome = Outcome.DONE if finished["outcome"] == "done" else Outcome.BLOCKED
-            return TaskEnd(outcome, finished["summary"].strip()[:1000])
+            # The summary is kept on the attempt, handed to later tasks and the review as
+            # notes, and is the run's error when the task is blocked: secrets are masked
+            # in it here, once, as they are in the build log.
+            summary = redact(finished["summary"].strip()) or ""
+            return TaskEnd(outcome, summary[:1000])
         agent.add_results(results)
     return TaskEnd(
         Outcome.OUT_OF_STEPS, f"The task was not finished within {budgets.task_steps} steps."

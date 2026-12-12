@@ -58,7 +58,14 @@ from ymer.factory.usage import (
     reservation_ttl,
     workspace_usage,
 )
-from ymer.models import AiUsage, FactoryRun, FactoryRunEvent, UsageState, Workspace
+from ymer.models import (
+    AiUsage,
+    FactoryRun,
+    FactoryRunEvent,
+    FactoryTaskAttempt,
+    UsageState,
+    Workspace,
+)
 
 KEY = "sk-test-not-a-real-key"
 ENV = {"TEST_OPENAI_KEY": KEY}
@@ -932,6 +939,54 @@ def test_what_a_codex_model_says_and_runs_is_redacted_in_the_build_log(
     assert f"I found {MASK} and {MASK}." in log  # the model's note
     assert f"X-Login: {MASK}" in log  # the command it ran
     assert login not in log and token not in log
+
+
+@pytest.mark.parametrize("outcome", ["done", "blocked"])
+def test_what_a_model_writes_as_a_tasks_summary_is_redacted_where_it_is_kept(
+    app, client, team, catalog, server, monkeypatch, outcome
+):
+    # What the model says when it ends a task is kept on the attempt, handed to later
+    # tasks and the review as notes, and is the run's error when the task is blocked. A
+    # secret it repeats there is masked like the same words in the build log.
+    login = "codex-login-0123456789"
+    token = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"  # split: no real token here
+    monkeypatch.setenv("CODEX_LOGIN", login)
+    items = [{**i, "api_key_env": "CODEX_LOGIN"} if i["id"] == "codex" else i for i in catalog]
+    app.extensions["ymer_settings"] = settings_for(app).model_copy(
+        update={"ai_models": json.dumps(items)}
+    )
+    _planned(client, team)
+    plain = server.decide
+    said = {"outcome": outcome, "summary": f"The login is {login} and {token}."}
+
+    def telling(heard, last_tool, task):
+        calls = plain(heard, last_tool, task)
+        return [(name, said if name == "finish_task" else args) for name, args in calls]
+
+    server.decide = telling
+    result = _build(app, client, team, {"build": "codex"})
+    summaries = db_session.scalars(
+        select(FactoryTaskAttempt.summary).where(
+            FactoryTaskAttempt.run_id == uuid.UUID(result["run"]["id"])
+        )
+    ).all()
+    assert summaries and set(summaries) == {f"The login is {MASK} and {MASK}."}
+    shown = json.dumps(result)
+    # What Ymer told the model: every request, without the model's own words in it.
+    told = json.dumps(
+        [
+            [body["instructions"]]
+            + [i for i in body["input"] if i.get("type") not in ("function_call", "reasoning")]
+            for _, body in server.requests
+        ]
+    )
+    if outcome == "done":
+        assert result["run"]["status"] == "passed", result["run"]["error"]
+        assert f"The login is {MASK}" in told  # the notes later tasks got
+    else:
+        assert f"The login is {MASK} and {MASK}." in result["run"]["error"]
+    for text in (shown, told):
+        assert login not in text and token not in text
 
 
 # --- reservations under real concurrency ----------------------------------------------------
