@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.4"><img alt="Release v1.0.4" src="https://img.shields.io/badge/release-v1.0.4-6366f1?style=flat"></a>
+  <a href="https://github.com/MKlolbullen/Ymer/releases"><img alt="Version 1.0.4" src="https://img.shields.io/badge/version-1.0.4-6366f1?style=flat"></a>
   <img alt="Backend: Flask 3 and PostgreSQL 16" src="https://img.shields.io/badge/backend-Flask%203%20%C2%B7%20Postgres%2016-112237?style=flat">
   <img alt="Frontend: React 18 and Tailwind 4" src="https://img.shields.io/badge/frontend-React%2018%20%C2%B7%20Tailwind%204-112237?style=flat">
   <img alt="Realtime: Yjs and Hocuspocus" src="https://img.shields.io/badge/realtime-Yjs%20%C2%B7%20Hocuspocus-183d40?style=flat">
@@ -418,7 +418,7 @@ Ymer runs both as an installable PWA and as native **Android** and **iOS** apps 
   <img src="docs/assets/platforms-overview.png" alt="Run Ymer Everywhere: Self-hosted server bundles (.deb, Windows Setup .exe, Docker Compose tar.gz), Windows desktop (.exe, .msi), Linux and macOS desktop (.AppImage, .deb, .rpm, universal .dmg), and Android (.apk, .aab) plus installable PWA for v1.0.4" width="900">
 </p>
 
-Prebuilt server bundles and native client installers are published on the [GitHub Releases page](https://github.com/MKlolbullen/Ymer/releases) (latest release: [`v1.0.4`](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.4)). All server packages run the same multi-arch GHCR Docker images (`ghcr.io/mklolbullen/ymer-api`, `-collab`, `-web` for `amd64` and `arm64`) alongside PostgreSQL 16, Redis 7 and MinIO on port `8080`. The first start downloads roughly 1 GB of images.
+Prebuilt server bundles and native client installers are published on the [GitHub Releases page](https://github.com/MKlolbullen/Ymer/releases) (this README describes version `1.0.4`; the Releases page shows which versions have installers). All server packages run the same multi-arch GHCR Docker images (`ghcr.io/mklolbullen/ymer-api`, `-collab`, `-web` for `amd64` and `arm64`) alongside PostgreSQL 16, Redis 7 and MinIO on port `8080`. The first start downloads roughly 1 GB of images.
 
 | Platform | Asset | How to run |
 |---|---|---|
