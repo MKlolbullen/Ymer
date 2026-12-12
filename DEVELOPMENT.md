@@ -226,9 +226,10 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   routes are outside `/api`, need `X-Ymer-Collab-Secret` = `YMER_COLLAB_SECRET`, and should
   not be routed from the internet by the production reverse proxy. A save that fails is
   repeated (`YMER_COLLAB_SAVE_RETRY_MS` 1 s, doubling up to
-  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s) and the document stays in memory until one
-  succeeds; clients are told with the stateless messages `save-failed` and
-  `save-recovered`. A save Flask refuses (400, 401, 413) is logged once and repeated every
+  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s, each pause up to a fifth shorter at random so that
+  documents which failed together are not sent together again) and the document stays in
+  memory until one succeeds; clients are told with the stateless messages `save-failed` and
+  `save-recovered`. Each failed attempt is one line in the log. A save Flask refuses (400, 401, 413) is logged once and repeated every
   ten times the longest pause (5 minutes), when the document changes and at a stop. A 404
   (page deleted) ends the retries. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
   (8 s) unless only refused documents are left. Waits must be numbers of milliseconds

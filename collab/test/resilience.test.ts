@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, afterEach, before, beforeEach, test } from "node:test";
+import { format } from "node:util";
 
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import * as Y from "yjs";
@@ -418,6 +419,60 @@ test("a save Flask is too busy for is still repeated", async () => {
   flask.putStatus = 204;
   await until(() => flask.stored.has(DOC), "the save");
   alice.provider.destroy();
+});
+
+test("the pause before a retry varies, so documents that failed together are not sent together again", async () => {
+  // Up to a fifth sooner, as Math.random decides: 0 is a fifth sooner, just under 1 not sooner at all.
+  const { server, ws } = await start({ saveRetry: 2000, saveRetryMax: 2000 });
+  const random = Math.random;
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    Math.random = () => 0;
+    const alice = await connect(ws, "alice-token");
+    flask.putStatus = 502;
+    alice.doc.getText("t").insert(0, "x");
+    await until(() => flask.puts.length >= 2, "the retry", 5000);
+    const pause = flask.puts[1]!.at - flask.puts[0]!.at;
+    assert.ok(pause >= 1580 && pause < 1950, `retried after ${pause} ms`);
+    // Do not leave the next retry to arrive in the middle of another test.
+    flask.putStatus = 204;
+    assert.deepEqual(await server.shutdown(1000), []);
+  } finally {
+    Math.random = random;
+    console.error = logged;
+  }
+});
+
+test("a save that keeps failing is logged in one line per attempt", async () => {
+  // Hocuspocus logs whatever a failed save throws. With the error itself that was two
+  // stack traces per document and attempt, for as long as an outage lasts.
+  const { ws } = await start();
+  const errors: string[] = [];
+  const logged = console.error;
+  console.error = (...args: unknown[]) => void errors.push(format(...args));
+  try {
+    const alice = await connect(ws, "alice-token");
+    flask.putStatus = 502;
+    alice.doc.getText("t").insert(0, "x");
+    await until(() => flask.puts.length >= 2, "the save to be retried");
+    // Flask not answering at all is reported with the reason the request failed.
+    flask.down = true;
+    await until(() => flask.cutOff >= 2, "two saves that got no answer");
+    flask.down = false;
+    flask.putStatus = 204;
+    await until(() => flask.stored.has(DOC), "the save");
+    alice.provider.destroy();
+
+    const failures = errors.filter((line) => line.includes(DOC));
+    assert.ok(failures.length >= 4, `${failures.length} lines`);
+    for (const line of failures) assert.ok(!line.includes("\n"), line);
+    assert.equal(errors.filter((line) => line.includes("    at ")).length, 0, "no stack traces");
+    assert.ok(failures.some((line) => line.includes(`store ${DOC} failed: 502 (failed attempts in a row: 2)`)), failures.join(" | "));
+    assert.ok(failures.some((line) => new RegExp(`store ${DOC} failed: fetch failed: \\w+`).test(line)), failures.join(" | "));
+  } finally {
+    console.error = logged;
+  }
 });
 
 test("a page found to be gone only after its last editor left is unloaded too", async () => {

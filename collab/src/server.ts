@@ -51,6 +51,14 @@ export const SAVE_RECOVERED = JSON.stringify({ type: "save-recovered" });
  */
 export const BACKEND_UNAVAILABLE = "backend-unavailable";
 
+/** What went wrong, in one line: the message, and the reason behind a failed request. */
+function brief(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = error.cause as { code?: unknown; message?: unknown } | undefined;
+  const why = cause?.code ?? cause?.message;
+  return why === undefined ? error.message : `${error.message}: ${String(why)}`;
+}
+
 function unavailable(cause: unknown): Error {
   return Object.assign(new Error("The backend could not be reached", { cause }), { reason: BACKEND_UNAVAILABLE });
 }
@@ -156,7 +164,10 @@ export function createServer(config: Config, backend = new Backend(config.backen
     } else {
       entry.refused = false;
       if (stopped) return;
-      delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax);
+      // Up to a fifth sooner, each time anew: documents that failed in the same moment
+      // would otherwise all be sent to Flask in the same moment again, for as long as
+      // the outage lasts and when it ends.
+      delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax) * (0.8 + 0.2 * Math.random());
     }
     entry.timer = setTimeout(() => {
       entry.timer = null;
@@ -317,6 +328,12 @@ export function createServer(config: Config, backend = new Backend(config.backen
                 if (instance.documents.get(documentName) === document) return instance.storeDocumentHooks(document, payload, true);
               };
               saveFailed(instance, documentName, error, again, closing);
+              // Hocuspocus logs what a failed save throws, twice if it is an Error, with
+              // the stack each time. An outage repeats that for every unsaved document
+              // at every retry, so it gets one line.
+              const why = brief(error);
+              const what = why.includes(documentName) ? why : `store ${documentName} failed: ${why}`;
+              throw `${what} (failed attempts in a row: ${unsaved.get(documentName)?.failures ?? 1})`;
             }
             throw error;
           }
