@@ -880,9 +880,9 @@ test("an empty token in answer to a re-check counts as no answer, not as a refus
     empty += 1;
     return "";
   });
-  const checked = flask.authorizeCalls;
   failing = true;
   await until(() => empty > 0, "the re-check to be answered with an empty token");
+  const checked = flask.authorizeCalls;
   await sleep(150);
   // Closed as refused, the app would connect again at once, still without a token, be
   // refused for real and show "You no longer have access to this page" until reopened.
