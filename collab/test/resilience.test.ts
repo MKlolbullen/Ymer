@@ -869,6 +869,34 @@ test("a client that does not answer a re-check is disconnected", async () => {
   silent.provider.destroy();
 });
 
+test("an empty token in answer to a re-check counts as no answer, not as a refusal", async () => {
+  // Apps up to 1.0.3 send an empty token when they could not fetch one, say during a
+  // moment without network on a phone.
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  let failing = false;
+  let empty = 0;
+  const alice = await connect(ws, async () => {
+    if (!failing) return "alice-token";
+    empty += 1;
+    return "";
+  });
+  const checked = flask.authorizeCalls;
+  failing = true;
+  await until(() => empty > 0, "the re-check to be answered with an empty token");
+  await sleep(150);
+  // Closed as refused, the app would connect again at once, still without a token, be
+  // refused for real and show "You no longer have access to this page" until reopened.
+  assert.equal(server.hocuspocus.getConnectionsCount(), 1, "the connection is kept until the answer is overdue");
+  assert.equal(flask.authorizeCalls, checked, "Flask is not asked about an empty token");
+
+  // The token can be fetched again by the time the unanswered check closes the
+  // connection, so the app connects again and is let in.
+  failing = false;
+  await until(() => alice.scopes.length >= 2, "the app to be let in again", 5000);
+  assert.deepEqual(alice.failures, []);
+  alice.provider.destroy();
+});
+
 test("while Flask is down a client that cannot answer a re-check is kept", async () => {
   // With the API down a browser cannot fetch a fresh token, so silence says nothing.
   const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 150 });

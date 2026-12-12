@@ -381,6 +381,11 @@ export function createServer(config: Config, backend = new Backend(config.backen
       // this service flood Flask with permission checks.
       const check = checks.get(connection);
       if (!check || check.asked === null || check.verifying) return;
+      // Apps up to 1.0.3 answer with an empty token when they could not fetch one. That
+      // is no answer, not a refusal: closed as refused, they connect again at once,
+      // still without a token, and then show "You no longer have access" until the page
+      // is reopened. Like any client that does not answer, they have until the timeout.
+      if (token === "") return;
       let auth;
       check.verifying = true;
       try {

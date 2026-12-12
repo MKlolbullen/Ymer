@@ -217,7 +217,8 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   fresh collab token and has Flask check it. A refused user is disconnected, a user who
   lost write access is reconnected read-only, and a connection whose check could not be
   made (no answer within `YMER_COLLAB_REAUTH_TIMEOUT_MS`, 20 s, or an error from Flask) is
-  disconnected and has to connect again. The one exception: while Flask itself does not
+  disconnected and has to connect again. An empty token counts as no answer: apps up to
+  1.0.3 send one when they could not fetch a token. The one exception: while Flask itself does not
   answer, connections are kept and asked again later, so an API outage does not end live
   editing. When Flask cannot be asked on connect, the client gets the reason
   `backend-unavailable` instead of `permission-denied` and tries again.
@@ -231,7 +232,7 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   memory until one succeeds; clients are told with the stateless messages `save-failed` and
   `save-recovered`. Each failed attempt is one line in the log. A save Flask refuses (400, 401, 413) is logged once and repeated every
   ten times the longest pause (5 minutes), when the document changes and at a stop. A 404
-  (page deleted) ends the retries. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
+  (page deleted) ends the retries, and clients get `save-recovered` then too. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
   (8 s) unless only refused documents are left. Waits must be numbers of milliseconds
   between a per-setting minimum and 2147483647; anything else stops the start.
 - **Versions**: a save takes an automatic snapshot when the newest is older than
