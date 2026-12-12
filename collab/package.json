@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@hocuspocus/extension-database": "^4.9.0",
+    "@hocuspocus/extension-database": "^4.10.0",
     "@hocuspocus/extension-logger": "^4.10.0",
     "@hocuspocus/server": "^4.9.0",
     "yjs": "^13.6.33"
