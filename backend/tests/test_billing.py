@@ -35,6 +35,8 @@ from ymer.models import (
     CustomerEvent,
     CustomerProject,
     FactoryDeployment,
+    FactoryFile,
+    FactoryRelease,
     PaymentRequest,
     Role,
 )
@@ -1424,6 +1426,119 @@ def test_letting_a_payment_go_deploys_only_what_nobody_decided_about(
     assert sorted(by) == (
         ["customer acceptance", "payment let go"] if again else ["customer acceptance"]
     )
+
+
+def _another_release(app, client, shop):
+    """The next release of the shop's app: one file changed, checked again, released."""
+    h = shop.editor.headers
+    row = (
+        db_session.query(FactoryFile)
+        .filter_by(factory_id=shop.customer.factory_id)
+        .order_by(FactoryFile.path)
+        .first()
+    )
+    row.content += "\n<!-- changed -->\n"
+    db_session.commit()
+    client.post(f"{shop.factory}/checks", headers=h)
+    work_once(app)
+    resp = client.post(f"{shop.factory}/releases", json={}, headers=h)
+    assert resp.status_code == 201, resp.get_json()
+
+
+def _deploys():
+    """Every deploy so far, oldest first, as (release number, status)."""
+    db_session.expire_all()
+    rows = db_session.query(FactoryDeployment).order_by(FactoryDeployment.created_at)
+    return [(db_session.get(FactoryRelease, d.release_id).number, d.status) for d in rows]
+
+
+@pytest.mark.parametrize("subscription", [False, True])
+def test_letting_a_payment_go_leaves_down_an_app_taken_down_after_the_acceptance(
+    app, client, shop, subscription
+):
+    # Release 1 is live. The payment stops counting (refunded, or its subscription falls
+    # behind), the customer accepts release 2 while delivery is held, and only then does
+    # the team take the app down.
+    _built_to_deploy_on_acceptance(app, client, shop)
+    recurring = {"kind": "recurring", "interval": "month"} if subscription else {}
+    made = _ask(client, shop, gate="delivery", **recurring)
+    _pay_the_stand_in(client, shop, made)
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    work_deploys_once(app)
+    _another_release(app, client, shop)
+    if subscription:
+        db_session.get(PaymentRequest, made["id"]).status = "past_due"
+        db_session.commit()
+    else:
+        _refunded_in_full(made)
+    assert client.post(f"{shop.portal}/releases/2/accept", json={}).status_code == 200
+    assert _deploys() == [(1, "live")]
+    assert client.delete(f"{shop.factory}/deploy", headers=shop.editor.headers).status_code == 200
+    if subscription:  # it then ends, so nothing the customer does can clear it
+        db_session.get(PaymentRequest, made["id"]).status = "canceled"
+        db_session.commit()
+
+    # Release 2 was never live and nobody stopped a deploy of it, but the team took the
+    # app down knowing of the acceptance: letting the payment go must not publish it.
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    assert _deploys() == [(1, "stopped")]
+    by = [e.details["by"] for e in db_session.query(AuditEvent).filter_by(action="factory.deploy")]
+    assert by == ["customer acceptance"]
+    assert work_deploys_once(app) is False  # nothing is queued
+    # The team can still deploy it by hand.
+    deploy = f"{shop.factory}/releases/2/deploy"
+    assert client.post(deploy, headers=shop.editor.headers).status_code == 202
+
+
+def test_letting_a_payment_go_leaves_stopped_a_deploy_that_took_the_accepted_ones_place(
+    app, client, shop
+):
+    # Release 2 is accepted and its deploy waits. The team deploys release 1 by hand,
+    # which takes the waiting deploy's place, and then stops that.
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    _another_release(app, client, shop)
+    assert client.post(f"{shop.portal}/releases/2/accept", json={}).status_code == 200
+    assert _deploys() == [(2, "queued")]
+    by_hand = f"{shop.factory}/releases/1/deploy"
+    assert client.post(by_hand, headers=shop.editor.headers).status_code == 202
+    assert _deploys() == [(1, "queued")]
+    assert client.delete(f"{shop.factory}/deploy", headers=shop.editor.headers).status_code == 200
+    _refunded_in_full(made)
+
+    # No deploy of release 2 is on record any more, but the team stopped what it had put
+    # in its place: nothing goes out by itself.
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    assert _deploys() == [(1, "stopped")]
+    assert work_deploys_once(app) is False
+
+
+def test_letting_a_payment_go_deploys_a_release_accepted_after_the_app_was_taken_down(
+    app, client, shop
+):
+    # The same steps in another order: the team takes the app down first, and the
+    # customer accepts release 2 afterwards, while delivery is held.
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    work_deploys_once(app)
+    _another_release(app, client, shop)
+    _refunded_in_full(made)
+    assert client.delete(f"{shop.factory}/deploy", headers=shop.editor.headers).status_code == 200
+    assert client.post(f"{shop.portal}/releases/2/accept", json={}).status_code == 200
+    assert _deploys() == [(1, "stopped")]
+
+    # Without the hold this acceptance would have deployed release 2, down or not, so
+    # letting the payment go does.
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200
+    assert _deploys() == [(1, "stopped"), (2, "queued")]
+    work_deploys_once(app)
+    assert _deploys() == [(1, "stopped"), (2, "live")]
 
 
 def test_letting_a_payment_go_deploys_a_release_stopped_by_the_payment_check(app, client, shop):

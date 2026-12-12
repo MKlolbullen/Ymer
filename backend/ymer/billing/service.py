@@ -272,7 +272,8 @@ def waive_gate(session: Session, request: PaymentRequest, settings: Settings) ->
         # It was the last thing delivery waited for (either gate holds delivery back):
         # a release accepted while it waited deploys now, as it would on a payment. One
         # that was live already, or whose deploy the team stopped, stays as the team
-        # left it: clearing up a payment must not publish an app the team took down.
+        # left it, and so does an app the team took down or stopped since the customer
+        # accepted: clearing up a payment must not publish an app the team took down.
         _resume_delivery(
             session, request, settings, by="payment let go", unless_live_or_closed=True
         )
@@ -767,15 +768,17 @@ def _resume_delivery(
     what cleared the way, for the audit log. ``unless_live_or_closed`` deploys nothing
     when the accepted release, or a newer one, was live before or had its deploy closed
     by the team: the acceptance was acted on then, and the app is down now because the
-    team took it down or stopped it on its way."""
+    team took it down or stopped it on its way. Nor when the team took the app down, or
+    stopped a deploy of any release, after the customer accepted: it did so knowing of
+    the acceptance (``deploy.went_live_or_closed``)."""
     from ymer.factory import deploy
     from ymer.models import CustomerEvent, FactoryRelease
 
     customer = _customer(session, request)
     if customer is None:
         return
-    number = session.scalar(
-        select(CustomerEvent.release_number)
+    accepted = session.execute(
+        select(CustomerEvent.release_number, CustomerEvent.created_at)
         .where(
             CustomerEvent.project_id == customer.id,
             CustomerEvent.kind == CustomerEventKind.RELEASE_ACCEPTED.value,
@@ -783,9 +786,10 @@ def _resume_delivery(
         )
         .order_by(CustomerEvent.created_at.desc())
         .limit(1)
-    )
-    if number is None:
+    ).first()
+    if accepted is None:
         return
+    number, accepted_at = accepted
     release = session.scalar(
         select(FactoryRelease).where(
             FactoryRelease.factory_id == customer.factory_id, FactoryRelease.number == number
@@ -795,7 +799,7 @@ def _resume_delivery(
     if release is None or target is None or not target.auto_on_accept:
         return
     if unless_live_or_closed and deploy.went_live_or_closed(
-        session, customer.factory_id, release.number
+        session, customer.factory_id, release.number, since=accepted_at
     ):
         return
     try:

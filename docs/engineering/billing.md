@@ -83,13 +83,22 @@ A subscription counts as paid once its first payment arrives, not when the provi
 reports it running. If the customer accepted a release while delivery waited, the payment
 that clears the way deploys it, when the team turned automatic deploys on. An owner who
 stops waiting for the last payment delivery waited for starts the same deploy, unless
-the team decided about that release (or a newer one) already: it was live before, or a
-person closed its deploy by taking the app down, stopping the deploy while it waited, or
-clearing away or giving up an unfinished move to it on an SSH server. Then nothing is
-deployed, so an app the team took down or stopped stays down until someone deploys it by
-hand. A deploy that only failed is tried again. A deploy that was queued before a refund
-checks the payment again when it starts and just before it goes live; one stopped that
-way is deployed again by hand once paid.
+the team decided otherwise already:
+
+- that release (or a newer one) was live before, or a person closed its deploy by taking
+  the app down, stopping the deploy while it waited, or clearing away or giving up an
+  unfinished move to it on an SSH server; or
+- after the customer accepted, the team took the app down or stopped a waiting deploy,
+  whichever release that deploy was of. (A deploy by hand takes the place of the waiting
+  deploy of the accepted release, so stopping it stops both.)
+
+Then nothing is deployed, and the app stays down until someone deploys it by hand. A
+release the customer accepts after the app was taken down is deployed, as that
+acceptance would have deployed it without the hold. Clearing away an unfinished move to
+an older release while no app was live does not count either: it takes no app down, and
+it has to happen before anything can be deployed. A deploy that only failed is tried
+again. A deploy that was queued before a refund checks the payment again when it starts
+and just before it goes live; one stopped that way is deployed again by hand once paid.
 
 ## Webhooks are applied once, in any order
 

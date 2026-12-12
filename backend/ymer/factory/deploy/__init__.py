@@ -383,12 +383,26 @@ def in_progress(session: Session, factory_id: uuid.UUID) -> FactoryDeployment | 
     ).first()
 
 
-def went_live_or_closed(session: Session, factory_id: uuid.UUID, number: int) -> bool:
-    """The release with this number, or a newer one, has been live at some time, or a
-    person closed a deploy of it (``take_down``): took the app down, stopped the deploy
-    while it waited, or cleared away or gave up an uncertain cutover. A deploy that only
-    failed is neither. What happens to such a release next is the team's call, so
-    nothing that deploys by itself may publish it (``ymer.billing`` asks).
+def went_live_or_closed(
+    session: Session, factory_id: uuid.UUID, number: int, *, since: datetime | None = None
+) -> bool:
+    """The team has decided about the release with this number already, so nothing that
+    deploys by itself may publish it (``ymer.billing`` asks). That is so when:
+
+    - the release, or a newer one, has been live at some time, or a person closed a
+      deploy of it (``take_down``): took the app down, stopped the deploy while it
+      waited, or cleared away or gave up an uncertain cutover. A deploy that only
+      failed is neither;
+    - ``since`` is given (when the customer accepted the release) and a person took
+      the app down, or stopped a waiting deploy, at or after that moment, whichever
+      release that deploy was of. The team then stopped the app knowing of the
+      acceptance. The release's own deploy may not be on record either: a deploy by
+      hand of another release takes the place of a waiting one (``request_deploy``).
+      A stop before ``since`` says nothing about a release accepted after it. Nor does
+      clearing away an uncertain cutover of an older release (its status stays failed):
+      that has to happen before anything can be deployed, the accepted release too. A
+      live app taken down with it is a stop like any other. Both moments are read from
+      the app's clock (``now`` here, ``portal.add_event``), so they compare.
 
     The factory's target is locked first, as ``take_down`` and ``request_deploy`` lock
     it, so the answer holds until the caller's transaction ends: a take-down at the
@@ -406,15 +420,19 @@ def went_live_or_closed(session: Session, factory_id: uuid.UUID, number: int) ->
         # An uncertain cutover keeps the status failed when a person closes it.
         FactoryDeployment.stop_reason.in_((RECONCILED, ABANDONED)),
     )
+    decided = and_(FactoryRelease.number >= number, closed)
+    if since is not None:
+        # Only a person sets the status to stopped (take_down), and the moment with it.
+        stopped_since = and_(
+            FactoryDeployment.status == DeployStatus.STOPPED.value,
+            FactoryDeployment.stopped_at >= since,
+        )
+        decided = or_(decided, stopped_since)
     return (
         session.scalar(
             select(FactoryDeployment.id)
             .join(FactoryRelease, FactoryRelease.id == FactoryDeployment.release_id)
-            .where(
-                FactoryDeployment.factory_id == factory_id,
-                FactoryRelease.number >= number,
-                closed,
-            )
+            .where(FactoryDeployment.factory_id == factory_id, decided)
             .limit(1)
         )
         is not None
