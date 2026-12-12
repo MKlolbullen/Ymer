@@ -545,7 +545,11 @@ mod desktop {
         #[test]
         fn a_logged_failure_keeps_the_systems_own_words() {
             let url = Url::parse(SIGNED).unwrap();
-            let line = failure_for_log(&url, &std::io::Error::from_raw_os_error(2));
+            let missing = std::io::Error::from_raw_os_error(2);
+            let line = failure_for_log(&url, &missing);
+            // The system's words for "file not found" differ between Unix and Windows.
+            assert_eq!(line, format!("{COULD_NOT} {missing}"));
+            #[cfg(unix)]
             assert_eq!(line, format!("{COULD_NOT} No such file or directory (os error 2)"));
         }
     }
