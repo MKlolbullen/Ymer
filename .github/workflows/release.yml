@@ -947,7 +947,8 @@ jobs:
       #   - A cache saved by a tag run is only for reruns of that tag. No other tag
       #     can read it.
       #   - A tag run can also read a cache saved on main, and the only run that
-      #     saves one there is this workflow started by hand in "build" mode on main.
+      #     saves one there is this workflow started by hand on main: in "build"
+      #     mode, or as an internal build, which only a private repository may run.
       #     GitHub deletes a cache that no run has read for 7 days, so such a run
       #     helps the tags of the next week, longer while pull request runs of this
       #     workflow keep reading it.
