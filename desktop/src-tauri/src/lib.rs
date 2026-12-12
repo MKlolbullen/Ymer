@@ -499,17 +499,20 @@ mod desktop {
                 "http://ymer.lan:8080/public/share-token-123?next=a\\b&X-Amz-Signature=5ec2e7",
             ] {
                 let url = Url::parse(link).unwrap();
-                // The launcher this system tries first: xdg-open on Linux.
-                let launcher = open::commands(url.as_str()).swap_remove(0);
-                let name = launcher.get_program().to_string_lossy();
-                let error = launcher_failed(&launcher, EXIT_3);
-                assert!(error.to_string().contains("X-Amz-Signature"));
-                let said = |why: &str| format!("{COULD_NOT} {name} {why}");
-                assert_eq!(failure_for_log(&url, &error), said("failed (exit status: 3)"));
-                assert!(!name.contains("ymer.lan"), "{name}");
-                // Ended by a signal.
-                let error = launcher_failed(&launcher, 9);
-                assert_eq!(failure_for_log(&url, &error), said("failed (signal: 9 (SIGKILL))"));
+                // The launchers of this system: on Linux xdg-open, `gio open` and more.
+                let launchers = open::commands(url.as_str());
+                assert!(!launchers.is_empty());
+                for launcher in launchers {
+                    let name = launcher.get_program().to_string_lossy();
+                    let error = launcher_failed(&launcher, EXIT_3);
+                    assert!(error.to_string().contains("X-Amz-Signature"));
+                    let said = |why: &str| format!("{COULD_NOT} {name} {why}");
+                    assert_eq!(failure_for_log(&url, &error), said("failed (exit status: 3)"));
+                    assert!(!name.contains("ymer.lan"), "{name}");
+                    // Ended by a signal.
+                    let error = launcher_failed(&launcher, 9);
+                    assert_eq!(failure_for_log(&url, &error), said("failed (signal: 9 (SIGKILL))"));
+                }
             }
         }
 
