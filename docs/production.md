@@ -275,7 +275,7 @@ side service that does not stay up; Ymer itself keeps running.
 | YmerDiskSpaceLow | less than 10% of the root disk is free | critical |
 | YmerHighErrorRate | over 5% of API requests return 5xx for 10 minutes | warning |
 | YmerSlowRequests | the 95th percentile of non-AI requests is over 2 s for 15 minutes | warning |
-| YmerWorkerStalled | the AI or Factory worker process has not reported in for 5 minutes (not running, or cannot reach Redis; a worker that runs but is stuck shows up as a build or index backlog, if at all) | warning |
+| YmerWorkerStalled | the AI or Factory worker process has not reported in for about 10 minutes (not running, or cannot reach Redis; a worker that runs but is stuck shows up as a build or index backlog, if at all) | warning |
 | YmerSearchIndexBacklog | a page has waited over 30 minutes to be indexed | warning |
 | YmerFactoryBuildsWaiting | builds are queued and none has run for 30 minutes | warning |
 | YmerBackupMissing | no successful backup in 26 hours | warning |
