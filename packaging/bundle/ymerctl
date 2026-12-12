@@ -365,6 +365,23 @@ container_states() {
 # The id of a service's running container, read from container_states output.
 running_container() { printf '%s\n' "$1" | awk -v s="$2" '$1 == s && $2 == "running" { print $4; exit }'; }
 
+# Remove the containers of the given services, unless they run. A container whose start
+# failed (its port is taken, say) must not be started again: Docker 29 then runs it
+# without its network and published ports and calls that a success, and so would the
+# next `ymerctl start`.
+remove_failed() { compose rm -f "$@" >/dev/null 2>&1 || true; }
+
+# Print the services Ymer itself is made of that are not up: not running, failing their
+# health check, or (setup, which runs once and leaves) ended with an error.
+core_not_up() {
+  ids=$(compose ps -a -q postgres redis minio setup api collab web 2>/dev/null | tr '\n' ' ')
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086
+  docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}' $ids 2>/dev/null \
+    | awk '$1 == "setup" { if ($2 != "exited" || $3 != 0) printf " %s", $1; next }
+           $2 != "running" || ($4 != "healthy" && $4 != "-") { printf " %s", $1 }' || true
+}
+
 # Print the given services that are not up and staying up. A service that rejects its
 # settings exits and Docker restarts it in a loop, so it looks "running" at any one
 # moment; watch it for a while instead: it must be running at the end, with no restart
@@ -396,14 +413,31 @@ start() {
     # shellcheck disable=SC2086
     compose_all rm -sf $off >/dev/null 2>&1 || true
   fi
-  compose up -d --wait --wait-timeout 600 web
-  extra="$worker_services"
-  profile_on tls && extra="$extra caddy"
-  profile_on monitoring && extra="$extra $monitoring_services"
+  if ! compose up -d --wait --wait-timeout 600 web; then
+    # Compose says which service failed, not why; its log does.
+    failed=$(core_not_up)
+    if [ -n "$failed" ]; then
+      # shellcheck disable=SC2086
+      compose logs --no-color --tail 20 $failed >&2 || true
+    fi
+    remove_failed web
+    fail "Ymer did not start: see the error above${failed:+ and the last log lines of:$failed}. More: ymerctl status; ymerctl logs <service>"
+  fi
+  side=""
+  profile_on tls && side="caddy"
+  profile_on monitoring && side="$side $monitoring_services"
   reload_before=""
   profile_on monitoring && reload_before=$(container_states alertmanager prometheus)
+  # Ymer is up; a side service that cannot start (its port is taken, say) must not end
+  # this with exit code 1, and each gets a `compose up` of its own, because one failure
+  # fails the whole call and leaves the services named with it not started. The watch
+  # below reports what is not running; Compose's error is printed above it.
   # shellcheck disable=SC2086
-  compose up -d $extra
+  compose up -d $worker_services || remove_failed $worker_services
+  for service in $side; do
+    compose up -d "$service" || remove_failed "$service"
+  done
+  extra="$worker_services $side"
   if profile_on monitoring; then
     # Alertmanager and Prometheus that were already running read changed alert receivers
     # and rules again; one started just now has read them. The signal is sent from inside

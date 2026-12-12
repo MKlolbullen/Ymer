@@ -366,6 +366,47 @@ class YmerctlTests(unittest.TestCase):
         recreated = running.replace("bbb222", "ccc333")
         self.assertEqual(reloads(STUB_STATES=running, STUB_STATES_LATER=recreated), ["alertmanager"])
 
+    def test_start_ends_with_3_when_a_side_service_cannot_be_started(self):
+        # Another program has Grafana's port, and a `compose up` that names Grafana fails
+        # as a whole. Ymer is up, so this is exit code 3 (1 fails the .deb's unit, and
+        # `systemctl stop ymer` then stops nothing), and the other services, which the
+        # same call would leave not started, each have a call of their own.
+        self.set("YMER_MONITORING=true")
+        others = ("prometheus", "alertmanager", "node-exporter", "postgres-exporter")
+        states = f"{WORKERS_UP}," + ",".join(f"{name} running 0" for name in others)
+        result = self.ymerctl("start", check=False, STUB_UP_FAILS="grafana", STUB_STATES=states)
+        calls = self.calls()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("port is already allocated", result.stderr)
+        self.assertIn("did not stay up: grafana ", result.stderr)
+        self.assertRegex(calls, r"(?m) up -d ai-worker factory-worker$")
+        for name in (*others, "grafana"):
+            with self.subTest(name=name):
+                self.assertRegex(calls, rf"(?m) up -d {name}$")
+        # The container whose start failed goes: started again, Docker 29 runs it without
+        # its network and ports, and the next `ymerctl start` would call that running.
+        # Without -s, so that a running container is never taken away.
+        self.assertEqual(re.findall(r"(?m) rm (.*)$", calls), ["-sf caddy", "-f grafana"])
+
+        # The same for Ymer's own port (YMER_HTTP_PORT), which ends the start.
+        result = self.ymerctl("start", check=False, STUB_WAIT_FAILS="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(re.findall(r"(?m) rm (.*)$", self.calls()), ["-sf caddy", "-f web"])
+
+    def test_start_shows_why_ymer_itself_did_not_start(self):
+        # Compose only says 'service "setup" didn't complete successfully'.
+        core = "postgres running 0 healthy,redis running 0 healthy,minio running 0 healthy,setup exited 1 -"
+        result = self.ymerctl("start", check=False, STUB_WAIT_FAILS="1", STUB_CORE=core)
+        calls = self.calls()
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(calls, r"(?m) logs --no-color --tail 20 setup$")
+        self.assertIn("Ymer did not start", result.stderr)
+        self.assertIn("last log lines of: setup.", result.stderr)
+        self.assertNotIn("up -d ai-worker", calls)
+        core = core.replace("setup exited 1", "setup exited 0") + ",api running 0 unhealthy,collab created 0 -"
+        self.ymerctl("start", check=False, STUB_WAIT_FAILS="1", STUB_CORE=core)
+        self.assertRegex(self.calls(), r"(?m) logs --no-color --tail 20 api collab$")
+
     def test_check_reports_a_restart_loop(self):
         up = "web running 0,api running 0,collab running 0,ai-worker running 0"
         check = self.ymerctl(
