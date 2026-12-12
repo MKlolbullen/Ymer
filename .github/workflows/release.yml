@@ -611,6 +611,37 @@ jobs:
           ./ymerctl start
           [ -z "$(caddy_state)" ]
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
+      - name: Install the .deb over the stopped bundle, upgrade it, stop it and remove it
+        run: |
+          # The package starts Ymer as soon as it is installed, so its settings come first:
+          # the stopped bundle's, which makes this the same installation (the same Compose
+          # project and data) moving to the package. The unit does not have this job's
+          # environment, so the image prefix goes into the settings.
+          sudo install -d -m 755 /etc/ymer
+          sudo install -m 600 "run/ymer-server-$VERSION/ymer.env" /etc/ymer/ymer.env
+          echo "YMER_IMAGE_PREFIX=$YMER_IMAGE_PREFIX" | sudo tee -a /etc/ymer/ymer.env > /dev/null
+          # dpkg, not apt: the runner's Docker need not come from the packages the .deb names.
+          sudo dpkg -i --force-depends "dist/ymer_${VERSION}_all.deb"
+          systemctl is-active ymer
+          [ "$(systemctl show -p ExecMainStatus --value ymer)" = 0 ]
+          python3 packaging/smoke.py http://localhost:8080
+          # Installing over an installed package is an upgrade: it backs up before the new
+          # version starts, and the mark of a source build does not outlive it.
+          sudo touch /opt/ymer/SOURCE_BUILD
+          sudo dpkg -i --force-depends "dist/ymer_${VERSION}_all.deb" | tee deb-upgrade.log
+          grep -q 'Backup written: /var/backups/ymer/' deb-upgrade.log
+          [ ! -e /opt/ymer/SOURCE_BUILD ]
+          systemctl is-active ymer
+          python3 packaging/smoke.py http://localhost:8080
+          # Stopping the unit stops the containers, and so does removing the package.
+          containers() { docker ps -q --filter label=com.docker.compose.project=ymer; }
+          sudo systemctl stop ymer
+          [ -z "$(containers)" ]
+          sudo systemctl start ymer
+          [ -n "$(containers)" ]
+          sudo dpkg --remove ymer
+          [ -z "$(containers)" ]
+          sudo dpkg --purge ymer
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
@@ -639,6 +670,7 @@ jobs:
               "$bundle/ymerctl" compose logs --no-color
             fi
           done
+          sudo journalctl -u ymer --no-pager -n 300 || true
 
   windows-setup:
     name: Windows Setup.exe

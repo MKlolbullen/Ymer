@@ -238,6 +238,84 @@ class BundleFiles(unittest.TestCase):
                 self.assertEqual(set(commands), {"/usr/bin/ymerctl"})
 
 
+class DebPostinstTests(unittest.TestCase):
+    """The .deb's postinst with its paths moved into a folder and stand-ins for ymerctl,
+    systemctl and docker that record their calls."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        script = (DEB / "postinst").read_text()
+        for path in ("/usr/bin/ymerctl", "/etc/ymer", "/opt/ymer", "/var/backups/ymer", "/run/systemd/system"):
+            self.assertIn(path, script)
+            script = script.replace(path, f"{self.tmp}{path}")
+        self.postinst = self.tmp / "postinst"
+        self.postinst.write_text(script)
+        for folder in ("usr/bin", "bin", "etc/ymer", "opt/ymer", "var/backups", "run/systemd/system"):
+            (self.tmp / folder).mkdir(parents=True)
+        (self.tmp / "etc/ymer/ymer.env").write_text("YMER_PUBLIC_URL=http://ymer.example\n")
+        (self.tmp / "opt/ymer/SOURCE_BUILD").write_text("main 1.0.3-src.abc1234\n")
+        self.log = self.tmp / "calls.log"
+        stub = '#!/bin/sh\necho "{name} $*" >> "$STUB_LOG"\n{body}\nexit 0\n'
+        bodies = {
+            "usr/bin/ymerctl": '[ "$1" = backup ] && [ -n "${STUB_BACKUP_FAILS:-}" ] && exit 1\n'
+                               '[ "$1" = url ] && echo http://ymer.example',
+            "bin/systemctl": '[ "$1" = show ] && echo "${STUB_START_STATUS:-0}"',
+            "bin/docker": '[ -n "${STUB_NO_DATA:-}" ] && exit 1',
+        }
+        for path, body in bodies.items():
+            tool = self.tmp / path
+            tool.write_text(stub.format(name=tool.name, body=body))
+            tool.chmod(0o755)
+
+    def configure(self, *args, **env):
+        self.log.write_text("")
+        result = subprocess.run(
+            ["sh", str(self.postinst), "configure", *args], capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{self.tmp}/bin:{os.environ['PATH']}", "STUB_LOG": str(self.log), **env})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        return result, [call for call in calls if call.startswith(("ymerctl", "systemctl restart", "docker"))]
+
+    def test_an_upgrade_backs_up_before_the_new_version_starts(self):
+        # The restart runs the new version's migrations; the backup must be older.
+        result, calls = self.configure("1.0.3")
+        self.assertEqual(calls, ["docker volume inspect ymer_postgres-data", "ymerctl backup",
+                                 "systemctl restart ymer.service", "ymerctl url"])
+        self.assertIn("Backing up Ymer before the upgrade from 1.0.3", result.stdout)
+        self.assertNotIn("WARNING", result.stderr)
+        # The mark of install-ymer.sh --build never outlives the package it described.
+        self.assertFalse((self.tmp / "opt/ymer/SOURCE_BUILD").exists())
+        self.assertEqual(stat.S_IMODE((self.tmp / "etc/ymer/ymer.env").stat().st_mode), 0o600)
+
+    def test_a_failed_backup_is_loud_but_does_not_break_the_upgrade(self):
+        result, calls = self.configure("1.0.3", STUB_BACKUP_FAILS="1")
+        self.assertIn("the backup before this upgrade FAILED", result.stderr)
+        self.assertEqual(calls[1:3], ["ymerctl backup", "systemctl restart ymer.service"])
+
+    def test_no_backup_on_a_first_install_or_without_data(self):
+        _, calls = self.configure()
+        self.assertEqual(calls, ["systemctl restart ymer.service", "ymerctl url"])
+        _, calls = self.configure("1.0.3", STUB_NO_DATA="1")
+        self.assertEqual(calls, ["docker volume inspect ymer_postgres-data",
+                                 "systemctl restart ymer.service", "ymerctl url"])
+
+    def test_a_side_service_that_is_down_is_reported(self):
+        # ymerctl start ended with 3: the unit counts as started, the admin must hear it.
+        result, _ = self.configure("1.0.3", STUB_START_STATUS="3")
+        self.assertIn("WARNING: part of Ymer did not stay up", result.stderr)
+        result, _ = self.configure("1.0.3")
+        self.assertNotIn("did not stay up", result.stderr)
+
+    def test_the_first_install_writes_settings_for_a_server(self):
+        (self.tmp / "etc/ymer/ymer.env").unlink()
+        ymerctl = self.tmp / "usr/bin/ymerctl"
+        ymerctl.write_text(ymerctl.read_text().replace(
+            "exit 0", f'[ "$1" = init ] && echo "bind=$YMER_HTTP_BIND" > "{self.tmp}/etc/ymer/ymer.env"\nexit 0'))
+        self.configure()
+        self.assertEqual((self.tmp / "etc/ymer/ymer.env").read_text(), "bind=0.0.0.0\n")
+
+
 class YmerctlTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
