@@ -1488,9 +1488,8 @@ another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
      both.
 3. Delete the old drafts; do not publish them: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files) and
    `v.0.1.0-beta.2` (titled "Ymer-beta.v1.0"; no files, no such tag). Published, 0.1.0 would become **Latest**
-   if that box stays ticked, and the installer on `main` today takes the first published release in GitHub's
-   list that has a server `.deb`, which need not be the newest (from 1.0.4 it prefers the newest final release,
-   so a published 0.1.0 would still win over 1.0.0-rc.3).
+   if that box stays ticked, and the installer on `main` prefers the newest final release over any
+   pre-release, so a published 0.1.0 would win over 1.0.0-rc.3.
 4. Keep `v1.0.0-rc.3` (29 files, a pre-release) as it is.
 5. There is no 1.0.3 release. The tag `v1.0.3` exists (on commit `71fcf1e`) and its images are on ghcr.io as
    `:1.0.3`, but its draft release was deleted and never published, and that build cannot serve HTTPS with a
