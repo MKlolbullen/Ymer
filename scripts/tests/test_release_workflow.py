@@ -516,28 +516,39 @@ class SmokePullTests(unittest.TestCase):
         bundle.mkdir(parents=True)
         self.stub(bundle / "ymerctl", 'printf "ymerctl %s\\n" "$*" >> "$CALLS"\n'
                   'if [ "$1" = compose ]; then\n'
+                  '  [ -n "${YMER_ENV_FILE:-}" ] && [ ! -e ymer.env ] || exit 43\n'
+                  '  touch "$YMER_ENV_FILE"\n'
                   '  count=$(grep -c "^ymerctl compose " "$CALLS")\n'
                   '  [ "$count" -gt "$FAILURES" ] || exit 37\n'
                   'fi\n'
-                  '[ "$1" != start ] || exit 42\n')
+                  'if [ "$1" = start ]; then\n'
+                  '  [ -z "${YMER_ENV_FILE:-}" ] && [ ! -e ymer.env ] || exit 43\n'
+                  '  touch ymer.env\n'
+                  '  [ "${START_FAIL:-0}" = 0 ] || exit 42\n'
+                  'fi\n')
         (self.root / "dist").mkdir()
         with tarfile.open(self.root / "dist/ymer-server-1.2.3.tar.gz", "w:gz") as archive:
             archive.add(bundle, arcname=bundle.name)
-        for failures in (1, 3):
-            with self.subTest(failures=failures):
+        for failures, start_fail in ((1, 0), (1, 1), (3, 0)):
+            with self.subTest(failures=failures, start_fail=start_fail):
                 self.calls.write_text("")
-                cwd = self.root / f"case-{failures}"
+                cwd = self.root / f"case-{failures}-{start_fail}"
                 cwd.mkdir()
                 (cwd / "dist").symlink_to(self.root / "dist", target_is_directory=True)
                 run = subprocess.run(["bash", "-e", "-c", step_script("Start bundle with default registration")],
-                                     cwd=cwd, env={**self.env, "FAILURES": str(failures)},
+                                     cwd=cwd, env={**self.env, "FAILURES": str(failures),
+                                                   "START_FAIL": str(start_fail)},
                                      capture_output=True, text=True)
-                self.assertEqual(run.returncode, 42 if failures == 1 else 37, run.stderr)
-                expected = ["ymerctl init", "ymerctl compose pull postgres redis minio", "sleep 15",
+                self.assertEqual(run.returncode, 37 if failures == 3 else 42 if start_fail else 0,
+                                 run.stderr)
+                expected = ["ymerctl compose pull postgres redis minio", "sleep 15",
                             "ymerctl compose pull postgres redis minio"]
                 expected += (["ymerctl start"] if failures == 1 else
                              ["sleep 30", "ymerctl compose pull postgres redis minio"])
+                if failures == 1 and not start_fail:
+                    expected += ["ymerctl status"]
                 self.assertEqual(self.calls.read_text().splitlines(), expected)
+                self.assertEqual((cwd / "run/ymer-server-1.2.3/ymer.env").exists(), failures == 1)
 
 
 class UploadedAssetsTests(unittest.TestCase):

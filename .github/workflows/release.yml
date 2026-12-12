@@ -515,8 +515,12 @@ jobs:
           mkdir run
           tar -C run -xzf "dist/ymer-server-$VERSION.tar.gz"
           cd "run/ymer-server-$VERSION"
-          ./ymerctl init
-          bash "$GITHUB_WORKSPACE/scripts/retry-pull.sh" ./ymerctl compose pull postgres redis minio
+          (
+            tmpdir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ymer-smoke.XXXXXX")
+            trap 'rm -rf "$tmpdir"' EXIT
+            export YMER_ENV_FILE="$tmpdir/ymer.env"
+            bash "$GITHUB_WORKSPACE/scripts/retry-pull.sh" ./ymerctl compose pull postgres redis minio
+          )
           ./ymerctl start
           ./ymerctl status
       - run: python3 packaging/smoke.py http://localhost:8080 --save-state smoke-state.json
