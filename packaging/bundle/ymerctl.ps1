@@ -3,10 +3,19 @@
 # -Verbose, -Debug or -Command), so "compose down -v" would keep the volumes. With plain
 # $args, flags such as -v and -d reach docker compose as typed. One limit stays: PowerShell
 # cuts an argument that starts with a dash at its first colon before the script sees it
-# (-p8080:80 arrives as "-p8080:" and "80", or as "-p8080" and "80" with -File), so a
-# value with a colon has to be its own argument: -p 8080:80. The arguments are copied as
-# plain text because PowerShell 7.4 otherwise drops such a cut flag on the way to docker.
-$Words = @($args | ForEach-Object { "$_" })
+# (-p8080:80 arrives as "-p8080:" and "80", or as "-p8080" and "80" with -File; with -File
+# that also happens to --since=2024-01-01T10:00:00), so a value with a colon has to be its
+# own argument: -p 8080:80. A bare -- typed in a session is taken away too, unless it is
+# quoted. The arguments are copied as plain text because PowerShell 7.4 otherwise drops a
+# cut flag on the way to docker.
+# The copy is a cast, not "$_": typed in a session, a word that looks like a number
+# arrives as a number, and only a cast gives back what was typed (30s, 1.10, 007) where
+# "$_" would print the number (30, 1.1, 7).
+# A comma typed in a session makes a list of the words around it. They are put back
+# together with the comma (TAGS=a,b), where the cast would join them with a space. A
+# number in such a list has lost what was typed by then (1.10,2.20 arrives as 1.1,2.2),
+# so a value like that needs quotes.
+$Words = @($args | ForEach-Object { if ($_ -is [array]) { $_ -join "," } else { [string] $_ } })
 # "menu" before a command is how the Stop and Update shortcuts run it. Their window closes
 # when the script ends, so after an error it waits for Enter, as "launch" does.
 $Pause = $Words.Count -gt 0 -and $Words[0] -eq "menu"
@@ -36,7 +45,9 @@ Usage: ymerctl.ps1 <command>
   launch    Start Ymer, then open it (what the Start menu shortcut runs)
   url       Print the address Ymer is served on
   compose   Run docker compose for this bundle: ymerctl.ps1 compose ps --all
-            (a value with a colon goes in its own argument: -p 8080:80, not -p8080:80)
+            (PowerShell cuts an argument that starts with a dash at its first colon, so
+            a value with a colon goes in its own argument: -p 8080:80 and
+            --since 2024-01-01T10:00:00, not -p8080:80 or --since=2024-01-01T10:00:00)
   help      Show this help
 
 backup, backups, restore, check and https are only in the Linux ymerctl.
@@ -133,6 +144,9 @@ function Start-Ymer {
   Initialize-Settings
   Write-Host "Starting Ymer (the first start downloads about 1 GB of images)..."
   Invoke-Compose up -d --wait --wait-timeout 600 web
+  # Both workers, also when YMER_FACTORY_SANDBOX or YMER_AI_EMBEDDING_PROVIDER is off: they
+  # stay up then, and the Factory worker is also what deploys, serves previews and retries
+  # email.
   Invoke-Compose up -d ai-worker factory-worker
   Write-Host "Ymer is running at $(Get-Url)" -ForegroundColor Green
 }

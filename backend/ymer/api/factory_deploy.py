@@ -12,7 +12,9 @@ Routes, under ``/api/workspaces/<ws>/factories/<factory page id>``:
 - ``DELETE /deploy``                  take the live app down; its data is kept (editor).
                                       ``?confirm_reconcile=true`` after an uncertain SSH
                                       cutover; with ``&abandon_remote=true`` the server is
-                                      given up without contacting it (workspace owner)
+                                      given up without contacting it (workspace owner).
+                                      Refused while a deploy is running: 409 with
+                                      ``reason: "deploy_running"``
 
 The SSH private key is write-only: it is kept encrypted and never sent back, only its
 public half (to add to the server's ``authorized_keys``).
@@ -348,6 +350,15 @@ def deploy_release(workspace_id: uuid.UUID, page_id: uuid.UUID, number: int):
     return jsonify(_state(page, project)), 202 if queued else 200
 
 
+class _DeployRunning(Conflict):
+    """A take-down refused because a deploy is running: a 409 like every other refusal,
+    with a ``reason`` in the answer. Any other failed take-down of an SSH app may mean
+    the server is gone, and the page then offers to stop tracking the app there. After
+    this one it must not, and it cannot tell them apart by the sentence."""
+
+    reason = "deploy_running"
+
+
 @deploy_bp.delete("/deploy")
 @login_required
 def take_down(workspace_id: uuid.UUID, page_id: uuid.UUID):
@@ -367,7 +378,8 @@ def take_down(workspace_id: uuid.UUID, page_id: uuid.UUID):
         )
     except deploy.DeployError as exc:
         db_session.rollback()
-        raise Conflict(str(exc)) from exc
+        refusal = _DeployRunning if isinstance(exc, deploy.DeployRunning) else Conflict
+        raise refusal(str(exc)) from exc
     if rows:
         details: dict = {"deployments": [str(r.id) for r in rows]}
         if abandon:

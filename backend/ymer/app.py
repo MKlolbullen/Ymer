@@ -92,6 +92,9 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
         body = {"error": err.name, "message": err.description}
         if errors := getattr(err, "errors", None):
             body["errors"] = errors
+        # A refusal the page must tell from others with the same status names itself.
+        if reason := getattr(err, "reason", None):
+            body["reason"] = reason
         response = jsonify(body)
         response.status_code = err.code or 500
         for name, value in err.get_headers():  # e.g. Retry-After on 429

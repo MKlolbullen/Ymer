@@ -37,8 +37,9 @@ const EVENTS_PATH = new RegExp("^/internal/database-changed/(" + UUID + ")$");
 export const DATABASE_CHANGED = JSON.stringify({ type: "database-changed" });
 
 /**
- * Sent to everyone on a document when its save starts failing and when it works again,
- * so the app can say so and keep its own copy marked as not yet on the server.
+ * Sent to everyone on a document when its save starts failing and when that is over (it
+ * was saved, or its page was deleted), so the app can say so and keep its own copy
+ * marked as not yet on the server meanwhile.
  */
 export const SAVE_FAILED = JSON.stringify({ type: "save-failed" });
 export const SAVE_RECOVERED = JSON.stringify({ type: "save-recovered" });
@@ -49,6 +50,14 @@ export const SAVE_RECOVERED = JSON.stringify({ type: "save-recovered" });
  * when there is none, so without this an outage would look like lost access.
  */
 export const BACKEND_UNAVAILABLE = "backend-unavailable";
+
+/** What went wrong, in one line: the message, and the reason behind a failed request. */
+function brief(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = error.cause as { code?: unknown; message?: unknown } | undefined;
+  const why = cause?.code ?? cause?.message;
+  return why === undefined ? error.message : `${error.message}: ${String(why)}`;
+}
 
 function unavailable(cause: unknown): Error {
   return Object.assign(new Error("The backend could not be reached", { cause }), { reason: BACKEND_UNAVAILABLE });
@@ -155,7 +164,10 @@ export function createServer(config: Config, backend = new Backend(config.backen
     } else {
       entry.refused = false;
       if (stopped) return;
-      delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax);
+      // Up to a fifth sooner, each time anew: documents that failed in the same moment
+      // would otherwise all be sent to Flask in the same moment again, for as long as
+      // the outage lasts and when it ends.
+      delay = Math.min(config.saveRetry * 2 ** (entry.failures - 1), config.saveRetryMax) * (0.8 + 0.2 * Math.random());
     }
     entry.timer = setTimeout(() => {
       entry.timer = null;
@@ -179,13 +191,18 @@ export function createServer(config: Config, backend = new Backend(config.backen
     if (refused > 0) onlyRefusedLeft();
   }
 
-  /** The document is saved, or can never be: stop retrying and let it unload. */
-  function saveSettled(instance: Hocuspocus, documentName: string, saved: boolean): void {
+  /**
+   * The document is saved, or can never be: stop retrying and let it unload. Whoever is
+   * still on it is told in both cases. When the page is gone there is nothing left to
+   * save, so their app must stop saying the server cannot save and stop keeping the
+   * page on its list of edits to push.
+   */
+  function saveSettled(instance: Hocuspocus, documentName: string): void {
     const entry = unsaved.get(documentName);
     if (!entry) return;
     if (entry.timer) clearTimeout(entry.timer);
     unsaved.delete(documentName);
-    if (saved) instance.documents.get(documentName)?.broadcastStateless(SAVE_RECOVERED);
+    instance.documents.get(documentName)?.broadcastStateless(SAVE_RECOVERED);
   }
 
   // --- Access that changes while a document is open -------------------------------------
@@ -300,7 +317,7 @@ export function createServer(config: Config, backend = new Backend(config.backen
           } catch (error) {
             counters.storeErrors += 1;
             if (error instanceof DocumentGone) {
-              saveSettled(instance, documentName, false);
+              saveSettled(instance, documentName);
               // Hocuspocus keeps a document whose save failed. This one can never be
               // saved, so let it go once this save has returned, if nobody has it open.
               setTimeout(() => void instance.unloadDocument(document), 0);
@@ -311,10 +328,16 @@ export function createServer(config: Config, backend = new Backend(config.backen
                 if (instance.documents.get(documentName) === document) return instance.storeDocumentHooks(document, payload, true);
               };
               saveFailed(instance, documentName, error, again, closing);
+              // Hocuspocus logs what a failed save throws, twice if it is an Error, with
+              // the stack each time. An outage repeats that for every unsaved document
+              // at every retry, so it gets one line.
+              const why = brief(error);
+              const what = why.includes(documentName) ? why : `store ${documentName} failed: ${why}`;
+              throw `${what} (failed attempts in a row: ${unsaved.get(documentName)?.failures ?? 1})`;
             }
             throw error;
           }
-          saveSettled(instance, documentName, true);
+          saveSettled(instance, documentName);
         },
       }),
     ],
@@ -358,6 +381,11 @@ export function createServer(config: Config, backend = new Backend(config.backen
       // this service flood Flask with permission checks.
       const check = checks.get(connection);
       if (!check || check.asked === null || check.verifying) return;
+      // Apps up to 1.0.3 answer with an empty token when they could not fetch one. That
+      // is no answer, not a refusal: closed as refused, they connect again at once,
+      // still without a token, and then show "You no longer have access" until the page
+      // is reopened. Like any client that does not answer, they have until the timeout.
+      if (token === "") return;
       let auth;
       check.verifying = true;
       try {
@@ -466,6 +494,9 @@ export function createServer(config: Config, backend = new Backend(config.backen
     if (finished) return [];
     stopped = true;
     for (const entry of unsaved.values()) if (entry.timer) clearTimeout(entry.timer);
+    // A loaded document keeps a timer of its own (for who is present). Nothing unloads
+    // these any more, and the process must be able to end without being told to exit.
+    for (const document of server.hocuspocus.documents.values()) document.destroy();
     return [...server.hocuspocus.documents.keys()].filter((name) => !EVENTS_ROOM.test(name));
   }
 

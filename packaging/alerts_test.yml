@@ -1,0 +1,61 @@
+# Tests for the alert rules in bundle/monitoring/alerts.yml, run by the release workflow's
+# smoke job: promtool test rules (this folder is mounted at /t, the rules at /m).
+rule_files:
+  - /m/alerts.yml
+evaluation_interval: 1m
+
+tests:
+  # A worker the API has no report from (never started, or down for more than the day
+  # reports are kept): the text must not count the time since 1970.
+  - interval: 1m
+    input_series:
+      - series: 'ymer_worker_heartbeat_timestamp_seconds{worker="factory-worker"}'
+        values: '0x20'
+      # Reported in until minute 5 (300 s), then stopped.
+      - series: 'ymer_worker_heartbeat_timestamp_seconds{worker="ai-worker"}'
+        values: '0+60x5 300x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: YmerWorkerStalled
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: YmerWorkerStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, worker: factory-worker}
+            exp_annotations:
+              summary: The factory-worker has stopped
+              description: "It has not reported in at all, or not for a day or more: its process is not running or cannot reach Redis. Check `ymerctl status` and `ymerctl logs factory-worker`. A worker that runs but is stuck does not raise this alert; look for a build or index backlog (YmerFactoryBuildsWaiting, YmerSearchIndexBacklog)."
+          - exp_labels: {severity: warning, worker: ai-worker}
+            exp_annotations:
+              summary: The ai-worker has stopped
+              description: "It last reported in 15m 0s ago: its process is not running or cannot reach Redis. Check `ymerctl status` and `ymerctl logs ai-worker`. A worker that runs but is stuck does not raise this alert; look for a build or index backlog (YmerFactoryBuildsWaiting, YmerSearchIndexBacklog)."
+
+  # A few failed saves while the API restarts are retried and tell nobody.
+  - interval: 1m
+    input_series:
+      - series: 'ymer_collab_store_errors_total'
+        values: '0 0 1 3 3x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: YmerCollabSaveErrors
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: YmerCollabSaveErrors
+        exp_alerts: []
+
+  # Saves that fail again and again do.
+  - interval: 1m
+    input_series:
+      - series: 'ymer_collab_store_errors_total'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YmerCollabSaveErrors
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: YmerCollabSaveErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Saving live documents keeps failing
+              description: "Saves from the collab service to the API have failed on and off for 15 minutes. Each is retried by itself, and YmerCollabCannotSave tells when documents stay unsaved; look at `ymerctl logs collab` and `ymerctl logs api` for what keeps going wrong."

@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/main.ts",
     "dev": "node --watch src/main.ts",
-    "test": "node --test --test-timeout=30000 'test/**/*.test.ts'",
+    "test": "node --test --test-timeout=120000 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

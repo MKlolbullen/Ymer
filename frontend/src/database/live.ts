@@ -3,7 +3,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import * as Y from "yjs";
 
-import { collabUrl, tokenSource } from "@/editor/collab";
+import { collabUrl, DENIED, retryDelay, tokenSource } from "@/editor/collab";
 
 export function invalidateWorkspaceDatabases(qc: QueryClient, workspaceId: string): void {
   // Relations, rollups and embedded charts may depend on any database in this workspace.
@@ -34,16 +34,58 @@ export function useWorkspaceDatabaseEvents(workspaceId: string, userId: string |
       }, 100);
     };
     const token = tokenSource();
-    const provider = new HocuspocusProvider({
+    let open = false;
+    /** The service let us in on this socket and has not said otherwise since. */
+    let accepted = false;
+    let attempts = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    // The provider sends a token when its socket opens and when the service asks for
+    // one, and never again by itself. So when that could not be done (the token could
+    // not be fetched, or the service could not ask the API), send one a little later.
+    const tryAgain = () => {
+      clearTimeout(retry);
+      retry = setTimeout(() => {
+        if (!open) return;
+        const startOver = !accepted;
+        void provider.sendToken().then(() => {
+          if (token.failed) return;
+          if (startOver) provider.startSync();
+          else attempts = 0;
+        });
+      }, retryDelay(attempts));
+      attempts += 1;
+    };
+    const provider: HocuspocusProvider = new HocuspocusProvider({
       url: collabUrl(),
       name: "workspace-events:" + workspaceId,
       document: doc,
       token: token.get,
-      onAuthenticated: () => { if (active) { setConnected(true); refresh(); } },
-      onStatus: ({ status }) => { if (active && status !== "connected") setConnected(false); },
-      // The service asks an open connection for a fresh token now and then. Failing to
-      // fetch one says nothing about access: the connection stays as it is.
-      onAuthenticationFailed: () => { if (active && !token.failed) setConnected(false); },
+      onAuthenticated: () => {
+        accepted = true;
+        attempts = 0;
+        clearTimeout(retry);
+        if (active) { setConnected(true); refresh(); }
+      },
+      onStatus: ({ status }) => {
+        open = status === "connected";
+        if (open) return;
+        // A new socket authenticates by itself when it opens.
+        accepted = false;
+        attempts = 0;
+        clearTimeout(retry);
+        if (active) setConnected(false);
+      },
+      onAuthenticationFailed: ({ reason }) => {
+        // The service asks an open connection for a fresh token now and then. Failing to
+        // fetch one says nothing about access: the connection stays as it is, and the
+        // answer is sent as soon as it can be.
+        if (token.failed && accepted) return tryAgain();
+        accepted = false;
+        if (active) setConnected(false);
+        // A refusal is final for this socket. Anything else is worth another try.
+        if (token.failed || reason !== DENIED) tryAgain();
+        else clearTimeout(retry);
+      },
       onStateless: ({ payload }) => { if (isDatabaseNotice(payload)) refresh(); },
     });
     // Refresh on tab focus even if the socket missed a change while suspended.
@@ -55,6 +97,7 @@ export function useWorkspaceDatabaseEvents(workspaceId: string, userId: string |
     return () => {
       active = false;
       clearTimeout(timer);
+      clearTimeout(retry);
       document.removeEventListener("visibilitychange", focus);
       provider.destroy();
       doc.destroy();

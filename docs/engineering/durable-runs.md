@@ -31,9 +31,9 @@ is the first moment of `running`, succeeded is `passed`, canceled is `stopped`;
 `waiting_approval` belongs to releases, which already have their own gate.
 
 **Retries with backoff (YM-02-03).** Three kinds of failure are worth trying again: a
-worker that stopped responding (lease ran out), a provider outage (rate limits,
-timeouts, 5xx: `AiTransient`) and a sandbox failure. For these the run ends `failed` and a
-new attempt is created in `retry_wait` with `retry_at` = now + backoff
+worker that stopped responding (lease ran out), a provider outage (rate limits, timeouts,
+lost connections, 5xx: `AiTransient`) and a sandbox failure. For these the run ends
+`failed` and a new attempt is created in `retry_wait` with `retry_at` = now + backoff
 (`YMER_FACTORY_RETRY_BASE_SECONDS` doubling per attempt, capped at
 `YMER_FACTORY_RETRY_MAX_SECONDS`), at most `YMER_FACTORY_RUN_RETRIES` in a row. Workers
 claim a waiting retry only once it is due. Permanent errors (a bad key, a refused
@@ -82,8 +82,12 @@ served from the same host as Ymer.
 **Event history (YM-02-06).** Every log line has a number from a per-run counter
 (`event_seq`), so lines are in order and none share a number even with parallel tasks.
 Lines carry the task and attempt they belong to. Titles and details are redacted before
-they are stored: known secret values from the settings, environment and connector
-headers, and common key and token shapes. The database refuses updates to log lines.
+they are stored: known secret values from the settings, environment, connector
+headers and the model catalog's keys, and common key and token shapes. What a model says
+when it ends a task (kept on the attempt, handed to later tasks and the review as notes,
+and the run's error when the task is blocked) is redacted the same way, except that a
+word after `Bearer`, `Authorization:` or `token=` is masked there only when it looks like
+a key ("Bearer authentication" stays). The database refuses updates to log lines.
 `GET /runs/<id>?after=<n>` returns the next lines with `has_more`, and the page keeps
 reading until it has caught up, so a reload replays the whole history. Lines of runs that
 finished more than `YMER_FACTORY_EVENT_RETENTION_DAYS` ago are pruned hourly by the
