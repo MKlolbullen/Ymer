@@ -251,7 +251,7 @@ side service that does not stay up; Ymer itself keeps running.
 | YmerApiDown | the API has not answered a scrape for 2 minutes | critical |
 | YmerCollabDown | the live-editing service has not answered for 2 minutes | critical |
 | YmerCollabCannotSave | the live-editing service has held unsaved documents in memory for 5 minutes | critical |
-| YmerCollabSaveErrors | a save from the live-editing service to the API failed in the last 10 minutes | warning |
+| YmerCollabSaveErrors | saves from the live-editing service to the API have failed on and off for 15 minutes (a few failures while the API restarts are retried and raise nothing) | warning |
 | YmerDependencyDown | the API cannot reach Postgres, Redis or MinIO for 2 minutes | critical |
 | YmerDiskSpaceLow | less than 10% of the root disk is free | critical |
 | YmerHighErrorRate | over 5% of API requests return 5xx for 10 minutes | warning |

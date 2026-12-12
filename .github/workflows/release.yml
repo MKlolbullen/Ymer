@@ -546,6 +546,7 @@ jobs:
         run: |
           m="$PWD/packaging/bundle/monitoring"
           docker run --rm -v "$m:/m:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check rules /m/alerts.yml
+          docker run --rm -v "$m:/m:ro" -v "$PWD/packaging:/t:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 test rules /t/alerts_test.yml
           sed 's#/etc/prometheus/alerts.yml#/m/alerts.yml#' "$m/prometheus.yml" > prometheus-ci.yml
           docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check config --syntax-only /p.yml
           python3 -c "import json; json.load(open('$m/grafana/dashboards/ymer.json'))"
