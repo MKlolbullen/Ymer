@@ -3,17 +3,21 @@
 - ``POST /api/mcp``: the MCP endpoint (``ymer.mcp``), for AI clients with a token.
 - ``GET|POST /api/workspaces/<id>/mcp-tokens``, ``DELETE .../<token_id>``: a person's
   tokens for that workspace. A workspace owner also sees, and can revoke, everyone's.
+- ``GET /api/workspaces/<id>/mcp-requests``, ``POST .../<request_id>/decision``: what AI
+  tools asked for with write tokens (``ymer.mcp_write``), and a person's answer. Only a
+  signed-in person reviews; a token never can.
 """
 
 import json
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 from urllib.parse import urlsplit
 
 from flask import Blueprint, Response, current_app, jsonify, request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from werkzeug.exceptions import BadRequest, Forbidden, NotFound
+from werkzeug.exceptions import BadRequest, Conflict, Forbidden, NotFound
 
 import ymer
 from ymer import audit, ratelimit
@@ -23,11 +27,15 @@ from ymer.app import settings_for
 from ymer.auth import current_user, login_required
 from ymer.db import db_session
 from ymer.mcp import PROTOCOL_VERSIONS, TokenRefused, authenticate, handle, issue, token_json
-from ymer.models import McpToken, PageType
+from ymer.mcp_write import _active_run, apply_patch, apply_task_update, request_json
+from ymer.models import FactoryProject, McpRequest, McpToken, PageType, Role, User
 
 gateway_bp = Blueprint("mcp_gateway", __name__)
 tokens_bp = Blueprint(
     "mcp_tokens", __name__, url_prefix="/workspaces/<uuid:workspace_id>/mcp-tokens"
+)
+requests_bp = Blueprint(
+    "mcp_requests", __name__, url_prefix="/workspaces/<uuid:workspace_id>/mcp-requests"
 )
 
 MAX_BODY = 1_000_000
@@ -119,7 +127,13 @@ def mcp_endpoint():
             target=("mcp_token", caller.token.id),
             details={"tool": str(params.get("name"))[:60], "ok": not failed},
         )
-    db_session.commit()  # last_used_at, and the audit event
+    db_session.commit()  # last_used_at, the call's requests, and the audit event
+    if caller.after_commit and settings.factory_run_inline:
+        from ymer.factory.runner import start_checks_inline
+
+        for kind, item_id in caller.after_commit:
+            if kind == "checks":
+                start_checks_inline(current_app._get_current_object(), item_id)
     if answer is None:
         return Response(status=202)
     return _json(answer)
@@ -132,6 +146,8 @@ class TokenBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     days: int | None = Field(default=None, ge=1, le=365)
     factory_ids: list[uuid.UUID] | None = Field(default=None, max_length=50)
+    # "write" lets the client ask for changes, which a person applies (ymer.mcp_write).
+    scope: Literal["read", "write"] = "read"
 
 
 @tokens_bp.get("")
@@ -158,6 +174,8 @@ def create_token(workspace_id: uuid.UUID):
         raise NotFound("The MCP gateway is turned off on this server.")
     body = parse_body(TokenBody)
     scope = scope_for(workspace_id)
+    if body.scope == "write":
+        scope.require_workspace_role(Role.EDITOR)
     factory_ids = None
     if body.factory_ids:
         factory_ids = []
@@ -174,13 +192,19 @@ def create_token(workspace_id: uuid.UUID):
         name=body.name.strip(),
         days=days,
         factory_ids=factory_ids,
+        scope=body.scope,
     )
     audit.record(
         "mcp.token_create",
         actor=current_user(),
         workspace_id=workspace_id,
         target=("mcp_token", row.id),
-        details={"name": row.name, "days": days, "projects": len(factory_ids or [])},
+        details={
+            "name": row.name,
+            "days": days,
+            "projects": len(factory_ids or []),
+            "scope": row.scope,
+        },
     )
     db_session.commit()
     db_session.refresh(row)
@@ -207,3 +231,111 @@ def revoke_token(workspace_id: uuid.UUID, token_id: uuid.UUID):
         )
     db_session.commit()
     return jsonify(token=token_json(row) | {"mine": row.user_id == current_user().id})
+
+
+# --- requests from write tokens ---------------------------------------------------------
+
+
+def _person(user_id: uuid.UUID | None) -> dict | None:
+    user = db_session.get(User, user_id) if user_id else None
+    return {"id": str(user.id), "display_name": user.display_name} if user else None
+
+
+def _visible(scope, row: McpRequest, minimum: Role = Role.VIEWER):
+    """The request's project page when the person may see it with ``minimum``; else 404
+    (or 403 when they see it but may not change it)."""
+    page = scope.get_page(row.factory_id, minimum)
+    return page
+
+
+def _request_out(row: McpRequest, page) -> dict:
+    out = request_json(row)
+    out["payload"] = row.payload
+    out["project_title"] = page.title
+    out["requested_by"] = _person(row.user_id)
+    out["reviewed_by"] = _person(row.reviewer_id)
+    token = db_session.get(McpToken, row.token_id) if row.token_id else None
+    out["token_name"] = token.name if token else None
+    return out
+
+
+@requests_bp.get("")
+@login_required
+def list_requests(workspace_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    status = request.args.get("status")
+    query = select(McpRequest).where(McpRequest.workspace_id == workspace_id)
+    if status:
+        query = query.where(McpRequest.status == status)
+    rows = db_session.scalars(query.order_by(McpRequest.created_at.desc()).limit(200)).all()
+    out = []
+    for row in rows:
+        try:
+            page = _visible(scope, row)
+        except (NotFound, Forbidden):
+            continue
+        out.append(_request_out(row, page))
+    return jsonify(requests=out)
+
+
+class DecisionBody(BaseModel):
+    decision: Literal["apply", "reject"]
+    note: str = Field(default="", max_length=2000)
+
+
+@requests_bp.post("/<uuid:request_id>/decision")
+@login_required
+def decide_request(workspace_id: uuid.UUID, request_id: uuid.UUID):
+    scope = scope_for(workspace_id)
+    body = parse_body(DecisionBody)
+    row = db_session.get(McpRequest, request_id, with_for_update=True)
+    if row is None or row.workspace_id != workspace_id:
+        raise NotFound("Request not found.")
+    try:
+        page = _visible(scope, row)
+    except NotFound as exc:
+        raise NotFound("Request not found.") from exc
+    # Applying changes the project, so it takes the editor role, as in the UI.
+    _visible(scope, row, Role.EDITOR)
+    if row.status != "pending":
+        raise Conflict(f"This request is already {row.status}.")
+    project = db_session.get(FactoryProject, row.factory_id)
+    user = current_user()
+    note = body.note.strip() or None
+    if body.decision == "reject":
+        row.status = "rejected"
+    elif row.kind == "approval":
+        # A yes is recorded, nothing more: the person releases or deploys with the usual
+        # buttons, which keep every gate (checks, billing, sign-off).
+        row.status = "applied"
+        row.result = {"approved": True}
+    elif row.kind in ("task_update", "patch"):
+        db_session.execute(
+            select(FactoryProject.page_id)
+            .where(FactoryProject.page_id == row.factory_id)
+            .with_for_update()
+        )
+        if _active_run(db_session, project) is not None:
+            raise Conflict("A build is running. Apply this once it has finished.")
+        if row.kind == "task_update":
+            try:
+                row.result = apply_task_update(db_session, project, row)
+                row.status = "applied"
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
+        else:
+            result = apply_patch(db_session, project, row)
+            row.result = {**(row.result or {}), **result}
+            row.status = "failed" if result["conflicts"] else "applied"
+    else:
+        raise Conflict("This request needs no review.")
+    row.reviewer_id, row.review_note, row.reviewed_at = user.id, note, datetime.now(UTC)
+    audit.record(
+        "mcp.request_review",
+        actor=user,
+        workspace_id=workspace_id,
+        target=("mcp_request", row.id),
+        details={"kind": row.kind, "status": row.status, "factory": str(row.factory_id)},
+    )
+    db_session.commit()
+    return jsonify(request=_request_out(row, page))

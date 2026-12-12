@@ -312,7 +312,7 @@ export type CiRun = {
   id: string;
   number: number;
   status: CiStatus;
-  trigger: "build" | "manual";
+  trigger: "build" | "manual" | "mcp";
   run_id: string | null;
   stack: string;
   sandbox: string | null;
