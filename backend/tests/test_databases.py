@@ -190,6 +190,21 @@ def test_values_are_validated_and_normalised(client, team):
     assert v[num] is None and v[done] is None and v[tid] == "Write spec"
 
 
+def test_a_whole_number_past_the_largest_fraction_is_not_a_number_value(client, team):
+    # JSON has no largest number and Python reads a whole number of any length, but a
+    # number property holds a fraction. Checking such a value failed (a 500).
+    number = add_property(client, team, team.tasks, name="N", type="number")["id"]
+    url = db_url(team, team.tasks, "/rows")
+    headers = {**team.owner.headers, "Content-Type": "application/json"}
+    for digits in ("1" + "0" * 400, "-1" + "0" * 400):
+        body = f'{{"values": {{"{number}": {digits}}}}}'
+        resp = client.post(url, data=body, headers=headers)
+        assert resp.status_code == 422, resp.get_json()
+        assert resp.get_json()["errors"][0]["message"] == "Expected a number."
+    body = f'{{"values": {{"{number}": 1{"0" * 300}}}}}'
+    assert client.post(url, data=body, headers=headers).json["row"]["values"][number] == 1e300
+
+
 def test_deleted_option_disappears_from_values(client, team):
     status = add_property(
         client,
@@ -681,6 +696,85 @@ def test_a_nested_filter_value_stored_earlier_does_not_fail_the_read(client, tea
     db.commit()
     assert len(rows(client, team, team.tasks, view_id=view)) == 3
     assert {r["values"][count] for r in rows(client, team, p.projects)} == {None}
+
+
+PAST_ANY_NUMBER = "1" + "0" * 400  # a whole number: Python reads it, of any length
+
+
+@pytest.mark.parametrize("number", [PAST_ANY_NUMBER, "NaN", "[1, [-Infinity]]"])
+def test_a_filter_number_that_cannot_be_compared_is_refused(client, team, projects, number):
+    # A filter's value is anything the body says, and Python reads more numbers than
+    # JSON has: a whole number of any length, NaN and Infinity. A property's numbers
+    # could not be compared with a whole number past the largest fraction: stored in a
+    # view, every read through the view was a server error, and in a rollup every read
+    # of the database. NaN in a rollup's filter could not be stored at all (a 500).
+    p = projects
+    view = (
+        '{"name": "V", "type": "table", "config": {"filters": '
+        f'[{{"property_id": "{p.points}", "op": "gt", "value": {number}}}]}}}}'
+    )
+    rollup = (
+        '{"name": "R", "type": "rollup", "config": {"function": "count", '
+        f'"relation_property_id": "{p.reverse["id"]}", "target_property_id": "{p.t_title}", '
+        f'"filters": [{{"property_id": "{p.points}", "op": "gt", "value": {number}}}]}}}}'
+    )
+    for url, body in [
+        (db_url(team, team.tasks, "/views"), view),
+        (db_url(team, p.projects, "/properties"), rollup),
+    ]:
+        resp = client.post(
+            url, data=body.encode(), content_type="application/json", headers=team.owner.headers
+        )
+        assert resp.status_code == 422, (url, resp.get_json())
+        ok = body.replace(number, "[1e308, -4]")
+        resp = client.post(
+            url, data=ok.encode(), content_type="application/json", headers=team.owner.headers
+        )
+        assert resp.status_code == 201, (url, resp.get_json())
+
+
+def test_a_filter_number_too_large_stored_earlier_does_not_fail_the_read(
+    client, team, projects, db
+):
+    # Such a number is refused now, but one stored before that is still there. No
+    # number a property holds is equal to it, and none is compared as more or less.
+    p = projects
+    double = add_property(
+        client, team, team.tasks, name="Double", type="formula", config={"expression": "2"}
+    )["id"]
+
+    def stored(prop, op):
+        flt = {"property_id": prop, "op": op, "value": 1}
+        resp = client.post(
+            db_url(team, team.tasks, "/views"),
+            json={"name": "V", "type": "table", "config": {"filters": [flt]}},
+            headers=team.owner.headers,
+        )
+        view = db.get(DatabaseView, uuid.UUID(resp.get_json()["view"]["id"]))
+        view.config = {**view.config, "filters": [{**flt, "value": int(PAST_ANY_NUMBER)}]}
+        config = {
+            "relation_property_id": p.reverse["id"],
+            "target_property_id": p.t_title,
+            "function": "count",
+            "filters": [flt],
+        }
+        count = add_property(client, team, p.projects, name=f"R {op}", type="rollup", config=config)
+        rollup = db.get(DatabaseProperty, uuid.UUID(count["id"]))
+        rollup.config = {**rollup.config, "filters": view.config["filters"]}
+        db.commit()
+        return str(view.id), count["id"]
+
+    for prop in (p.points, double):  # a number property, and a number that is computed
+        for op, shown, counted in [
+            ("equals", 0, {0}),
+            ("lt", 0, {0}),
+            ("gte", 0, {0}),
+            ("in", 0, {0}),
+            ("not_equals", 3, {2, 1}),
+        ]:
+            view, count = stored(prop, op)
+            assert len(rows(client, team, team.tasks, view_id=view)) == shown, (prop, op)
+            assert {r["values"][count] for r in rows(client, team, p.projects)} == counted
 
 
 def test_row_search_query(client, team):

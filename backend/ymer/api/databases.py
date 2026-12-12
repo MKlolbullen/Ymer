@@ -59,6 +59,7 @@ from ymer.databases import (
     names_to_members,
     nested_within,
     next_row_position,
+    numbers_fit,
     properties_of,
     relation_target_id,
     search_text_for,
@@ -461,6 +462,7 @@ def _property_in(database_id: uuid.UUID | None, raw: Any, what: str) -> Database
 
 
 TOO_NESTED = "A filter's value cannot be nested this deeply."
+NOT_A_NUMBER = "A number in a filter's value is too large, or not a number."
 
 
 def _clean_rollup_filters(
@@ -495,6 +497,8 @@ def _clean_rollup_filters(
             value = {"this": str(mine.id)}
         elif not nested_within(value, FILTER_VALUE_LEVELS):
             raise InvalidValue(TOO_NESTED)
+        elif not numbers_fit(value):
+            raise InvalidValue(NOT_A_NUMBER)
         out.append({"property_id": str(prop.id), "op": op, "value": value})
     return out
 
@@ -831,9 +835,11 @@ class Filter(BaseModel):
 
     @field_validator("value")
     @classmethod
-    def _not_nested_without_end(cls, value: Any) -> Any:
+    def _can_be_compared(cls, value: Any) -> Any:
         if not nested_within(value, FILTER_VALUE_LEVELS):
             raise ValueError(TOO_NESTED)
+        if not numbers_fit(value):
+            raise ValueError(NOT_A_NUMBER)
         return value
 
 

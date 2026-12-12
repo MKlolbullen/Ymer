@@ -281,9 +281,19 @@ def _number(raw: Any) -> float | int | None:
             raw = float(raw.replace(",", "."))
         except ValueError as exc:
             raise InvalidValue("Expected a number.") from exc
-    if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw):
+    if isinstance(raw, bool) or not isinstance(raw, int | float) or not _is_fraction(raw):
         raise InvalidValue("Expected a number.")
     return int(raw) if float(raw).is_integer() and abs(raw) < 2**53 else float(raw)
+
+
+def _is_fraction(number: int | float) -> bool:
+    """Whether a number the body had is one a number property holds: not NaN or
+    Infinity, which Python reads where JSON has a number, and not a whole number past
+    the largest fraction, which Python reads at any length."""
+    try:
+        return math.isfinite(number)
+    except OverflowError:
+        return False
 
 
 def _id_list(raw: Any, allowed: set[str], what: str) -> list[str] | None:
@@ -1097,6 +1107,15 @@ def nested_within(value: Any, levels: int) -> bool:
     return all(nested_within(item, levels - 1) for item in items)
 
 
+def numbers_fit(value: Any) -> bool:
+    """Whether every number in a filter's value is one a property's numbers can be
+    compared with, and that can be stored (see :func:`_is_fraction`)."""
+    if isinstance(value, list | dict):
+        items = value.values() if isinstance(value, dict) else value
+        return all(numbers_fit(item) for item in items)
+    return isinstance(value, bool) or not isinstance(value, int | float) or _is_fraction(value)
+
+
 def _flatten(value: Any) -> list[Any]:
     if value is None or value == "":
         return []
@@ -1390,7 +1409,9 @@ def _matches(
                 if t is T.NUMBER or (t in COMPUTED_TYPES and _is_number(value))
                 else (str(value)[:10], str(target)[:10])
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # Not a number, or a whole number past the largest fraction (refused in a
+            # filter now, but stored before that).
             return False
         return {
             "gt": left > right,
@@ -1403,7 +1424,7 @@ def _matches(
     elif t is T.NUMBER or (t in COMPUTED_TYPES and _is_number(value)):
         try:
             same = value is not None and float(value) == float(target)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             same = False
     elif t is T.DATE:
         same = value is not None and str(value)[:10] == str(target)[:10]
