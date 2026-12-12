@@ -64,6 +64,7 @@ LOG_LIMIT = 16_000
 CUTOVER_PENDING = "cutover pending"
 RECONCILE_REQUIRED = "reconcile required"
 ABANDONED = "abandoned"  # closed by the owner without contacting its server (take_down)
+RECONCILED = "reconciled"  # an uncertain cutover whose containers a person removed (take_down)
 IN_PROGRESS = (DeployStatus.QUEUED.value, DeployStatus.DEPLOYING.value)
 NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,40}[a-z0-9])$")
 # Names a hosted app may not take: they look like the server's own or mislead visitors.
@@ -380,6 +381,62 @@ def in_progress(session: Session, factory_id: uuid.UUID) -> FactoryDeployment | 
         .order_by(FactoryDeployment.created_at.desc())
         .limit(1)
     ).first()
+
+
+def went_live_or_closed(
+    session: Session, factory_id: uuid.UUID, number: int, *, since: datetime | None = None
+) -> bool:
+    """The team has decided about the release with this number already, so nothing that
+    deploys by itself may publish it (``ymer.billing`` asks). That is so when:
+
+    - the release, or a newer one, has been live at some time, or a person closed a
+      deploy of it (``take_down``): took the app down, stopped the deploy while it
+      waited, or cleared away or gave up an uncertain cutover. A deploy that only
+      failed is neither;
+    - ``since`` is given (when the customer accepted the release) and a person took
+      the app down, or stopped a waiting deploy, at or after that moment, whichever
+      release that deploy was of. The team then stopped the app knowing of the
+      acceptance. The release's own deploy may not be on record either: a deploy by
+      hand of another release takes the place of a waiting one (``request_deploy``).
+      A stop before ``since`` says nothing about a release accepted after it. Nor does
+      clearing away an uncertain cutover of an older release (its status stays failed):
+      that has to happen before anything can be deployed, the accepted release too. A
+      live app taken down with it is a stop like any other. Both moments are read from
+      the app's clock (``now`` here, ``portal.add_event``), so they compare.
+
+    The factory's target is locked first, as ``take_down`` and ``request_deploy`` lock
+    it, so the answer holds until the caller's transaction ends: a take-down at the
+    same moment is either counted here, or waits and then stops what the caller queued."""
+    session.scalars(
+        select(FactoryDeployTarget.factory_id)
+        .where(FactoryDeployTarget.factory_id == factory_id)
+        .with_for_update()
+    ).first()
+    closed = or_(
+        # Live now or before: live, replaced, or taken down.
+        FactoryDeployment.live_at.is_not(None),
+        # Stopped while it waited, so it was never live.
+        FactoryDeployment.status == DeployStatus.STOPPED.value,
+        # An uncertain cutover keeps the status failed when a person closes it.
+        FactoryDeployment.stop_reason.in_((RECONCILED, ABANDONED)),
+    )
+    decided = and_(FactoryRelease.number >= number, closed)
+    if since is not None:
+        # Only a person sets the status to stopped (take_down), and the moment with it.
+        stopped_since = and_(
+            FactoryDeployment.status == DeployStatus.STOPPED.value,
+            FactoryDeployment.stopped_at >= since,
+        )
+        decided = or_(decided, stopped_since)
+    return (
+        session.scalar(
+            select(FactoryDeployment.id)
+            .join(FactoryRelease, FactoryRelease.id == FactoryDeployment.release_id)
+            .where(FactoryDeployment.factory_id == factory_id, decided)
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def reconciliation_required(session: Session, factory_id: uuid.UUID) -> bool:
@@ -1086,7 +1143,7 @@ def take_down(
             except DeployError as exc:
                 raise DeployError(f"Could not take the app down: {exc}") from exc
         if row.stop_reason == RECONCILE_REQUIRED:
-            row.stop_reason = "reconciled"
+            row.stop_reason = RECONCILED
             _append(row, "Operator reconciled the remote containers; data volume retained.")
         else:
             row.status, row.stopped_at, row.stop_reason = DeployStatus.STOPPED.value, moment, reason

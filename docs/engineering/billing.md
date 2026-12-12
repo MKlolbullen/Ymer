@@ -83,10 +83,22 @@ A subscription counts as paid once its first payment arrives, not when the provi
 reports it running. If the customer accepted a release while delivery waited, the payment
 that clears the way deploys it, when the team turned automatic deploys on. An owner who
 stops waiting for the last payment delivery waited for starts the same deploy, unless
-that release (or a newer one) was live before: then the acceptance was acted on already,
-and an app the team took down since stays down until someone deploys it by hand. A deploy
-that was queued before a refund checks the payment again when it starts and just before
-it goes live; one stopped that way is deployed again by hand once paid.
+the team decided otherwise already:
+
+- that release (or a newer one) was live before, or a person closed its deploy by taking
+  the app down, stopping the deploy while it waited, or clearing away or giving up an
+  unfinished move to it on an SSH server; or
+- after the customer accepted, the team took the app down or stopped a waiting deploy,
+  whichever release that deploy was of. (A deploy by hand takes the place of the waiting
+  deploy of the accepted release, so stopping it stops both.)
+
+Then nothing is deployed, and the app stays down until someone deploys it by hand. A
+release the customer accepts after the app was taken down is deployed, as that
+acceptance would have deployed it without the hold. Clearing away an unfinished move to
+an older release while no app was live does not count either: it takes no app down, and
+it has to happen before anything can be deployed. A deploy that only failed is tried
+again. A deploy that was queued before a refund checks the payment again when it starts
+and just before it goes live; one stopped that way is deployed again by hand once paid.
 
 ## Webhooks are applied once, in any order
 
@@ -154,7 +166,15 @@ Audit events: `billing.request`, `billing.cancel`, `billing.waive`, `billing.pai
    and copy its signing secret into `YMER_STRIPE_WEBHOOK_SECRET`. To allow
    self-service, turn on the customer portal under Settings → Billing → Customer portal.
    A restricted key must also be allowed to read invoices: Ymer asks Stripe which
-   invoice a refunded subscription payment belongs to.
+   invoice a refunded subscription payment belongs to. Without that permission Stripe
+   refuses the question, Ymer answers each such refund 503 and logs a warning ("Could
+   not ask stripe which payment refund ... is of"), and Stripe delivers it again until
+   it gives up (after about three days in live mode). The refund is counted when the
+   event comes again after the key was given the permission; if Stripe has stopped
+   trying, resend it from Stripe's dashboard (within 15 days of the refund) or with
+   `stripe events resend` (within 30). Refunds of other things sold in the same Stripe
+   account are answered 503 in the same way: Ymer has to look those up too before it
+   can ignore them.
 3. **Paddle:** Developer tools → Notifications → new destination at
    `https://<your domain>/api/billing/webhooks/paddle`, with the events above. Copy its
    secret key into `YMER_PADDLE_WEBHOOK_SECRET`. Create a client-side token for
@@ -192,3 +212,9 @@ Known limits:
   test-mode charge before asking a customer for UGX.
 - Prices are sent as one-off ("non-catalog") prices, so nothing has to be set up in either
   provider's product catalog. Coupons, trials and quantity changes are out of scope.
+- When a payment is let go at the same moment as the customer accepts a release, or as
+  another payment of the same customer is let go, each may still see the other as
+  unfinished, and then neither starts the automatic deploy. Nothing is published that
+  should not be and no money is affected: deploy the accepted release by hand.
+- A Stripe restricted key that may not read invoices makes refunds Ymer has to look up
+  answer 503 until the key is fixed (setup step 2).

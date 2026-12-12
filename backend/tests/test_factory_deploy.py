@@ -1245,6 +1245,150 @@ def test_an_uncertain_ssh_cutover_can_be_given_up_without_its_ssh_target(app, cl
     assert event.details["host"] is None
 
 
+# --- what the team closed is not deployed by itself --------------------------------------------
+
+
+def _closed(team, number: int, since=None) -> bool:
+    """Whether the team decided about this release (or a newer one): it was live, or a
+    person closed its deploy, or stopped any deploy of the app from ``since`` on.
+    ``ymer.billing`` asks before it deploys by itself."""
+    db_session.expire_all()
+    factory_id = uuid.UUID(team.factory["id"])
+    return deploy.went_live_or_closed(db_session, factory_id, number, since=since)
+
+
+def test_a_deploy_stopped_while_it_waited_was_closed_and_a_failed_one_was_not(app, client, team):
+    server = FakeServer()
+    server.build_fails = True
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    assert not _closed(team, 1)
+    # Waiting, and then failed by itself: nobody decided anything about it.
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert not _closed(team, 1)
+    work_deploys_once(app)
+    assert db_session.query(FactoryDeployment).one().status == "failed"
+    assert not _closed(team, 1)
+    # Stopped by a person while it waited: closed, though it was never live.
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+    rows = db_session.query(FactoryDeployment).all()
+    assert sorted(r.status for r in rows) == ["failed", "stopped"]
+    assert all(r.live_at is None for r in rows)
+    assert _closed(team, 1)
+    # A newer release is another matter.
+    assert not _closed(team, 2)
+    # Once it is live, so is every release before it.
+    server.build_fails = False
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    assert _closed(team, 2) and _closed(team, 1)
+
+
+@pytest.mark.parametrize("given_up", [False, True])
+def test_an_uncertain_cutover_a_person_closed_was_closed(app, client, team, given_up):
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    server.armed = True
+    client.post(f"{team.url}/releases/2/deploy", headers=team.editor.headers)
+    work_deploys_once(app)
+    second = db_session.query(FactoryDeployment).filter_by(status="failed").one()
+    assert second.stop_reason == deploy.RECONCILE_REQUIRED and second.live_at is None
+    # Left in the middle of its cutover: release 2 was never live, and nobody closed it.
+    assert _closed(team, 1) and not _closed(team, 2)
+
+    url = f"{team.url}/deploy?confirm_reconcile=true"
+    if given_up:
+        _gone(app, server)
+        closed = client.delete(f"{url}&abandon_remote=true", headers=team.owner.headers)
+    else:
+        server.armed = False
+        closed = client.delete(url, headers=team.editor.headers)
+    assert closed.status_code == 200, closed.get_json()
+    db_session.expire_all()
+    # The row stays failed; what the person did is in its reason.
+    assert second.status == "failed" and second.live_at is None
+    assert second.stop_reason == (deploy.ABANDONED if given_up else deploy.RECONCILED)
+    assert _closed(team, 2)
+
+
+def test_an_app_stopped_since_a_release_was_accepted_closes_that_release_too(app, client, team):
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    before = deploy.now()
+    # Release 1 is live and nothing was stopped: release 2 is open.
+    assert not _closed(team, 2) and not _closed(team, 2, since=before)
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+    after = deploy.now()
+    # No deploy of release 2 was ever closed. But for a release accepted before the
+    # team took the app down, the take-down is the team's answer; for one accepted
+    # after it, it is not.
+    assert not _closed(team, 2)
+    assert _closed(team, 2, since=before)
+    assert not _closed(team, 2, since=after)
+    # A deploy that failed by itself since then is nobody's decision.
+    server.build_fails = True
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    assert db_session.query(FactoryDeployment).filter_by(status="failed").count() == 1
+    assert not _closed(team, 2, since=after)
+    # One a person stopped while it waited is.
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    assert client.delete(f"{team.url}/deploy", headers=h).status_code == 200
+    assert _closed(team, 2, since=after) and not _closed(team, 2)
+
+
+def test_clearing_away_an_uncertain_cutover_closes_a_newer_release_only_with_a_live_app(
+    app, client, team
+):
+    # The very first deploy is left in the middle of its cutover: nothing was live.
+    server = BrokenServer(raises="docker run", fails="docker start")
+    _ssh(app, server)
+    _released(app, client, team, count=2)
+    _ssh_target(client, team)
+    h = team.editor.headers
+    server.armed = True
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    first = db_session.query(FactoryDeployment).one()
+    assert first.stop_reason == deploy.RECONCILE_REQUIRED and first.live_at is None
+    before = deploy.now()
+    server.armed = False
+    reconcile = f"{team.url}/deploy?confirm_reconcile=true"
+    assert client.delete(reconcile, headers=h).status_code == 200
+    # Clearing it away settles release 1. It took no app down, and it has to happen
+    # before any release can be deployed, so it says nothing about release 2.
+    assert _closed(team, 1) and not _closed(team, 2, since=before)
+
+    # With release 1 live beside the unfinished move to release 2, clearing that away
+    # takes the live app down too, and that is a stop like any other.
+    client.post(f"{team.url}/releases/1/deploy", headers=h)
+    work_deploys_once(app)
+    server.armed = True
+    client.post(f"{team.url}/releases/2/deploy", headers=h)
+    work_deploys_once(app)
+    statuses = sorted(r.status for r in db_session.query(FactoryDeployment))
+    assert statuses == ["failed", "failed", "live"]
+    again = deploy.now()
+    assert not _closed(team, 3, since=again)
+    server.armed = False
+    assert client.delete(reconcile, headers=h).status_code == 200
+    statuses = sorted(r.status for r in db_session.query(FactoryDeployment))
+    assert statuses == ["failed", "failed", "stopped"]
+    assert _closed(team, 3, since=again) and not _closed(team, 3)
+
+
 def test_stale_cutover_intent_blocks_already_queued_release(app, client, team):
     server = FakeServer()
     _ssh(app, server)

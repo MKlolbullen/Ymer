@@ -20,7 +20,9 @@ For one factory that came in through the customer portal, under
                                              no longer pay: one refunded in full, or a
                                              subscription that ended (owners). Deploys a
                                              release accepted meanwhile, as a payment does,
-                                             unless it was live before
+                                             unless it was live before, the team stopped
+                                             its deploy, or the team took the app down
+                                             after the customer accepted
 
 Public, with no Ymer account:
 
