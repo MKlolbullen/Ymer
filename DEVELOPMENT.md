@@ -1545,7 +1545,14 @@ else (`blob:`, `data:`, `file:`) is refused.
   passes every request on. So a page in the window, including an app preview framed in it, may be able to open
   the browser on an address of its choosing without a click, once a second.
 - What the app prints about a link is only the server it points to: a file link carries its signature in the
-  query, and a public share or customer portal link its token in the path.
+  query, and a public share or customer portal link its token in the path. A launcher's own error text names
+  the command it ran, link included, so it is not printed either: the line ends in `the launcher failed`.
+- On Linux the browser is started through `xdg-open`, or through `gio open`, `gnome-open` or `kde-open` when
+  `xdg-open` is missing or fails within a quarter of a second. The `.deb` and `.rpm` depend on `xdg-utils`
+  (`bundle.linux` in `tauri.conf.json`), and `packaging/desktop-smoke.sh` fails when an installed package brought
+  no `xdg-open`. The AppImage cannot ask for anything: it needs one of those programs on the machine. With none,
+  a click does nothing in the window and the app prints `Could not open a link to <server> in the browser: No
+  such file or directory`.
 - The AppImage's start script points GTK, GIO, `PATH`, `LD_LIBRARY_PATH` and more at the image. The browser is
   started with the environment and folder Ymer itself was started with, not with those.
 - `desktop/scripts/new-window-smoke.sh <ymer-desktop or .AppImage>` checks this on Linux: it starts the app on a

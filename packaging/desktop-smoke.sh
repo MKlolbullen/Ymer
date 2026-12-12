@@ -61,6 +61,9 @@ if [[ "${app[0]}" == ymer-desktop ]]; then
   missing=$(ldd "$(command -v ymer-desktop)" | grep 'not found' || true)
   [[ -z "$missing" ]] || fail "missing shared libraries: $missing"
   ls /usr/share/applications/ | grep -qi ymer || fail "no desktop menu entry was installed"
+  # Attachments and other links that open a new tab go to the browser through
+  # xdg-open. A minimal system has none, so the package must ask for it.
+  command -v xdg-open >/dev/null || fail "the package did not bring xdg-open (it must depend on xdg-utils)"
 fi
 
 # No GPU in a container: let WebKitGTK render in software.
