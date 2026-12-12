@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "@/components/icons";
 import { inputClass, Popover } from "@/components/Popover";
 import { api } from "@/lib/api";
+import { appFileUrl } from "@/lib/app";
 import { fetchDatabase, fetchRows, uploadFile, useMembers } from "@/lib/queries";
 import type { DateRange, FileRef, Person, Property, RelationRef, Row, SelectOption, StoredFile } from "@/lib/types";
 
@@ -391,7 +392,7 @@ function FileChip({ file }: { file: FileRef }) {
     e.stopPropagation();
     if (!file.file_id) return;
     const { file: stored } = await api<{ file: StoredFile }>(`/workspaces/${workspaceId}/pages/${databaseId}/files/${file.file_id}`);
-    if (stored.url) window.open(stored.url, "_blank", "noopener,noreferrer");
+    if (stored.url) window.open(await appFileUrl(stored.url), "_blank", "noopener,noreferrer");
   };
   if (web)
     return (

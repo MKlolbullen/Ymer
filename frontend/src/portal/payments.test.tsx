@@ -4,8 +4,8 @@ import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { eventTitle, type CustomerEvent } from "./api";
-import { money, recallReturn, type Payment } from "./billing";
-import { CustomerPayments } from "./Payments";
+import { money, recallReturn, type Payment, type TeamPayment } from "./billing";
+import { CustomerPayments, TeamPayments } from "./Payments";
 
 const payment = (extra: Partial<Payment>): Payment => ({
   id: "11111111-1111-1111-1111-111111111111",
@@ -28,6 +28,16 @@ const payment = (extra: Partial<Payment>): Payment => ({
   can_pay: true,
   can_manage: false,
   failed: false,
+  ...extra,
+});
+
+const teamPayment = (extra: Partial<TeamPayment>): TeamPayment => ({
+  ...payment({ can_pay: false }),
+  last_error: null,
+  can_cancel: false,
+  can_waive: false,
+  provider_ids: { customer: "cus_1", subscription: null, payment: "pi_1" },
+  payments: [],
   ...extra,
 });
 
@@ -95,5 +105,50 @@ describe("payments", () => {
     expect(screen.queryByRole("button", { name: /^Pay/ })).toBeNull();
     expect(screen.getByRole("button", { name: /Manage subscription/ })).toBeTruthy();
     expect(screen.getByText(/Renews on/)).toBeTruthy();
+  });
+
+  it("lets an owner stop waiting for a refunded payment that holds delivery back", async () => {
+    const refunded = teamPayment({ status: "refunded", gate: "delivery", paid_at: new Date().toISOString(), can_waive: true });
+    const paid = teamPayment({ id: "22222222-2222-2222-2222-222222222222", title: "Final invoice", status: "paid", gate: "delivery" });
+    const listed = (payments: TeamPayment[], can_request: boolean) => ({
+      payments,
+      can_request,
+      taken_on: true,
+      providers: [{ name: "stripe", label: "Stripe", test_mode: true }],
+      provider: "stripe",
+      currency: "usd",
+    });
+    let owner = true;
+    const fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>
+      init?.method === "POST"
+        ? new Response(JSON.stringify({ payments: [{ ...refunded, gate: "none", can_waive: false }, paid], outcome: "waived" }), { status: 200 })
+        : new Response(JSON.stringify(listed([refunded, paid], owner)), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(wrap(<TeamPayments workspaceId="w1" pageId="p1" />));
+      // Only the refunded one offers it: the paid one holds nothing back.
+      const buttons = await screen.findAllByRole("button", { name: "Stop waiting for it" });
+      expect(buttons).toHaveLength(1);
+      fireEvent.click(buttons[0]!);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Stop waiting for it" })).toBeNull());
+      // The owner is told what it sets off: an accepted release may go live by this.
+      expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/refunded.*The download and going live no longer wait.*accepted that was never live goes live/));
+      const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+      expect(posts).toHaveLength(1);
+      expect(String(posts[0]![0])).toMatch(/\/workspaces\/w1\/factories\/p1\/customer\/payments\/11111111-1111-1111-1111-111111111111\/waive$/);
+      expect(screen.getByText("Refunded")).toBeTruthy();
+
+      // Members who are not owners see the payment, not the button.
+      cleanup();
+      owner = false;
+      render(wrap(<TeamPayments workspaceId="w1" pageId="p2" />));
+      expect(await screen.findByText("Refunded")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Stop waiting for it" })).toBeNull();
+    } finally {
+      confirm.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });

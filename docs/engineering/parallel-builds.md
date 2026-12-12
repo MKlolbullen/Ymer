@@ -203,14 +203,17 @@ or any duplicated or orphaned work.
 ## Rollback
 
 Review roles: set `YMER_FACTORY_REVIEW=false`. The checks run as before and the gate is
-the plain checks again; recorded verdicts stay in the history. Migration 0034 can be
-undone with `alembic downgrade 0032` (drops the merged-once index and
-`factory_ci_runs.tokens`); stop workers first.
+the plain checks again; recorded verdicts stay in the history. Leave migration 0034 (the
+merged-once index and `factory_ci_runs.tokens`) in place. Migrations are undone in order,
+so `alembic downgrade 0033` also undoes billing (0035) and durable runs (0036) and
+deletes their data, the payment records included.
 
 Parallel builds: set `YMER_FACTORY_PARALLEL_TASKS=1`. The plan check stays on: a plan with a cycle or a
 missing dependency never finished before either (it stopped at "the remaining tasks
-depend on tasks that are not done"); now it is refused up front. To remove the tables,
-`alembic downgrade 0030` drops them and `factory_runs.plan_id`; stop workers first.
+depend on tasks that are not done"); now it is refused up front. The plan tables came
+with migration 0031 and cannot be removed on their own either: `alembic downgrade 0030`
+also undoes every later migration (the email outbox, portability, the merged-once index,
+billing and durable runs) and deletes their data. Leave the tables in place.
 
 Upgrading: stop old workers before migrating, as with every Factory migration.
 

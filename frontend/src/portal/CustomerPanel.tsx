@@ -7,8 +7,8 @@ import { errorText, primary, quiet, secondary } from "@/factory/ui";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
-import { absolute, STAGE_LABEL, useCustomer, useCustomerActions } from "./api";
-import { CopyLink } from "./IntakePage";
+import { STAGE_LABEL, useCustomer, useCustomerActions } from "./api";
+import { ShareLink } from "./IntakePage";
 import { TeamPayments } from "./Payments";
 import { MessageBox, Timeline } from "./PortalPage";
 
@@ -26,6 +26,7 @@ const STATUS_TONE: Record<string, string> = {
 export function CustomerPanel({ page, factory }: { page: Page; factory: Factory }) {
   const customer = useCustomer(page.workspace_id, page.id);
   const actions = useCustomerActions(page.workspace_id, page.id);
+  /** The path of the link just made. The API answers it only once. */
   const [link, setLink] = useState<string | null>(null);
   const [emailed, setEmailed] = useState(false);
   const [declining, setDeclining] = useState(false);
@@ -69,7 +70,7 @@ export function CustomerPanel({ page, factory }: { page: Page; factory: Factory 
             onClick={() =>
               actions.newLink.mutate(undefined, {
                 onSuccess: (r) => {
-                  setLink(r.path ? absolute(r.path) : null);
+                  setLink(r.path ?? null);
                   setEmailed(!!r.emailed);
                 },
               })
@@ -116,7 +117,7 @@ export function CustomerPanel({ page, factory }: { page: Page; factory: Factory 
               ? `We emailed this link to ${c.email}. It is shown only now, and the previous link no longer works.`
               : `Send this link to ${c.name}. It is shown only now, and the previous link no longer works.`}
           </p>
-          <CopyLink url={link} />
+          <ShareLink path={link} />
         </div>
       )}
       {c.require_signoff && factory.brief && (

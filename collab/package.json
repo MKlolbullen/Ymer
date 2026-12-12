@@ -1,7 +1,7 @@
 {
   "name": "ymer-collab",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "type": "module",
   "description": "Ymer realtime collaboration service (Hocuspocus / Yjs)",
   "engines": {
@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/main.ts",
     "dev": "node --watch src/main.ts",
-    "test": "node --test 'test/**/*.test.ts'",
+    "test": "node --test --test-timeout=30000 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

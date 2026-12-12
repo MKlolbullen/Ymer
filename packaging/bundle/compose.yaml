@@ -163,8 +163,11 @@ services:
     environment:
       YMER_DOMAIN: ${YMER_DOMAIN:-}
       YMER_ACME_EMAIL: ${YMER_ACME_EMAIL:-}
-      YMER_PREVIEW_DOMAIN: ${YMER_PREVIEW_DOMAIN:-}
-      YMER_DEPLOY_DOMAIN: ${YMER_DEPLOY_DOMAIN:-}
+      # Caddy's {$VAR:default} only applies when VAR is unset, and compose always sets
+      # these, so an empty value would make the site address "*." and stop Caddy. The
+      # defaults are names that never resolve, as in the Caddyfile.
+      YMER_PREVIEW_DOMAIN: ${YMER_PREVIEW_DOMAIN:-previews.invalid}
+      YMER_DEPLOY_DOMAIN: ${YMER_DEPLOY_DOMAIN:-deploys.invalid}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

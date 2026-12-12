@@ -20,18 +20,20 @@ its source run. Enable YMER_FACTORY_WORKSPACE_PROPOSALS=true explicitly.
 
 ## What’s in rc.3
 
-One-step hosted and SSH deployment are included in [v1.0.0-rc.3](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.0-rc.3). Build-agent skills and Model Context Protocol (MCP) connectors landed on `main` after rc.3 and are not in its installers. See the [agent runtime guide](../engineering/agent-runtime.md) for the `main` implementation.
+One-step hosted and SSH deployment are included in [v1.0.0-rc.3](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.0-rc.3). Build-agent skills and Model Context Protocol (MCP) connectors landed after rc.3 and are not in its installers. The first published version with them is 1.0.4 (1.0.3 was tagged but never published). If the [Releases page](https://github.com/MKlolbullen/Ymer/releases) does not list 1.0.4 or newer yet, no published installer has them. See the [agent runtime guide](../engineering/agent-runtime.md).
 
 See [development](../../DEVELOPMENT.md) for worker, sandbox, stack and deployment
 configuration. The Lineage panel on the Factory page and inspected build connects passed runs, approved releases and accepted agent documents. Shared memory and composable embeds remain roadmap work.
 
-## SSH deployment reliability (`main` only)
+## SSH deployment reliability (after rc.3)
 
-The reconciliation, renewable leases, and generation checks below landed after rc.3. They are not available in the rc.3 installers.
+The reconciliation, renewable leases, and generation checks below landed after rc.3 and are not in its installers. The first published version with them is 1.0.4 (1.0.3 was tagged but never published). If the Releases page does not list 1.0.4 or newer yet, no published installer has them.
 
 ### SSH deployment reconciliation
 
-A worker must persist cutover intent and hold its current deployment claim before changing the remote application. If a cutover fails or is abandoned, the remote state is uncertain: new deploys, target changes and factory deletion are blocked. A recorded live release may not match the remote container. Stop the original worker and verify all its remote Docker commands have finished before using **Reconcile and take down**. This explicitly removes the app's two container names and cancels queued deployments, retaining the data volume. Redeploy a reviewed release afterward. The stopped SSH predecessor is retained until the next fenced cutover or take-down, not removed by asynchronous cleanup. This does not restore application data. Stop old workers before upgrading the deployment runtime.
+A worker must persist cutover intent and hold its current deployment claim before changing the remote application. If a cutover fails or is abandoned, the remote state is uncertain: new deploys, target changes and factory deletion are blocked. A recorded live release may not match the remote container. Stop the original worker and verify all its remote Docker commands have finished before using **Reconcile and take down**. This explicitly removes the app's two container names and cancels queued deployments, retaining the data volume. Redeploy a reviewed release afterward. The stopped SSH predecessor is retained until the next fenced cutover or take-down, not removed by asynchronous cleanup. A failed cutover removes only the container it started itself: if a container it did not start is found under the app's name, it is left as it is and the deployment's error says so. This does not restore application data. Stop old workers before upgrading the deployment runtime.
+
+If the server was rebuilt and has a new host key, or lost Ymer's login key, the SSH panel's **Forget the host key** and **Make a new login key** still work while reconciliation is pending (add the new public key shown there to `authorized_keys` on the server); then reconcile as above. Nothing else about the target can change until then: through the API such a repair must send the server, port, user, app port, public address and automatic-deploy setting as they are stored, with `forget_host_key`, `new_key` or `private_key`. If the server no longer exists, reconciliation can never reach it. After a failed attempt the workspace owner is offered **Stop tracking the app there**, which closes the deployments without contacting the server and unblocks deploys, target changes and deletion. Operators can do the same with `flask --app wsgi deploy-abandon <factory page id>`. Nothing on the server is removed: if it still exists, the containers `ymer-<id>` and `ymer-<id>-previous` and the volume `ymer-<id>-data` named in the deployment's log stay until someone removes them there. The same action is the way out for a live app on a server that is gone, where a normal take-down fails.
 
 ### Deployment leases and generation checks
 

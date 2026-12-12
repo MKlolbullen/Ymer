@@ -54,7 +54,7 @@ RustSec warnings: chrono 0.4.45 (RUSTSEC-2026-0543, unmaintained), proc-macro-er
 
 Python PEP 517 declared build-system dependencies are now resolved and audited separately. uv is pinned to 0.13.12. The audit tool environment now uses a resolver-generated, hash-checked wheel lock; this covers Python 3.12/Linux x64, not other platforms.
 
-Gitleaks receives a runner-created config extending the pinned binary defaults, an empty runner-owned ignore file and --ignore-gitleaks-allow. The isolated control contains an attempted suppression and must still fail with the finding exit code. This prevents repository configuration from silently suppressing matches; workflow and script changes still require trusted human review (PR jobs themselves are not a security sandbox).
+Gitleaks receives a runner-created config extending the pinned binary defaults, an empty runner-owned ignore file and --ignore-gitleaks-allow. (Since 2026-12-08 the history scans use the reviewed list instead of the empty file; the pull-request scan still uses the empty one. See "Reviewed historical findings".) The isolated control contains an attempted suppression and must still fail with the finding exit code. This prevents repository configuration from silently suppressing matches; workflow and script changes still require trusted human review (PR jobs themselves are not a security sandbox).
 
 Rust warnings support both list and count/list report formats, rejecting mismatches. Secret redaction regression tests capture stderr as well as stdout. The frontend cross-spawn candidate is separated into PR #43.
 
@@ -117,6 +117,9 @@ history rewrite or credential rotation is performed by this helper.
 
 
 ## 2026-12-07 release gate
+
+Superseded: serde_json is 1.0.157 in `desktop/src-tauri/Cargo.lock`, and the three
+historical findings are in the reviewed list above. The paragraph is kept as a record.
 
 The current main scan fails RustSec for serde_json 1.0.154 and the redacted
 historical scan. RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are fixed in 1.0.157.

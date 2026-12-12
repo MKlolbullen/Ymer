@@ -52,6 +52,7 @@ from ymer.models import (
     Role,
 )
 from ymer.models.user import UserAiProfile
+from ymer.pages import next_position
 from ymer.permissions import WorkspaceScope
 
 log = logging.getLogger(__name__)
@@ -532,6 +533,7 @@ def generate(workspace_id: uuid.UUID):
         parent_id=body.parent_id,
         type=PageType.MINDMAP if body.kind == "mindmap" else PageType.DATABASE,
         title=title[:500],
+        position=next_position(db_session, workspace_id, body.parent_id),
         created_by_id=user.id,
     )
     db_session.add(page)

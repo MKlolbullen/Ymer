@@ -49,8 +49,9 @@ log = logging.getLogger(__name__)
 
 
 class RetryLater(Exception):
-    """The event cannot be applied yet (a refund ahead of its payment). Nothing of it is
-    kept, and the webhook answers so the provider delivers it again later."""
+    """The event cannot be applied yet (a refund ahead of its payment, or one the
+    provider could not be asked about). Nothing of it is kept, and the webhook answers
+    so the provider delivers it again later."""
 
 
 # session.info key: deployments a cleared delivery gate queued, started after commit.
@@ -255,6 +256,27 @@ def cancel_request(session: Session, request: PaymentRequest, settings: Settings
     raise BillingError("Only open requests and running subscriptions can be stopped.")
 
 
+def waive_gate(session: Session, request: PaymentRequest, settings: Settings) -> str:
+    """Stop waiting for a request the customer can no longer pay (refunded in full, or a
+    subscription that ended), so it no longer holds its step back. Answers the gate it
+    held. The request keeps its status and its payments: only the gate goes."""
+    session.refresh(request, with_for_update=True)
+    if not can_waive(request):
+        raise BillingError(
+            "Only a refunded payment or an ended subscription that still holds a step back "
+            "can be let go."
+        )
+    gate = request.gate
+    request.gate = PaymentGate.NONE.value
+    if not blockers(session, request.customer_id, "delivery"):
+        # It was the last thing delivery waited for (either gate holds delivery back):
+        # a release accepted while it waited deploys now, as it would on a payment. One
+        # that was live already stays as the team left it: clearing up a payment must
+        # not publish an app the team took down.
+        _resume_delivery(session, request, settings, by="payment let go", unless_went_live=True)
+    return gate
+
+
 # --- webhook events ---------------------------------------------------------------------------
 
 
@@ -269,10 +291,13 @@ def _payment_row(session: Session, provider: str, ids: list[str]) -> BillingPaym
     ids = [i for i in ids if i]
     if not ids:
         return None
+    # Several ids can name several rows (one Stripe PaymentIntent may pay more than one
+    # invoice). The oldest, so every event about that payment lands on the same row.
     return session.scalar(
-        select(BillingPayment).where(
-            BillingPayment.provider == provider, BillingPayment.provider_payment_id.in_(ids)
-        )
+        select(BillingPayment)
+        .where(BillingPayment.provider == provider, BillingPayment.provider_payment_id.in_(ids))
+        .order_by(BillingPayment.created_at, BillingPayment.id)
+        .limit(1)
     )
 
 
@@ -332,6 +357,8 @@ def apply_event(
     if event.action == IGNORE:
         return "ignored"
     request = find_request(session, provider, event)
+    if request is None and event.action == REFUND:
+        request = _find_refunded(session, provider, event, settings)
     if request is None:
         log.info("%s event %s (%s) matches no payment request", provider, event.id, event.type)
         return "ignored"
@@ -350,6 +377,24 @@ def apply_event(
     if changed and waited and not blockers(session, request.customer_id, "delivery"):
         _resume_delivery(session, request, settings)
     return record.outcome
+
+
+def _find_refunded(
+    session: Session, provider: str, event: ProviderEvent, settings: Settings
+) -> PaymentRequest | None:
+    """A refund that names its payment by an id Ymer never saw: Stripe names the
+    PaymentIntent, and a subscription's payment is recorded under its invoice. The
+    provider says which other ids the payment goes by."""
+    try:
+        aliases = get_provider(provider, settings).refund_aliases(event)
+    except BillingError as exc:
+        # Not ignored: it would never be counted. The provider delivers it again.
+        log.warning("Could not ask %s which payment refund %s is of: %s", provider, event.id, exc)
+        raise RetryLater(f"refund {event.id} waits for {provider} to say what it refunds") from exc
+    if not aliases:
+        return None
+    event.payment_aliases.extend(aliases)
+    return find_request(session, provider, event)
 
 
 def _remember_ids(request: PaymentRequest, event: ProviderEvent) -> None:
@@ -524,16 +569,26 @@ def _refund(session: Session, request: PaymentRequest, event: ProviderEvent, set
 # --- gates ------------------------------------------------------------------------------------
 
 
+def _spent(request: PaymentRequest) -> bool:
+    """Paid once and now over, so the customer cannot pay it again."""
+    if request.status == PaymentStatus.REFUNDED.value:
+        return True
+    # A subscription that ran and then ended (not one withdrawn before it was paid).
+    return request.status == PaymentStatus.CANCELED.value and request.paid_at is not None
+
+
 def _blocks(request: PaymentRequest) -> bool:
     if request.status in (PaymentStatus.OPEN.value, PaymentStatus.PAST_DUE.value):
         return True
     if request.status in SETTLED and request.paid_at is None:
         return True  # running, says the provider, but no money came in yet
+    return _spent(request)
 
-    if request.status == PaymentStatus.REFUNDED.value:
-        return True
-    # A subscription that ran and then ended (not one withdrawn before it was paid).
-    return request.status == PaymentStatus.CANCELED.value and request.paid_at is not None
+
+def can_waive(request: PaymentRequest) -> bool:
+    """A spent request would hold its step back for good: no payment can clear it, so
+    the team may let it go (``waive_gate``)."""
+    return request.gate != PaymentGate.NONE.value and _spent(request)
 
 
 def blockers(session: Session, customer_id: uuid.UUID, step: str) -> list[PaymentRequest]:
@@ -543,14 +598,44 @@ def blockers(session: Session, customer_id: uuid.UUID, step: str) -> list[Paymen
     return [r for r in requests_of(session, customer_id) if r.gate in gates and _blocks(r)]
 
 
+def delivery_hold(session: Session, customer_id: uuid.UUID) -> str | None:
+    """What the customer's download waits for: ``payment`` while a payment they can
+    still make holds delivery back, ``team`` when only payments they can no longer make
+    do (an owner lets those go), None when nothing does."""
+    waiting = blockers(session, customer_id, "delivery")
+    if not waiting:
+        return None
+    return "team" if all(_spent(r) for r in waiting) else "payment"
+
+
 def gate_problem(session: Session, customer_id: uuid.UUID, step: str) -> str | None:
     waiting = blockers(session, customer_id, step)
     if not waiting:
         return None
-    names = ", ".join(f"“{r.title}”" for r in waiting[:3])
-    if step == "approve":
-        return f"The customer has not paid {names} yet, which approving the brief waits for."
-    return f"Delivery waits for the customer to pay {names}."
+    unpaid = [r for r in waiting if not _spent(r)]
+    spent = [r for r in waiting if _spent(r)]
+    parts = []
+    if unpaid:
+        names = ", ".join(f"“{r.title}”" for r in unpaid[:3])
+        if step == "approve":
+            parts.append(
+                f"The customer has not paid {names} yet, which approving the brief waits for."
+            )
+        else:
+            parts.append(f"Delivery waits for the customer to pay {names}.")
+    if spent:
+        # Nothing the customer does clears these; say so, and who can.
+        names = ", ".join(
+            f"“{r.title}” ({'refunded' if r.status == PaymentStatus.REFUNDED.value else 'ended'})"
+            for r in spent[:3]
+        )
+        what = "Approving the brief" if step == "approve" else "Delivery"
+        it = "it" if len(spent) == 1 else "them"
+        parts.append(
+            f"{what} waits for {names}, which the customer can no longer pay. An owner can "
+            f"stop waiting for {it} under the customer's payments."
+        )
+    return " ".join(parts)
 
 
 # --- JSON ---------------------------------------------------------------------------------------
@@ -591,6 +676,7 @@ def request_json(
             and request.status in (PaymentStatus.ACTIVE.value, PaymentStatus.PAST_DUE.value)
             and not request.cancel_at_period_end
         )
+        out["can_waive"] = can_waive(request)
         out["provider_ids"] = {
             "customer": request.provider_customer_id,
             "subscription": request.subscription_id,
@@ -666,9 +752,38 @@ def summary(session: Session, workspace_id: uuid.UUID) -> dict:
 # --- after a payment clears the way -------------------------------------------------------------
 
 
-def _resume_delivery(session: Session, request: PaymentRequest, settings: Settings) -> None:
+def _went_live(session: Session, factory_id: uuid.UUID, number: int) -> bool:
+    """The release with this number, or a newer one, has been live at some time."""
+    from ymer.models import FactoryDeployment, FactoryRelease
+
+    return (
+        session.scalar(
+            select(FactoryDeployment.id)
+            .join(FactoryRelease, FactoryRelease.id == FactoryDeployment.release_id)
+            .where(
+                FactoryDeployment.factory_id == factory_id,
+                FactoryDeployment.live_at.is_not(None),
+                FactoryRelease.number >= number,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _resume_delivery(
+    session: Session,
+    request: PaymentRequest,
+    settings: Settings,
+    *,
+    by: str = "payment",
+    unless_went_live: bool = False,
+) -> None:
     """The customer accepted a release while delivery waited for this payment: deploy it
-    now, as acceptance would have, when the team turned automatic deploys on."""
+    now, as acceptance would have, when the team turned automatic deploys on. ``by`` is
+    what cleared the way, for the audit log. ``unless_went_live`` deploys nothing when
+    the accepted release, or a newer one, was live before: the acceptance was acted on
+    then, and the app is down now because the team took it down."""
     from ymer.factory import deploy
     from ymer.models import CustomerEvent, FactoryRelease
 
@@ -695,6 +810,8 @@ def _resume_delivery(session: Session, request: PaymentRequest, settings: Settin
     target = deploy.target_for(session, customer.factory_id)
     if release is None or target is None or not target.auto_on_accept:
         return
+    if unless_went_live and _went_live(session, customer.factory_id, release.number):
+        return
     try:
         row, queued = deploy.request_deploy(
             session, release, target, settings, customer_id=customer.id, only_if_newer=True
@@ -713,7 +830,7 @@ def _resume_delivery(session: Session, request: PaymentRequest, settings: Settin
         "factory.deploy",
         workspace_id=customer.workspace_id,
         target=("page", customer.factory_id),
-        details={"release": release.number, "kind": row.kind, "by": "payment"},
+        details={"release": release.number, "kind": row.kind, "by": by},
     )
     session.info.setdefault(DEPLOYS_KEY, []).append(row.id)
 

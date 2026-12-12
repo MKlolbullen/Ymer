@@ -101,6 +101,8 @@ export type PortalProject = {
   payments: Payment[];
   /** The download and going live wait for a payment. */
   delivery_waits_for_payment: boolean;
+  /** They wait, but for nothing the customer can pay (a refunded or ended payment the team lets go). */
+  delivery_waits_for_team?: boolean;
   events: CustomerEvent[];
   submitted_at: string;
 };
@@ -315,9 +317,6 @@ export function useIntakePortalActions(workspaceId: string) {
 /** Ask for new private links by email, for the projects sent in from this address. */
 export const requestLostLink = (email: string) =>
   publicApi<{ sent: boolean }>("/portal/lost-link", { method: "POST", json: { email } });
-
-/** A full link to share, from a path the API answered. */
-export const absolute = (path: string) => `${window.location.origin}${path}`;
 
 export const STAGE_LABEL: Record<CustomerStage, string> = {
   received: "Received",

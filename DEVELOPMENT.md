@@ -14,7 +14,7 @@ docker-compose.yml   Postgres 16 + pgvector, Redis 7, MinIO
 
 ## Prerequisites
 
-Docker (with Compose v2), Python 3.12+, [uv](https://docs.astral.sh/uv/) 0.13.12, Node 22.18+
+Docker (with Compose v2), Python 3.12+, [uv](https://docs.astral.sh/uv/) 0.13.12 or newer, Node 22.18+
 (the collab service runs its TypeScript directly with Node's type stripping).
 
 ## First run
@@ -152,8 +152,8 @@ other than localhost), for example through the production reverse proxy.
   - **Scripts and API clients** (`session: "token"`): `access_token` and `refresh_token` in
     the body, sent as `Authorization: Bearer`; no cookies, no CSRF header needed.
   - **Live documents**: the browser cannot read its cookies, so before each WebSocket
-    (re)connect it asks `POST /api/auth/collab-token` for a two-minute `collab` token and
-    hands that to Hocuspocus. `/internal/collab/authorize` accepts collab or access tokens.
+    (re)connect, and whenever the collab service asks for a fresh one, it asks
+    `POST /api/auth/collab-token` for a two-minute `collab` token and hands that to Hocuspocus. `/internal/collab/authorize` accepts collab or access tokens.
 - **Rate limits** (`ymer/ratelimit.py`): fixed windows counted in Redis; over the limit
   answers 429 with `Retry-After`. If Redis is down requests are allowed. Defaults
   (`YMER_RATE_LIMIT_*`): 600 API requests per user (or address) per minute, 20 sign-in
@@ -212,10 +212,27 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   (`POST /internal/collab/authorize`) whether that user can open the page; viewers and
   commenters get a read-only connection, so their edits are dropped server-side. Flask
   stays the only place that decides permissions and the only writer of the schema.
+  Access is checked again while a document is open: about once a minute
+  (`YMER_COLLAB_REAUTH_MS`), each connection at its own moment, the service asks for a
+  fresh collab token and has Flask check it. A refused user is disconnected, a user who
+  lost write access is reconnected read-only, and a connection whose check could not be
+  made (no answer within `YMER_COLLAB_REAUTH_TIMEOUT_MS`, 20 s, or an error from Flask) is
+  disconnected and has to connect again. The one exception: while Flask itself does not
+  answer, connections are kept and asked again later, so an API outage does not end live
+  editing. When Flask cannot be asked on connect, the client gets the reason
+  `backend-unavailable` instead of `permission-denied` and tries again.
 - **Storage**: Hocuspocus loads and saves the merged Yjs state through Flask
   (`GET/PUT /internal/collab/documents/<page_id>`), debounced (2 s, at most 10 s). These
   routes are outside `/api`, need `X-Ymer-Collab-Secret` = `YMER_COLLAB_SECRET`, and should
-  not be routed from the internet by the production reverse proxy.
+  not be routed from the internet by the production reverse proxy. A save that fails is
+  repeated (`YMER_COLLAB_SAVE_RETRY_MS` 1 s, doubling up to
+  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s) and the document stays in memory until one
+  succeeds; clients are told with the stateless messages `save-failed` and
+  `save-recovered`. A save Flask refuses (400, 401, 413) is logged once and repeated every
+  ten times the longest pause (5 minutes), when the document changes and at a stop. A 404
+  (page deleted) ends the retries. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
+  (8 s) unless only refused documents are left. Waits must be numbers of milliseconds
+  between a per-setting minimum and 2147483647; anything else stops the start.
 - **Versions**: a save takes an automatic snapshot when the newest is older than
   `YMER_VERSION_INTERVAL` (10 min). "Save version" sends the editor's live state.
   Restoring replays an old version's content as a new edit, after snapshotting the
@@ -223,8 +240,9 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
 - **Comments**: threads (a first comment plus replies) can be anchored to a text range.
   The anchor is two Yjs relative positions stored on the comment, so it follows edits and
   commenters can anchor without write access. Clients tell each other to refetch with
-  Hocuspocus stateless messages (`comments-changed`, `versions-changed`); the collab
-  service relays only those.
+  Hocuspocus stateless messages (`comments-changed`, `versions-changed`, `files-changed`);
+  the collab service relays only those from clients, and sends `save-failed` and
+  `save-recovered` itself.
 - **Files**: `POST .../pages/<id>/files` (multipart, editors, `YMER_MAX_UPLOAD_BYTES`,
   25 MB) stores bytes in S3. Documents reference files by id; each viewer gets a 5-minute
   presigned URL after a permission check. Only safe image types and PDF are served inline;
@@ -1327,17 +1345,23 @@ python scripts/version.py set 0.1.0-beta.2   # bump everywhere
 python scripts/version.py check              # what the test and the workflow run
 ```
 
-To cut a release, add a `## [<version>]` section to `CHANGELOG.md`, commit, then tag and push:
+To cut a release, bump the version and add a `## [<version>]` section to `CHANGELOG.md` (move the
+`[Unreleased]` notes into it) in a pull request. `main` takes changes only through pull requests with green
+checks, so merge it there; then build the merged commit in one of two ways.
+
+`v*` tags are protected: nobody can move or delete one (rulesets "Immutable Ymer release tags" and
+"rules"; see [release provenance](docs/engineering/release-provenance.md)). A tag on the wrong commit stays
+there, so the fix is to release the next version.
+
+Either tag the merged commit yourself and push the tag by name (`git push --follow-tags` leaves out a plain
+`git tag`):
 
 ```sh
-git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
+git fetch origin && git tag v0.1.0-beta.2 origin/main && git push origin v0.1.0-beta.2
 ```
 
-Before a release, an administrator must protect `v*` tags from updates and deletion;
-see [release provenance](docs/engineering/release-provenance.md).
-
-To create the release from the accepted default-branch commit, open **Actions → Release →
-Run workflow**, select the default branch, choose **draft** mode and leave **tag** blank:
+Or let the workflow make the tag: open **Actions → Release → Run workflow**, select the default branch,
+choose **draft** mode and leave **tag** blank:
 
 ```sh
 gh workflow run release.yml --ref main -f mode=draft
@@ -1367,8 +1391,11 @@ artifacts, not Releases. The first job states this in its summary. Manual **draf
 the default; it prepares a release rather than silently doing another rehearsal. The
 private-repository **internal** option remains separate and requires its dedicated key.
 
-Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
-failed signing or publication jobs cannot reuse evidence from an earlier attempt.
+If a tagged run fails in **Sign release evidence**, **Promote signed images** or **Draft GitHub release**, use
+**Re-run failed jobs**: those jobs take the evidence that the earlier attempt of the same run assembled. If a
+build job or **Assemble release evidence** failed, use **Re-run all jobs**, or start a new run on the tag as
+above: the evidence must come from builds of one attempt, so re-running only the failed jobs stops at
+"image evidence identity mismatch". Evidence is never reused from another run.
 
 `.github/workflows/release.yml` then checks that the tag matches `VERSION`, runs `make lint` and `make test`, and
 builds everything in parallel:
@@ -1377,8 +1404,8 @@ builds everything in parallel:
 |---|---|
 | Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64; staging images are promoted to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) after signing |
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
-| Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download) |
-| Windows Setup.exe | `packaging/windows/ymer.iss` with Inno Setup, then a silent install to check the files and shortcuts |
+| Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download), a backup and restore, the Caddy and Alertmanager configs a public install writes, a switched-off worker, and exit code 3 when only Caddy cannot start |
+| Windows Setup.exe | `packaging/windows/test-ymerctl.ps1` runs `ymerctl.ps1` against a stub docker under Windows PowerShell 5.1 and PowerShell 7, then `packaging/windows/ymer.iss` with Inno Setup and a silent install to check the files and shortcuts |
 | Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal). Every package is then installed and started: the `.deb`, `.AppImage` and `.rpm` in clean containers (`packaging/desktop-smoke.sh`), the setup `.exe` and `.msi` on Windows, the `.dmg` on macOS |
 | Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2`, then installed and started on an emulator (`packaging/android-smoke.sh`) |
 | iOS app (opt-in) | `desktop/` with `tauri ios build` on macOS: an `.ipa` and a zipped Simulator `.app` |
@@ -1388,10 +1415,15 @@ Every build job must succeed, the desktop builds on all three systems included. 
 Windows setup EXE and MSI, Linux DEB/RPM/AppImage, and Android APK/AAB files—not just successful job names.
 Last, the workflow creates a
 **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
-"Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
-generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
-it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
-the release.
+"Installing" section that says how the installers are signed. Draft mode refuses a final version whose
+changelog section is missing or empty, before it creates the tag. For a pre-release, or a tag you pushed yourself,
+GitHub generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. A draft you made
+yourself on the Releases page is treated the same way: the workflow adds the files and the "Installing" section
+(the rest of your text stays; a draft without a description gets the changelog section) and sets the
+pre-release flag from the version. A later run on the same draft replaces the "Installing" section rather than
+adding a second one. Publish the draft once it looks right. Pull requests that touch the backend, frontend,
+collab, desktop, packaging, `infra/factory/`, the version files, the release scripts or these workflows run
+every job except the push and the release.
 
 **Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
 creates a draft. An existing draft may be retried; an already published release is refused before image
@@ -1407,15 +1439,73 @@ a version mismatch: prepare and validate a new version instead.
 | Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | Android packages are signed with a one-off test key: they install, but the next version cannot update them in place | Signed with your key |
 | Environment `windows-release-signing` with its seven variables ([Windows signing](docs/engineering/windows-signing.md)) | Windows installers are unsigned (SmartScreen warns) | Authenticode-signed and verified |
 | Variable `YMER_REQUIRE_SIGNED_RELEASE=true` | Releases go out as above | A tagged release fails rather than publish unsigned Windows or test-signed Android files |
-| Variable `YMER_IOS_BUILD=true` and the `APPLE_*` secrets | No iOS files | An `.ipa` (signed with the secrets) and a Simulator build |
+| Variable `YMER_IOS_BUILD=true` and the `APPLE_*` secrets | No iOS files | An `.ipa` (signed with the secrets) and a Simulator build; if the iOS job fails, no release is made |
 | Variable `YMER_SKIP_ANDROID_EMULATOR=true` | The APK must start on an emulator | That check is skipped |
 
-The secret scan that gates a release reads the whole Git history. Findings that were checked and are not secrets
-are listed, one exact commit and line each, in `scripts/security/secret-baseline.txt`
-(see [supply chain](docs/engineering/supply-chain.md)).
+Also true for every tagged release:
 
-After the first release, open the three `ymer-*` packages under your GitHub profile's **Packages** tab and set
-their visibility to public, so the bundle can pull them without signing in to ghcr.io.
+- The whole supply-chain workflow must pass on the tagged commit: the secret scan of the history and the pip,
+  npm and cargo advisory audits. A newly published advisory stops the release until the lockfile is updated.
+  Findings of the secret scan that were checked and are not secrets are listed, one exact commit and line each,
+  in `scripts/security/secret-baseline.txt` (see [supply chain](docs/engineering/supply-chain.md)).
+- The Windows job runs in the `windows-release-signing` environment even when nothing is signed. If that
+  environment has required reviewers, someone must approve every release there, and its deployment rules must
+  allow `v*` tags.
+- If iOS is switched on, the iOS job must succeed: a failed or cancelled iOS build stops the release. Switch it
+  off and run again to release without it.
+- The three `ymer-*` packages on ghcr.io are public, so the bundle pulls them without signing in. If you ever
+  recreate them, set their visibility to public again under your GitHub profile's **Packages** tab.
+
+**Release housekeeping (owner only; state of the Releases page on 2026-12-12).** These are clicks on GitHub,
+or `gh` commands, not code changes, and nothing in the repository does them for you. Delete this part of the
+file once they are done. Two facts explain the steps. `install-ymer.sh` only reads published releases and
+ignores drafts: the copy on `main` (the one [INSTALLATION.MD](INSTALLATION.MD) downloads) installs the release
+it picks there, and the copy attached to a release installs that release's version. GitHub shows as **Latest**
+the newest release that is neither a draft nor a pre-release, unless you tick **Set as the latest release** on
+another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
+
+1. Delete the six published releases that have no files: `Ymer-prod.v1.0.1`, `v1.0.0-rc.2`, `v1.0.0-rc.1`,
+   `v.1.0`, `v0.1.0-beta.1` and `v0.1.0-beta.3` (the one titled "Ymer-beta-v.1.0.3"). Deleting a release keeps
+   its tag. There is no 1.0.0-rc.2 build: that tag is on a commit whose `VERSION` was still `1.0.0-rc.1`.
+   Delete the `v0.1.0-beta.3` one on the Releases page, because that tag also has a draft; the others also go
+   with:
+
+   ```sh
+   for tag in Ymer-prod.v1.0.1 v1.0.0-rc.2 v1.0.0-rc.1 v.1.0 v0.1.0-beta.1; do
+     gh release delete "$tag" --repo MKlolbullen/Ymer --yes
+   done
+   ```
+
+2. Three old betas are published as final releases. Do not skip this step: with the empty releases gone, the
+   newest of them (`Ymer-alpha-v.0.1.1`) would become **Latest**.
+   - `v0.1.0-beta.2` (15 files): keep it, and tick **Set as a pre-release**
+     (`gh release edit v0.1.0-beta.2 --repo MKlolbullen/Ymer --prerelease`).
+   - `Ymer-beta-v.1.0` (the 0.1.0-beta.1 files) and `Ymer-alpha-v.0.1.1` (the 0.1.0-beta.3 files) repeat old
+     betas under tags that are not version tags. Delete both releases, or tick **Set as a pre-release** on
+     both.
+3. Delete the old drafts; do not publish them: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files) and
+   `v.0.1.0-beta.2` (titled "Ymer-beta.v1.0"; no files, no such tag). Published, 0.1.0 would become **Latest**
+   if that box stays ticked, and the installer on `main` today takes the first published release in GitHub's
+   list that has a server `.deb`, which need not be the newest (from 1.0.4 it prefers the newest final release,
+   so a published 0.1.0 would still win over 1.0.0-rc.3).
+4. Keep `v1.0.0-rc.3` (29 files, a pre-release) as it is.
+5. There is no 1.0.3 release. The tag `v1.0.3` exists (on commit `71fcf1e`) and its images are on ghcr.io as
+   `:1.0.3`, but its draft release was deleted and never published, and that build cannot serve HTTPS with a
+   domain. Release tags never move, so do not try to release 1.0.3 again: draft mode refuses a tag that is on
+   another commit. The next release is the version in `VERSION` (1.0.4). Cut it as described under
+   [Releasing](#releasing): run the Release workflow on `main` with mode `draft`, wait for the draft with every
+   installer, read its notes, then publish it with **Set as the latest release** ticked. From then on the
+   installer on `main` installs it instead of 1.0.0-rc.3.
+6. Check afterwards:
+
+   ```sh
+   gh api repos/MKlolbullen/Ymer/releases/latest --jq '[.tag_name, (.assets | length)]'
+   ```
+
+   Before a final version is published this must answer `Not Found` (HTTP 404): there is no **Latest**, and
+   the newest release on the page is the pre-release 1.0.0-rc.3. After you publish one it must name that
+   version and its files, for example `["v1.0.4",29]`. Any other tag means an old release still counts as
+   final: go back to step 2.
 
 ### Building the server packages locally
 
@@ -1444,6 +1534,30 @@ goes back to the page. The server's pages get no access to Tauri commands. To bu
 cd desktop && npm ci && npm run icons && npx tauri build
 ```
 
+Links that open a new tab or window (attachments, database file cells, Factory previews and release links) open
+in the default browser. The app has one window, built in `src-tauri/src/lib.rs` (`"create": false` in
+`tauri.conf.json`) so that it can handle those requests: `http` and `https` addresses go to the browser, anything
+else (`blob:`, `data:`, `file:`) is refused.
+
+- It opens one link a second. A second link clicked within a second of the first is ignored, with a line in the
+  app's output and nothing in the window; a double click opens one tab.
+- Not every web view wants a click before a page may open a window: WebKitGTK on Linux does, WebView2 on Windows
+  passes every request on. So a page in the window, including an app preview framed in it, may be able to open
+  the browser on an address of its choosing without a click, once a second.
+- What the app prints about a link is only the server it points to: a file link carries its signature in the
+  query, and a public share or customer portal link its token in the path.
+- The AppImage's start script points GTK, GIO, `PATH`, `LD_LIBRARY_PATH` and more at the image. The browser is
+  started with the environment and folder Ymer itself was started with, not with those.
+- `desktop/scripts/new-window-smoke.sh <ymer-desktop or .AppImage>` checks this on Linux: it starts the app on a
+  virtual display with a stand-in `xdg-open` and clicks a `target="_blank"` link, a `window.open` button and a
+  `blob:` one (needs `python3`, `Xvfb` and `xdotool`). The release workflow runs it on the built binary and the
+  AppImage. Nothing clicks a link in the Windows and macOS builds: try one by hand after changing this code.
+
+On macOS, `src-tauri/Info.macos.plist` (`bundle.macOS.infoPlist`) sets `NSAllowsArbitraryLoads`, because the
+server is whatever address the user types, often plain http on a local name, which App Transport Security
+otherwise blocks. Keep `NSAllowsLocalNetworking` and the other narrower keys out of it: with one of them present
+macOS ignores `NSAllowsArbitraryLoads`. The release workflow checks the built app for both.
+
 ### Phone apps (iOS and Android)
 
 The phone apps are the same Tauri project as the desktop client: `desktop/src-tauri` builds a library that both
@@ -1463,10 +1577,19 @@ How it fits together:
   `/api`, `/collab` (WebSocket) and `/ymer-files/` to the server, so the web app keeps its same-origin paths,
   httpOnly cookies and CSRF header unchanged. Cookies lose `Domain` and `Secure` on the way back, and redirects to
   the server become relative.
-- The relay keeps the service worker's job for API reads: GET requests under `/api` (except auth, health, AI and
-  downloads) are network first with a 10 second timeout, saved in the app's private data folder, and answered from
-  there with `X-Ymer-Offline: 1` when the server can't be reached. Signing in or out, and changing the server,
-  drop them. Everything else answers 503 while offline, which the web app already treats as "server down".
+- The relay keeps the service worker's job for API reads: GET requests under `/api` (except auth, health, AI,
+  public shares, the customer portal, intake forms and downloads) are network first with a 10 second timeout,
+  saved in the app's private data folder, and answered from there with `X-Ymer-Offline: 1` when the server can't
+  be reached. Signing in or out, and changing the server, drop them. Everything else answers 503 while offline,
+  which the web app already treats as "server down".
+- Images and attachments load through the relay too. The server signs file links for its public address
+  (`YMER_PUBLIC_URL`), and the web view may not load plain http from there itself, so in the app build
+  `appFileUrl` (`frontend/src/lib/app.ts`) turns a link to `/ymer-files/` on the chosen server into the same path
+  and query on the relay, which asks the server for it under the server's own `Host`, as the signature requires.
+  That only works when the app is connected to the address in `YMER_PUBLIC_URL`. Connected to the same server by
+  another address (its IP address, say), file links point at an origin the relay does not forward to and are left
+  alone: over https they load directly, over plain http Android refuses them and iOS loads them only from a local
+  name.
 - Other apps on the phone can reach the port too, so every request must carry the `ymer_app` cookie, which the web
   view gets from the first page the app opens (`/__ymer/start?t=<random token per launch>`).
 - `/__ymer/` is the server picker. It checks `GET /api/health` before saving the address. Changing the server
@@ -1531,7 +1654,8 @@ real key safe: Google Play and installed apps only take updates signed with it. 
 `APPLE_API_ISSUER`, `APPLE_API_KEY` (the key id), `APPLE_API_KEY_P8` (the `.p8` file's contents) and
 `APPLE_DEVELOPMENT_TEAM`, and the workflow exports a signed `.ipa` for TestFlight. Without them the `.ipa` is
 unsigned. The iOS job only runs when you tick **Build the iOS app** on a manual run or set the repository variable
-`YMER_IOS_BUILD=true`, because it needs a macOS runner; a cancelled iOS job does not block the release.
+`YMER_IOS_BUILD=true`, because it needs a macOS runner. Once switched on it must succeed: a failed or cancelled
+iOS job stops the release (switch it off and run again to release without iOS).
 
 
 ### Workspace dashboard (PP-07)

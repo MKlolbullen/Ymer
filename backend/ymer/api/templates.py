@@ -17,7 +17,6 @@ import uuid
 
 from flask import Blueprint, current_app, jsonify, request
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select
 from werkzeug.exceptions import BadRequest, NotFound, RequestEntityTooLarge, UnprocessableEntity
 
 from ymer import audit, ratelimit
@@ -32,8 +31,10 @@ from ymer.extensions import get_s3
 from ymer.importing.bundle import ImportProblem, build_plan, read_uploads
 from ymer.importing.run import Result, Target, run_plan
 from ymer.models import Page, Role
+from ymer.pages import next_position
 from ymer.permissions import WorkspaceScope
 from ymer.templates import BY_ID, PAGE_TEMPLATES, WORKSPACE_TEMPLATES, plan_for
+from ymer.text import NUL
 
 templates_bp = Blueprint("templates", __name__)
 
@@ -99,14 +100,6 @@ def _custom_templates(scope: WorkspaceScope) -> list[Page]:
     return [p for p in pages if scope.page_role(p) is not None]
 
 
-def _next_position(workspace_id: uuid.UUID, parent_id: uuid.UUID | None) -> int:
-    parent = Page.parent_id.is_(None) if parent_id is None else Page.parent_id == parent_id
-    current = db_session.scalar(
-        select(func.max(Page.position)).where(Page.workspace_id == workspace_id, parent)
-    )
-    return (current or 0) + 1
-
-
 def _copy(scope: WorkspaceScope, source: Page, parent_id: uuid.UUID | None, title: str):
     settings = settings_for(current_app)
     try:
@@ -116,7 +109,7 @@ def _copy(scope: WorkspaceScope, source: Page, parent_id: uuid.UUID | None, titl
             source,
             parent_id=parent_id,
             title=title,
-            position=_next_position(source.workspace_id, parent_id),
+            position=next_position(db_session, source.workspace_id, parent_id),
             user_id=current_user().id,
             version_interval=settings.version_interval,
             s3=get_s3(),
@@ -210,7 +203,7 @@ def import_files(workspace_id: uuid.UUID):
             raise RequestEntityTooLarge(
                 f"Imports can be at most {settings.max_import_bytes // (1024 * 1024)} MB."
             )
-        raw.append((upload.filename or "import", data))
+        raw.append(((upload.filename or "import").replace(NUL, ""), data))
     try:
         plan = build_plan(read_uploads(raw), source_name=raw[0][0] if len(raw) == 1 else None)
     except ImportProblem as exc:

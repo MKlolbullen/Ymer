@@ -14,7 +14,7 @@ workers in this terminal. Ctrl+C stops the host processes. To stop the container
 and keep their volumes, run "docker compose stop" from the repository root.
 
 --install-only  Prepare .env and install project packages without starting services.
-Prerequisites: Bash, Python 3.12+, uv 0.13.12, Node.js 22.18+ and npm.
+Prerequisites: Bash, Python 3.12+, uv 0.13.12+, Node.js 22.18+ and npm.
 Starting services also requires curl and a running Docker engine with Compose v2.
 Factory Docker builds also use make. Set PYTHON to select a Python interpreter.
 HELP
@@ -33,6 +33,12 @@ python=${PYTHON:-python3}
 require "$python"
 "$python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' || fail "Select Python 3.12+ with PYTHON=/path/to/python."
 require uv
+# Checked here so an old uv is named before anything is set up. 0.13.12 is the version
+# CI and the images use; backend/pyproject.toml makes uv itself refuse the versions that
+# cannot read the project at all.
+uv_version=$(uv --version 2>/dev/null | awk '{print $2}') || true
+"$python" -c 'import re, sys; found = re.match(r"(\d+)\.(\d+)\.(\d+)", sys.argv[1]); sys.exit(not found or tuple(map(int, found.groups())) < (0, 13, 12))' "$uv_version" ||
+  fail "uv 0.13.12 or newer is required; this is uv ${uv_version:-of an unknown version}. Update it, for example with \"uv self update\"."
 require node
 require npm
 node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major < 22 || (major === 22 && minor < 18) ? 1 : 0)' || fail "Node.js 22.18+ is required."

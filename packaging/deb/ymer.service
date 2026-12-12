@@ -8,9 +8,15 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-Environment=YMER_ENV_FILE=/etc/ymer/ymer.env
-ExecStart=/opt/ymer/ymerctl start
-ExecStop=/opt/ymer/ymerctl stop
+# The ymerctl wrapper sets the package's paths (settings, backups), so the service, the
+# backup timer and an admin running ymerctl all see the same ones. With different backup
+# folders, node-exporter would read the backup metrics from where no backup writes them.
+ExecStart=/usr/bin/ymerctl start
+# 3: Ymer is up but a side service (HTTPS, monitoring, a worker) is not; the journal says
+# which. That counts as started: systemd runs ExecStop only for a unit that started, and
+# as failed, `systemctl stop ymer` would leave every container running.
+SuccessExitStatus=3
+ExecStop=/usr/bin/ymerctl stop
 # The first start downloads the images.
 TimeoutStartSec=15min
 

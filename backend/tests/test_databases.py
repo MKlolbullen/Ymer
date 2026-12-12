@@ -1,9 +1,13 @@
 """Databases: schema, values, relations, rollups, views and permissions."""
 
+import json
+import sys
+import uuid
+
 import pytest
 
 from tests.factories import grant, make_page, make_user, make_workspace
-from ymer.models import DatabaseRow, Page, PageType, Role
+from ymer.models import DatabaseProperty, DatabaseRow, DatabaseView, Page, PageType, Role
 
 pytestmark = pytest.mark.db
 
@@ -414,6 +418,75 @@ def test_deleting_one_half_removes_the_two_way_relation(client, team, projects):
     assert "Project" not in names
 
 
+def test_deleting_a_two_way_relation_needs_edit_rights_on_both_databases(client, team, db):
+    # Deleting one half removes the other half and the links, so it needs what creating
+    # the pair needed: edit access to both databases.
+    other = team.new_database("Other")
+    mine = team.new_database("Mine")
+    resp = client.post(
+        db_url(team, other, "/properties"),
+        json={
+            "name": "Rel",
+            "type": "relation",
+            "config": {"database_id": mine},
+            "two_way": True,
+            "reverse_name": "Back",
+        },
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    forward, reverse = resp.get_json()["property"], resp.get_json()["reverse_property"]
+    theirs = add_row(client, team, other)
+    ours = add_row(client, team, mine)
+    resp = client.patch(
+        db_url(team, other, f"/rows/{theirs['id']}"),
+        json={"values": {forward["id"]: [ours["id"]]}},
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 200, resp.get_json()
+
+    def names(database_id):
+        return [x["name"] for x in schema(client, team, database_id)["properties"]]
+
+    def delete(database_id, prop, who):
+        return client.delete(
+            db_url(team, database_id, f"/properties/{prop['id']}"), headers=who.headers
+        )
+
+    # The editor may only view Other: neither half can be deleted, from either side.
+    narrowed = grant(db.get(Page, other), team.editor, Role.VIEWER)
+    assert delete(other, forward, team.editor).status_code == 403
+    resp = delete(mine, reverse, team.editor)
+    assert resp.status_code == 403 and "two-way" in str(resp.get_json())
+    assert names(other) == ["Name", "Rel"] and names(mine) == ["Name", "Back"]
+    linked = rows(client, team, other)[0]["values"][forward["id"]]
+    assert [x["id"] for x in linked] == [ours["id"]]
+
+    # The same when the other database is hidden from them altogether.
+    hidden = team.new_database("Hidden")
+    resp = client.post(
+        db_url(team, mine, "/properties"),
+        json={
+            "name": "Secret",
+            "type": "relation",
+            "config": {"database_id": hidden},
+            "two_way": True,
+        },
+        headers=team.owner.headers,
+    )
+    assert resp.status_code == 201, resp.get_json()
+    secret = resp.get_json()["property"]
+    grant(db.get(Page, mine), team.outsider, Role.EDITOR)  # a guest: sees only Mine
+    assert delete(mine, secret, team.outsider).status_code == 403
+    assert names(hidden) == ["Name", "Mine"]
+
+    # With edit access to both, deleting either half removes the pair.
+    db.delete(narrowed)
+    db.commit()
+    assert delete(mine, reverse, team.editor).status_code == 204
+    assert names(other) == ["Name"] and names(mine) == ["Name", "Secret"]
+
+
 def test_deleting_a_row_removes_its_links(client, team, projects):
     p = projects
     client.delete(db_url(team, p.projects, f"/rows/{p.alpha['id']}"), headers=team.owner.headers)
@@ -482,6 +555,132 @@ def test_view_config_is_validated_and_last_view_kept(client, team):
     assert client.post(url, json=bad, headers=team.owner.headers).status_code == 422
     only = schema(client, team, team.tasks)["views"][0]["id"]
     assert client.delete(f"{url}/{only}", headers=team.owner.headers).status_code == 400
+
+
+def test_a_property_or_view_at_the_largest_position_does_not_stop_new_ones(client, team):
+    # The next position was the largest one plus one, which the column cannot hold once
+    # something sits at the largest number it can: every new property (or view) of that
+    # database then failed. A position the column cannot hold was a database error too.
+    largest = 2**31 - 1
+    h = team.owner.headers
+    first = add_property(client, team, team.tasks, name="A", type="text")["id"]
+    view = schema(client, team, team.tasks)["views"][0]["id"]
+    for url in (f"/properties/{first}", f"/views/{view}"):
+        for position in (largest + 1, -largest - 2, 2**40):
+            resp = client.patch(
+                db_url(team, team.tasks, url), json={"position": position}, headers=h
+            )
+            assert resp.status_code == 422, (url, position)
+        resp = client.patch(db_url(team, team.tasks, url), json={"position": largest}, headers=h)
+        assert resp.status_code == 200, resp.get_json()
+    add_property(client, team, team.tasks, name="B", type="text")
+    resp = client.post(
+        db_url(team, team.tasks, "/views"), json={"name": "V", "type": "table"}, headers=h
+    )
+    assert resp.status_code == 201, resp.get_json()
+    after = schema(client, team, team.tasks)
+    assert [p["name"] for p in after["properties"]][-2:] == ["A", "B"]  # level: by age
+    assert [v["id"] for v in after["views"]][0] == view and after["views"][-1]["name"] == "V"
+
+
+@pytest.mark.parametrize("position", ["NaN", "Infinity", "-Infinity"])
+def test_a_row_position_is_a_number_json_can_carry(client, team, db, position):
+    # Python reads NaN and Infinity where JSON has a number. A row placed at NaN was
+    # stored, and from then on the row list was sent with a bare NaN in it, which is
+    # not JSON: no browser could open the database again. New rows got NaN as well.
+    url = db_url(team, team.tasks, "/rows")
+    headers = {**team.owner.headers, "Content-Type": "application/json"}
+    body = f'{{"values": {{}}, "position": {position}}}'
+    assert client.post(url, data=body, headers=headers).status_code == 422
+    first = add_row(client, team, team.tasks)
+    assert client.patch(f"{url}/{first['id']}", data=body, headers=headers).status_code == 422
+    assert (
+        client.patch(f"{url}/{first['id']}", json={"position": 2.5}, headers=headers).json["row"][
+            "position"
+        ]
+        == 2.5
+    )
+
+    # One stored before this was checked is read as the nearest number there is, and
+    # does not decide where new rows go.
+    add_row(client, team, team.tasks)
+    db.get(DatabaseRow, uuid.UUID(first["id"])).position = float(position)
+    db.commit()
+    resp = client.get(url, headers=team.owner.headers)
+
+    def no_constant(name):
+        raise ValueError(name)
+
+    listed = json.loads(resp.get_data(as_text=True), parse_constant=no_constant)["rows"]
+    largest = sys.float_info.max
+    assert [r["position"] for r in listed] in ([3.5, largest], [-largest, 3.5])
+    assert add_row(client, team, team.tasks)["position"] == 4.5
+
+
+@pytest.mark.parametrize("depth", [300, 1500])
+def test_a_filter_value_nested_without_end_is_refused(client, team, projects, depth):
+    # A filter compares with text, a number, a few of them, or {"this": property}. A value
+    # nested hundreds deep was accepted. In a view it then could not be written back out
+    # (a 500); in a rollup it was stored, and every read of the database overflowed the
+    # stack comparing with it (a 500 until the property was deleted).
+    p = projects
+    deep = "[" * depth + "]" * depth
+    view = (
+        '{"name": "V", "type": "table", "config": {"filters": '
+        f'[{{"property_id": "{p.t_title}", "op": "equals", "value": {deep}}}]}}}}'
+    )
+    rollup = (
+        '{"name": "R", "type": "rollup", "config": {"function": "count", '
+        f'"relation_property_id": "{p.reverse["id"]}", "target_property_id": "{p.t_title}", '
+        f'"filters": [{{"property_id": "{p.t_title}", "op": "equals", "value": {deep}}}]}}}}'
+    )
+    for url, body in [
+        (db_url(team, team.tasks, "/views"), view),
+        (db_url(team, p.projects, "/properties"), rollup),
+    ]:
+        resp = client.post(
+            url, data=body.encode(), content_type="application/json", headers=team.owner.headers
+        )
+        assert resp.status_code == 422, (url, resp.get_json())
+        ok = body.replace(deep, '["one", ["two", 3]]')
+        resp = client.post(
+            url, data=ok.encode(), content_type="application/json", headers=team.owner.headers
+        )
+        assert resp.status_code == 201, (url, resp.get_json())
+
+
+def test_a_nested_filter_value_stored_earlier_does_not_fail_the_read(client, team, projects, db):
+    # Such values are refused now, but one stored before that is still there. It cannot
+    # be compared: a view leaves that filter out, and the rollup is empty, as it is when
+    # its filter's property has been deleted. Comparing used to overflow the stack.
+    p = projects
+    flt = {"property_id": p.t_title, "op": "equals", "value": "one"}
+    resp = client.post(
+        db_url(team, team.tasks, "/views"),
+        json={"name": "V", "type": "table", "config": {"filters": [flt]}},
+        headers=team.owner.headers,
+    )
+    view = resp.get_json()["view"]["id"]
+    config = {
+        "relation_property_id": p.reverse["id"],
+        "target_property_id": p.t_title,
+        "function": "count",
+        "filters": [flt],
+    }
+    count = add_property(client, team, p.projects, name="R", type="rollup", config=config)["id"]
+    assert [r["values"][p.t_title] for r in rows(client, team, team.tasks, view_id=view)] == ["one"]
+    assert {r["values"][count] for r in rows(client, team, p.projects)} == {1, 0}
+
+    deep: list | str = "one"
+    for _ in range(700):
+        deep = [deep]
+    stored_view = db.get(DatabaseView, uuid.UUID(view))
+    stored_view.config = {**stored_view.config, "filters": [{**flt, "value": deep}]}
+    stored_prop = db.get(DatabaseProperty, uuid.UUID(count))
+    stored_prop.config = {**stored_prop.config, "filters": [{**flt, "value": deep}]}
+    db.commit()
+    assert len(rows(client, team, team.tasks, view_id=view)) == 3
+    assert {r["values"][count] for r in rows(client, team, p.projects)} == {None}
 
 
 def test_row_search_query(client, team):
