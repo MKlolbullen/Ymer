@@ -29,11 +29,16 @@ groups:
           description: "The collab service has held {{ $value }} document(s) in memory for 5 minutes because the API would not store them. A failed save is repeated every 30 seconds at most, a save the API refuses (wrong collab secret, document over the size limit) every 5 minutes; do not restart collab before they are saved. Check `ymerctl logs api` and `ymerctl logs collab`."
 
       - alert: YmerCollabSaveErrors
+        # One failed save is retried within seconds and is no reason to tell anyone (every
+        # restart of the API while someone types causes a few). This waits until saves
+        # have failed again and again: the expression stays true for 10 minutes after a
+        # failure, so 15 minutes means failures spread over more than 5 minutes.
         expr: increase(ymer_collab_store_errors_total[10m]) > 0
+        for: 15m
         labels: {severity: warning}
         annotations:
-          summary: Saving a live document failed
-          description: "A save from the collab service to the API failed in the last 10 minutes. It is retried by itself; look at `ymerctl logs collab` if this keeps firing."
+          summary: Saving live documents keeps failing
+          description: "Saves from the collab service to the API have failed on and off for 15 minutes. Each is retried by itself, and YmerCollabCannotSave tells when documents stay unsaved; look at `ymerctl logs collab` and `ymerctl logs api` for what keeps going wrong."
 
       - alert: YmerDependencyDown
         expr: ymer_dependency_up == 0
@@ -82,7 +87,9 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "The {{ $labels.worker }} has stopped"
-          description: "It last reported in {{ $value | humanizeDuration }} ago: its process is not running or cannot reach Redis. Check `ymerctl logs {{ $labels.worker }}`. A worker that runs but is stuck does not raise this alert; look for a build or index backlog (YmerFactoryBuildsWaiting, YmerSearchIndexBacklog)."
+          # The API reports 0 for a worker it has no report from (reports are kept for a
+          # day), which would read as "56 years ago".
+          description: "{{ if query (printf \"ymer_worker_heartbeat_timestamp_seconds{worker='%s'} == 0\" $labels.worker) }}It has not reported in at all, or not for a day or more{{ else }}It last reported in {{ $value | humanizeDuration }} ago{{ end }}: its process is not running or cannot reach Redis. Check `ymerctl status` and `ymerctl logs {{ $labels.worker }}`. A worker that runs but is stuck does not raise this alert; look for a build or index backlog (YmerFactoryBuildsWaiting, YmerSearchIndexBacklog)."
 
       - alert: YmerSearchIndexBacklog
         expr: ymer_ai_index_queue_oldest_seconds > 1800
