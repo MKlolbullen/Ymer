@@ -538,9 +538,16 @@ def test_a_failed_responses_answer_is_retried_when_the_fault_is_the_providers(er
     assert _classify(failed.value)[1] is (RetryClass.PROVIDER if retried else None)
     # What the failed call used goes to the ledger with it.
     assert failed.value.usage == Usage(input=200, output=50, cache_read=800)
-    with pytest.raises(AiError, match="could not finish") as failed:
-        Scripted(answer).complete(ChatRequest(task="t", system="s", messages=[]))
-    assert isinstance(failed.value, AiTransient) is retried
+    # A planning answer goes the same way, also from a gateway that leaves the output
+    # out of a failed answer: that is still this failure, not an answer Ymer cannot read.
+    bare = {key: value for key, value in answer.items() if key != "output"}
+    for sent in (answer, bare):
+        with pytest.raises(AiError, match="could not finish") as failed:
+            Scripted(sent).complete(ChatRequest(task="t", system="s", messages=[]))
+        assert isinstance(failed.value, AiTransient) is retried
+        with pytest.raises(AiError, match="could not finish") as failed:
+            ResponsesAgent(Scripted(sent), system="s", context="c", first="f").step()
+        assert isinstance(failed.value, AiTransient) is retried
 
 
 @pytest.mark.parametrize("lost", [DROP, CUT], ids=["before the answer", "mid-answer"])

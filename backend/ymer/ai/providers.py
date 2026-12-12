@@ -313,13 +313,14 @@ class OpenAICompatibleProvider:
                 }
             }
         data = self.respond(body, request.max_tokens)
+        # Looked at before the text is read: a failed answer can come without any output.
+        if isinstance(data, dict) and data.get("status") == "failed":
+            raise response_failure(data)
         text, refused = response_text(data)
         if refused:
             raise AiRefused("The model declined this request.")
         if data.get("status") == "incomplete" and request.schema is not None:
             raise AiError("The answer was too long and got cut off. Try with less text.")
-        if data.get("status") == "failed":
-            raise response_failure(data)
         return text
 
 
