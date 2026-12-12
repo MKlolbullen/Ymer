@@ -35,6 +35,18 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "xdg-utils"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "xdg-utils"
+        ]
+      }
+    },
     "macOS": {
       "infoPlist": "Info.macos.plist"
     },
