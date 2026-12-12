@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.0-rc.3"><img alt="Release v1.0.0-rc.3" src="https://img.shields.io/badge/release-v1.0.0--rc.3-6366f1?style=flat"></a>
+  <a href="https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.3"><img alt="Release v1.0.3" src="https://img.shields.io/badge/release-v1.0.3-6366f1?style=flat"></a>
   <img alt="Backend: Flask 3 and PostgreSQL 16" src="https://img.shields.io/badge/backend-Flask%203%20%C2%B7%20Postgres%2016-112237?style=flat">
   <img alt="Frontend: React 18 and Tailwind 4" src="https://img.shields.io/badge/frontend-React%2018%20%C2%B7%20Tailwind%204-112237?style=flat">
   <img alt="Realtime: Yjs and Hocuspocus" src="https://img.shields.io/badge/realtime-Yjs%20%C2%B7%20Hocuspocus-183d40?style=flat">
@@ -221,13 +221,17 @@ The Software Factory turns workspace pages (specs, meeting notes, requirement ta
 |---|---|
 | **1. Sources and brief** | Attach workspace pages you can read. The AI drafts an editable Brief document (summary, users, prioritised features, constraints, out of scope, decisions) and surfaces open questions. Once answered, an editor approves and freezes the brief as a named version. |
 | **2. Architecture and 11 stacks** | Pick or let the AI choose among 11 stack packs: static web tool, Python CLI, Node.js CLI, FastAPI JSON API, Flask + React web app, plus experimental Expo / React Native mobile, Electron desktop, Next.js TypeScript web, Go HTTP API, Rust CLI and C# ASP.NET Core API ([stack packs](docs/engineering/stack-packs.md)). Generates an Architecture document with a product design direction, a System map mind map and a Tasks database board. |
-| **3. Models, skills and MCP** | Pick separate planning and build models per factory (Claude, OpenAI, xAI, Gemini, Venice or local Ollama/vLLM) and test tool-calling readiness with **Check it can build**. On `main` (not in the rc.3 installers), the unified agent runtime loads six versioned **skills** (`planning`, `implementation`, `architecture`, `security-review`, `test-gaps`, `handoff`) when relevant and calls admin-approved **MCP connectors** (`YMER_MCP_SERVERS`) with per-factory toggles, strict tool allowlists, audit logging and live revocation ([Agent runtime](docs/engineering/agent-runtime.md)). |
-| **4. Sandboxed build** | Generated code never runs inside Ymer. Every command runs in a throwaway container with no network and CPU, memory and time caps — local Docker (`YMER_FACTORY_SANDBOX=docker`) or hosted [Modal](https://modal.com) (`YMER_FACTORY_SANDBOX=modal`). Watch progress in the live log, browse generated files, stop at any time and track monthly workspace token budgets. |
-| **5. CI and Design checks** | Every passed build runs lint, build, tests, a container/smoke check and a **Design** check (verifying colour contrast, form labels, accessible buttons, alt text, focus outlines and design-system token usage across web, desktop and mobile packs). Results are recorded in a **Checks** database with daily pass/fail charts. Failures queue a fix task and can auto-fix up to three times. Delivered apps include `.ymer-ci/` and GitHub Actions / GitLab CI workflows. |
-| **6. Review, preview and deploy** | Inspect file diffs since the last release and approve frozen numbered releases. Download a zip with `RELEASE.md` and `Dockerfile`, launch isolated live container previews, push one clean commit to GitHub, GitLab, Bitbucket or Codeberg, or deploy with **one button** either hosted by Ymer (`YMER_DEPLOY_DOMAIN`) or to your own Docker host over SSH with automatic rollback ([One-step deploy](DEVELOPMENT.md#one-step-deploy)). |
+| **3. Models, skills and MCP** | Assign per-role models (`default`, `plan`, `build`, `review`) per factory across Claude, OpenAI (including the OpenAI Responses API / Codex driver), xAI, Gemini, Venice or local Ollama/vLLM, test tool calling with **Check it can build**, and track calls, atomic token reservations and catalog price provenance in the workspace usage ledger. The unified agent runtime loads six versioned **skills** (`planning`, `implementation`, `architecture`, `security-review`, `test-gaps`, `handoff`) and calls admin-approved **MCP connectors** (`YMER_MCP_SERVERS`) with per-factory toggles, strict tool allowlists, payload-free call logs, live revocation and external write journaling with editor reconciliation before any new build ([Agent runtime](docs/engineering/agent-runtime.md), [Durable runs](docs/engineering/durable-runs.md)). |
+| **4. Parallel, durable builds** | Generated code never runs inside Ymer. Independent tasks run side by side against a frozen, DAG-validated task plan in isolated file copies with conflict re-testing and at-most-once merges ([Parallel builds](docs/engineering/parallel-builds.md)). Throwaway Docker (`YMER_FACTORY_SANDBOX=docker`, with process/disk/`/tmp` limits, optional remote Docker host and `factory-sandbox-check`) or hosted [Modal](https://modal.com) containers isolate every command. Crashed workers, transient provider outages and sandbox failures retry automatically with exponential backoff after the last finished task, backed by worker leases, graceful and hard stop, a 2-hour max run timeout, immutable terminal states and numbered replayable secret-redacted logs kept for 90 days ([Durable runs](docs/engineering/durable-runs.md)). |
+| **5. CI, Design and independent review** | Every passed build runs lint, build, tests, a container/smoke check and a **Design** check (verifying colour contrast, form labels, accessible buttons, alt text, focus outlines and design-system tokens across web, desktop and mobile packs). Independent read-only **test evaluator** and **code reviewer** roles then verify test quality in a fresh sandbox and review diffs against the brief before a release can pass; rejections queue targeted fix tasks, and `YMER_FACTORY_RELEASE_SEPARATE_APPROVER=true` can require a separate editor to approve releases. Delivered apps include `.ymer-ci/` and GitHub Actions / GitLab CI workflows. |
+| **6. Portability, preview and deploy** | Every release packages a self-contained handoff bundle (`.ymer/product.yaml` manifest, devcontainer, `compose.yaml`, `.env.example`, `AGENTS.md`, architecture docs, ADR, runbook, licence notices and CycloneDX SBOM) gated by a secret-leak scanner, with optional object-storage release artifacts. Push safely to GitHub, GitLab, Bitbucket or Codeberg without overwriting human commits (**Check the branch** merges edits and resolves conflicts), or **Import from a repository** to pull hand-made changes back into Factory ([Portability](docs/engineering/portability.md)). Launch isolated live previews or deploy with **one button** hosted by Ymer (`YMER_DEPLOY_DOMAIN`) or over SSH with renewable worker leases and remote generation verification ([One-step deploy](DEVELOPMENT.md#one-step-deploy)). Remote drift is not automatically adopted and container rollback does not restore application data. |
 | **7. Incremental iteration** | File change requests directly or detect edits made to source pages after release. Planning appends only the new tasks to the Tasks database so completed work stays Done and the next build starts from existing files. |
 
-**Factory in `v1.0.0-rc.3`:** One-step hosted and SSH deployment are included. Build-agent skills and Model Context Protocol (MCP) connectors landed on `main` after rc.3 and are not in its installers.
+### Skills plugin and Ymer MCP server
+
+Ymer packages its six built-in Factory skills as a shared marketplace plugin for **Claude Code** and **Codex** under `plugins/ymer-skills/` (generated from canonical skills via `flask --app wsgi factory-skills-package`). Both clients read the same skill definitions and are validated against pinned CLI releases in CI.
+
+Ymer also exposes a read-only **MCP server** at `POST /api/mcp` (`list_projects`, `get_project`, `get_brief`, `get_architecture`, `list_tasks`) so external AI clients can read approved Factory specs without touching live files or credentials. Members create scoped, hash-stored `ymr_...` tokens on the workspace **AI tools** page; every call enforces the token owner's `WorkspaceScope` permissions, strips secrets through the build log redactor, applies per-token rate limits and writes to the workspace audit log. See [Skills and MCP gateway](docs/engineering/skills-and-mcp-gateway.md).
 
 <table>
   <tr>
@@ -331,7 +335,7 @@ Workspace owners can publish a public intake form under **Customer portal** so e
 - **Sign off the brief:** Customers read the drafted brief, answer open questions and sign off that exact version before the team approves it.
 - **Review and accept releases:** Customers test live container previews, download releases, request changes (which feed straight into the factory's change list) or accept a release to trigger automatic deployment.
 - **Scoped conversation:** One project thread captures messages, answers and sign-offs while keeping workspace pages, architecture, logs and unreleased code private. The intake form includes bot traps and rate limits.
-- **Payments (optional):** Owners ask a customer for a deposit, an invoice or a monthly or yearly subscription from the factory's Customer section, and the customer pays on Stripe's or Paddle's page from their project page. Approving the brief or delivery (download and going live) can wait for a payment. Stripe and Paddle (merchant of record, which handles sales tax and VAT) can both be set up, and each workspace picks one. See [Billing](docs/engineering/billing.md).
+- **Payments (optional):** Owners ask a customer for a deposit, an invoice or a monthly or yearly subscription from the factory's Customer section, and the customer pays on Stripe's or Paddle's page from their project page. Approving the brief or delivery (download and going live) can wait for a payment. Stripe and Paddle (merchant of record, which handles sales tax and VAT) can both be set up, each workspace picks its provider under **Customer portal -> Payments**, and owners see money received, money outstanding and monthly recurring revenue in one view. See [Billing](docs/engineering/billing.md).
 - **Email at each step (optional):** With an SMTP server set (`YMER_SMTP_HOST`, `YMER_SMTP_FROM`), customers get their private link by email and hear when the request is taken on, the team writes, a brief is ready to sign off, a release is ready or the app is live. The team hears about every customer message, answer, sign-off, acceptance and change request. A customer who lost their link asks for a new one by email at `/portal`. Owners choose who gets what under **Customer portal**.
 
 <table>
@@ -411,10 +415,10 @@ Ymer runs both as an installable PWA and as native **Android** and **iOS** apps 
 ## Install a release
 
 <p align="center">
-  <img src="docs/assets/platforms-overview.png" alt="Run Ymer Everywhere: Self-hosted server bundles (.deb, Windows Setup .exe, Docker Compose tar.gz), Windows desktop (.exe, .msi), Linux and macOS desktop (.AppImage, .deb, .rpm, universal .dmg), and Android (.apk, .aab) plus installable PWA for v1.0.0-rc.3" width="900">
+  <img src="docs/assets/platforms-overview.png" alt="Run Ymer Everywhere: Self-hosted server bundles (.deb, Windows Setup .exe, Docker Compose tar.gz), Windows desktop (.exe, .msi), Linux and macOS desktop (.AppImage, .deb, .rpm, universal .dmg), and Android (.apk, .aab) plus installable PWA for v1.0.3" width="900">
 </p>
 
-Prebuilt server bundles and native client installers are published on the [GitHub Releases page](https://github.com/MKlolbullen/Ymer/releases) (latest prerelease: [`v1.0.0-rc.3`](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.0-rc.3)). All server packages run the same multi-arch GHCR Docker images (`ghcr.io/mklolbullen/ymer-api`, `-collab`, `-web` for `amd64` and `arm64`) alongside PostgreSQL 16, Redis 7 and MinIO on port `8080`. The first start downloads roughly 1 GB of images.
+Prebuilt server bundles and native client installers are published on the [GitHub Releases page](https://github.com/MKlolbullen/Ymer/releases) (latest release: [`v1.0.3`](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.3)). All server packages run the same multi-arch GHCR Docker images (`ghcr.io/mklolbullen/ymer-api`, `-collab`, `-web` for `amd64` and `arm64`) alongside PostgreSQL 16, Redis 7 and MinIO on port `8080`. The first start downloads roughly 1 GB of images.
 
 | Platform | Asset | How to run |
 |---|---|---|
@@ -470,7 +474,7 @@ make lint
 - **Realtime (`collab/`):** Hocuspocus 4 on Node 22. Hosts one Yjs room per document, mind map, drawing or row note, checks permissions through Flask's internal API and never accesses PostgreSQL directly.
 - **Storage:** PostgreSQL 16 (`pgvector` + `pg_trgm`) holds structured data, Yjs state, versions, comments, databases, proposals, lineage, AI chunks, Factory state and audit events. MinIO (or any S3 bucket) holds file bytes; Redis 7 tracks rate limits and live workspace events.
 - **AI and MCP layer (`backend/ymer/ai/`):** Runs inside Flask so saved keys remain server-side and workspace permissions filter every read. `make ai-worker` (`flask ai-worker`) drains the `pgvector` embedding queue in the background.
-- **Factory worker (`backend/ymer/factory/`):** `make factory-worker` (`flask factory-worker`) executes queued builds task by task through the agent runtime, loading skills and allowlisted MCP connectors while executing all generated code exclusively in throwaway Docker or Modal sandboxes.
+- **Factory worker (`backend/ymer/factory/`):** `make factory-worker` (`flask factory-worker`) executes queued builds in parallel across DAG task plans with automatic retries, lease heartbeats, independent review roles, skills and allowlisted MCP connectors while running all generated code exclusively in throwaway Docker or Modal sandboxes.
 
 ### Repository layout
 
@@ -481,6 +485,7 @@ frontend/    React app: shell, editor, database, mindmap, drawing, charts, ai, f
 desktop/     Tauri 2 desktop clients (Win/Mac/Linux) and native phone apps (Android/iOS local relay)
 infra/       Docker Compose init scripts and Factory sandbox container definitions (infra/factory)
 packaging/   Release Dockerfiles, Compose bundle + ymerctl, Debian .deb and Windows installer
+plugins/     Claude Code and Codex marketplace packages for Ymer's built-in Factory skills
 projects/    Acceptance-test relational database blueprints (SecOps and School seed datasets)
 docs/        Production guide, versioned wiki, engineering specs, logos, diagrams and screenshots
 scripts/     Release and version helpers (scripts/version.py syncs all packages from VERSION)
@@ -493,7 +498,7 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 - [Production operations](docs/production.md) — HTTPS with Caddy, encrypted S3 backups, monitoring and alerts
 - [GitHub Wiki](https://github.com/MKlolbullen/Ymer/wiki) — Workspace, Local AI, Factory and Living Specs. Page sources are in [docs/wiki](docs/wiki/Home.md).
 - [Development guide](DEVELOPMENT.md) — Service details, environment variables, [Other AI models](DEVELOPMENT.md#other-ai-models), [One-step deploy](DEVELOPMENT.md#one-step-deploy) and [Releasing](DEVELOPMENT.md#releasing)
-- [Engineering docs](docs/engineering/agent-runtime.md) — [Agent runtime](docs/engineering/agent-runtime.md), [Stack packs](docs/engineering/stack-packs.md), [1.0 release checklist](docs/engineering/release-candidate.md) and [Changelog](CHANGELOG.md)
+- [Engineering docs](docs/engineering/implementation-roadmap.md) — [Agent runtime](docs/engineering/agent-runtime.md), [Skills & MCP gateway](docs/engineering/skills-and-mcp-gateway.md), [Durable builds](docs/engineering/durable-runs.md), [Parallel builds & review roles](docs/engineering/parallel-builds.md), [Portability](docs/engineering/portability.md), [Billing](docs/engineering/billing.md), [Stack packs](docs/engineering/stack-packs.md), [1.0 release checklist](docs/engineering/release-candidate.md) and [Changelog](CHANGELOG.md)
 
 ## Roadmap
 
@@ -508,14 +513,19 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 | **F1–F5. Software Factory** | Briefs and Q&A, 11 stack packs, sandboxed builds, review and numbered releases, change requests and token budgets | Done |
 | **C & S. Checks and Modal** | Lint/build/test/container/design CI checks, auto-fix loops, Checks database and hosted Modal sandboxes | Done |
 | **H, T & M. Hardening, Templates, Offline** | `httpOnly` cookies, CSRF, rate limits, Activity log, starter sets, Notion/Markdown import and offline PWA sync | Done |
-| **R & N. Releases and Native Apps** | Unified versioning, GHCR images, server `.deb`/Windows/Compose bundles, Tauri desktop and native Android/iOS apps (`v1.0.0-rc.3`) | Done |
-| **Deploy & Design packs** | One-step hosted and SSH Docker deployment with container rollback; design system tokens and Design CI check gate | Implemented; deployment reliability improvements in progress |
-| **A. Agent runtime, skills and MCP** | Unified build driver runtime, 6 versioned skills with trigger evals, admin-approved MCP connectors with audit and revocation | Done |
+| **R & N. Releases and Native Apps** | Unified versioning, GHCR images, server `.deb`/Windows/Compose bundles, Tauri desktop and native Android/iOS apps (`v1.0.3`) | Done |
+| **Deploy & Design packs** | One-step hosted and SSH Docker deployment with renewable worker leases, SSH generation verification and container rollback; design system tokens and Design CI check gate | Done |
+| **A. Agent runtime, skills and MCP** | Unified build driver runtime (including OpenAI Responses/Codex driver), per-role models, AI usage ledger, 6 versioned skills, Claude Code & Codex plugin, admin-approved MCP connectors with write reconciliation and read-only Ymer MCP server | Done |
+| **YM-02 & YM-07. Durable parallel builds** | DAG parallel task execution, exponential-backoff retries, sandbox limits, replayable redacted logs, independent test-evaluator and code-reviewer roles, and `factory-bench` | Done |
+| **YM-05. Product portability** | `.ymer/product.yaml` handoff bundles, CycloneDX SBOM, secret-leak guard, merge-safe Git push, repository import and object-storage release artifacts | Done |
+| **Portal emails & Billing** | Durable SMTP outbox notifications, `/portal` link recovery, and Stripe + Paddle one-off and recurring payment gates with revenue overview | Done |
 | **LS-01 & LS-02. Living Specs & Lineage** | Human-reviewed document/database proposals, optional Factory proposal tool and server-derived spec-to-release provenance | Implemented |
 | **LA-01. Local AI** | Named Ollama/vLLM endpoints, account selection, capability probes and shared embeddings | Implemented |
-| **5. Polish & 1.0 RC** | Exports, workspace presence, public snapshots, row notes, live databases, personal home and release acceptance ([checklist](docs/engineering/release-candidate.md)) | Release acceptance |
+| **5. Polish & 1.0** | Exports, workspace presence, public snapshots, row notes, live databases, personal home and 1.0 release acceptance ([checklist](docs/engineering/release-candidate.md)) | Done |
 | **SM-01. Shared memory** | Page-scoped agent memory and permission-aware context | Planned |
 | **CB-01 / CB-02. Interactive blocks** | Versioned interactive blocks and isolated Factory embeds | Planned |
+
+See the [sequenced implementation plan](docs/engineering/implementation-roadmap.md) for upcoming shared memory, governed MCP write tools and composable interactive blocks.
 
 ## Design principles
 
@@ -526,16 +536,3 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 - **Humans approve each gate.** AI drafts; editors (and optionally customers) approve briefs, architecture plans, proposals and releases.
 - **Postgres first.** PostgreSQL with `pgvector`, `pg_trgm` and JSONB covers search, embeddings and structured data without extra datastores.
 - **Swappable AI and self-hostable stack.** Every AI provider can be swapped for another hosted or local server, and every dependency runs cleanly in open-source containers.
-
-
-### Next engineering milestones
-
-See the [sequenced implementation plan](docs/engineering/implementation-roadmap.md) for deployment reliability, shared intelligence, multi-agent execution, composable blocks and production maturity. Container rollback is not an application-data snapshot or database rollback.
-
-
-Deployment reliability includes renewable worker leases and SSH generation verification on the development branch; see [Factory documentation](docs/wiki/Factory.md). Remote drift is not automatically adopted and container rollback does not restore application data.
-
-Connector operations are journaled before dispatch. Ambiguous writes require
-editor reconciliation before a new build; connector call events omit argument
-and response payloads. See [Durable runs](docs/engineering/durable-runs.md) and
-[Factory documentation](docs/wiki/Factory.md).
