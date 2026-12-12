@@ -1,5 +1,6 @@
 """Phase 3: mind maps and drawings as live pages, and charts over database rows."""
 
+import time
 import uuid
 
 import pycrdt
@@ -290,6 +291,45 @@ def test_chart_looks_the_options_of_a_select_up_once():
         ("Tag 2", [5] * 4),
     ]
     assert (stages.reads, tags.reads) == (1, 1)
+
+
+def test_chart_of_many_rows_takes_as_long_as_reading_them():
+    # Two things took the square of the rows. Each row made a new list of its group's
+    # numbers, copying all the earlier ones: summing 80 000 rows in one group took nine
+    # seconds, where counting them took two. And sorting the groups by value asked every
+    # series about every group: 4 000 rows that each were a group and a series took two
+    # seconds, and four times that for twice the rows.
+    amount = DatabaseProperty(id=uuid.uuid4(), name="Amount", type=PropertyType.NUMBER, config={})
+    name = DatabaseProperty(id=uuid.uuid4(), name="Name", type=PropertyType.TEXT, config={})
+    rows = [
+        LoadedRow(row=None, values={str(amount.id): i, str(name.id): f"n{i}"})
+        for i in range(80_000)
+    ]
+    started = time.process_time()
+    data = chart_data([amount, name], rows, ChartConfig(aggregate="sum", measure=amount.id))
+    took = time.process_time() - started
+    assert took < 2, took  # of this process's own time: a tenth of a second now, eight before
+    assert data["series"][0]["data"] == [sum(range(80_000))]
+
+    by_value = ChartConfig(
+        x=name.id,
+        split_by=amount.id,
+        aggregate="sum",
+        measure=amount.id,
+        sort="value_desc",
+        limit=3,
+    )
+    started = time.process_time()
+    data = chart_data([amount, name], rows[:8_000], by_value)
+    took = time.process_time() - started
+    assert took < 2, took  # a tenth of a second now, nine before
+    assert data["labels"] == ["n7999", "n7998", "n7997"]
+    assert [s["data"] for s in data["series"][-3:]] == [
+        [None, None, 7997],
+        [None, 7998, None],
+        [7999, None, None],
+    ]
+    assert len(data["series"]) == 8_000
 
 
 def test_chart_applies_a_views_filters(client, sales):

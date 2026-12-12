@@ -231,8 +231,10 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
 
     x_groups: dict[str | None, _Group] = {}
     s_groups: dict[str | None, _Group] = {}
-    # (x key, series key) -> (numbers, row count)
-    cells: dict[tuple, tuple[list[float], int]] = defaultdict(lambda: ([], 0))
+    # (x key, series key) -> [numbers, row count]. Added to in place: a new list of
+    # numbers for every row copied all the earlier ones, and a chart that summed 80 000
+    # rows in one group took nine seconds, where counting them took two.
+    cells: dict[tuple, list] = defaultdict(lambda: [[], 0])
 
     for lr in rows:
         xs = _groups_of(
@@ -250,11 +252,10 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
             x_groups.setdefault(xg.key, xg)
             for sg in ss:
                 s_groups.setdefault(sg.key, sg)
-                numbers, count = cells[(xg.key, sg.key)]
-                cells[(xg.key, sg.key)] = (
-                    numbers + [number] if number is not None else numbers,
-                    count + 1,
-                )
+                cell = cells[(xg.key, sg.key)]
+                if number is not None:
+                    cell[0].append(number)
+                cell[1] += 1
 
     if config.hide_empty:
         x_groups.pop(None, None)
@@ -270,9 +271,18 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
         return _aggregate(config.aggregate, numbers, count)
 
     if config.sort != "x" and x_list:
+        # A group's total is added up over the series it has rows in. Asking every
+        # series about every group is groups x series, and there can be as many of
+        # each as there are rows. In the order of the series, as before: fractions can
+        # add up to another total in another order.
+        rank = {s.key: i for i, s in enumerate(series_list)}
+        found: dict[str | None, list[int]] = defaultdict(list)
+        for x_key, s_key in cells:
+            if s_key in rank:
+                found[x_key].append(rank[s_key])
 
         def total(g: _Group) -> float:
-            return sum(value(g.key, s.key) or 0 for s in series_list)
+            return sum(value(g.key, series_list[i].key) or 0 for i in sorted(found[g.key]))
 
         x_list.sort(key=total, reverse=config.sort == "value_desc")
     x_list = x_list[: config.limit]
