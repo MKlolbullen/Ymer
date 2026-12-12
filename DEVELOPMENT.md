@@ -1546,7 +1546,9 @@ else (`blob:`, `data:`, `file:`) is refused.
   the browser on an address of its choosing without a click, once a second.
 - What the app prints about a link is only the server it points to: a file link carries its signature in the
   query, and a public share or customer portal link its token in the path. A launcher's own error text names
-  the command it ran, link included, so it is not printed either: the line ends in `the launcher failed`.
+  the command it ran, link included, so it is not printed either. The app says which launcher failed and how in
+  its own words, as in `xdg-open failed (exit status: 3)` (it found no browser), or only `the launcher failed`
+  when it does not recognize the text.
 - On Linux the browser is started through `xdg-open`, or through `gio open`, `gnome-open` or `kde-open` when
   `xdg-open` is missing or fails within a quarter of a second. The `.deb` and `.rpm` depend on `xdg-utils`
   (`bundle.linux` in `tauri.conf.json`), and `packaging/desktop-smoke.sh` fails when an installed package brought

@@ -57,17 +57,50 @@ mod desktop {
         url.origin().ascii_serialization()
     }
 
-    /// When a launcher ran and failed, the error names the command it ran, with the
-    /// whole link in it. The link is written there as Rust prints a command, with
-    /// some characters escaped, so it cannot be found in that text and cut out.
-    /// Only the system's own words ("No such file or directory" when no launcher
-    /// is installed) are repeated.
+    /// The system's own words ("No such file or directory" when no launcher is
+    /// installed) are repeated as they are. A launcher that ran and failed is
+    /// another matter: see launcher_failure.
     fn failure_for_log(url: &Url, error: &std::io::Error) -> String {
         let why = match error.raw_os_error() {
             Some(_) => error.to_string(),
-            None => "the launcher failed".to_string(),
+            None => launcher_failure(url, &error.to_string()),
         };
         format!("Could not open a link to {} in the browser: {why}", for_log(url))
+    }
+
+    /// When a launcher ran and failed, the `open` crate's error is a text such as
+    /// `Launcher "xdg-open" "<the link>" failed with ExitStatus(unix_wait_status(768))`.
+    /// The link is written there as Rust prints a command, with some characters
+    /// escaped, so it cannot be found in that text and cut out. Nothing of the text
+    /// is repeated as it is. Two things in it are recognized and said again in our
+    /// own words, and neither can hold a part of the link: the launcher, when it
+    /// is one the crate starts, and the number of the status ("exit status: 3":
+    /// xdg-open found no browser).
+    fn launcher_failure(url: &Url, text: &str) -> String {
+        let (command, status) = text.rsplit_once(" failed with ").unwrap_or((text, ""));
+        let launcher = open::commands(url.as_str())
+            .iter()
+            .map(|launcher| launcher.get_program().to_owned())
+            .find(|program| command.starts_with(&format!("Launcher {program:?} ")));
+        let launcher = launcher.as_ref().map_or("the launcher".into(), |program| program.to_string_lossy());
+        match status_in_words(status) {
+            Some(status) => format!("{launcher} failed ({status})"),
+            None => format!("{launcher} failed"),
+        }
+    }
+
+    /// `ExitStatus(unix_wait_status(768))`, which is how a status is printed in the
+    /// error text, as "exit status: 3". Windows has no launcher to report on:
+    /// there the link goes to the system directly and a failure has an OS code.
+    #[cfg(unix)]
+    fn status_in_words(printed: &str) -> Option<String> {
+        use std::os::unix::process::ExitStatusExt;
+        let wait_status = printed.strip_prefix("ExitStatus(unix_wait_status(")?.strip_suffix("))")?.parse().ok()?;
+        Some(std::process::ExitStatus::from_raw(wait_status).to_string())
+    }
+    #[cfg(not(unix))]
+    fn status_in_words(_printed: &str) -> Option<String> {
+        None
     }
 
     /// One link a second. Not every web view wants a click before window.open
@@ -403,14 +436,23 @@ mod desktop {
             assert_eq!(for_log(&share), "https://ymer.example.com");
         }
 
-        /// What the `open` crate reports when a launcher ran and failed: the command
-        /// as Rust prints it, link included.
-        fn launcher_failed(url: &Url) -> std::io::Error {
-            let mut launcher = std::process::Command::new("xdg-open");
-            launcher.arg(url.as_str());
-            std::io::Error::other(format!("Launcher {launcher:?} failed with ExitStatus(unix_wait_status(768))"))
-        }
+        /// How every line about a link to SIGNED starts.
+        const COULD_NOT: &str = "Could not open a link to http://ymer.lan:8080 in the browser:";
 
+        /// What the `open` crate reports when a launcher ran and failed: the command
+        /// as Rust prints it, link included, and the status as Rust prints one.
+        #[cfg(unix)]
+        fn launcher_failed(launcher: &std::process::Command, wait_status: i32) -> std::io::Error {
+            use std::os::unix::process::ExitStatusExt;
+            let status = std::process::ExitStatus::from_raw(wait_status);
+            std::io::Error::other(format!("Launcher {launcher:?} failed with {status:?}"))
+        }
+        /// Exit code 3, as the system reports it: xdg-open found no browser.
+        #[cfg(unix)]
+        const EXIT_3: i32 = 3 << 8;
+
+        /// The launcher and its status are said again, in words that hold no link.
+        #[cfg(unix)]
         #[test]
         fn a_logged_failure_does_not_repeat_the_link() {
             for link in [
@@ -420,11 +462,43 @@ mod desktop {
                 "http://ymer.lan:8080/public/share-token-123?next=a\\b&X-Amz-Signature=5ec2e7",
             ] {
                 let url = Url::parse(link).unwrap();
-                let error = launcher_failed(&url);
+                // The launcher this system tries first: xdg-open on Linux.
+                let launcher = open::commands(url.as_str()).swap_remove(0);
+                let name = launcher.get_program().to_string_lossy();
+                let error = launcher_failed(&launcher, EXIT_3);
                 assert!(error.to_string().contains("X-Amz-Signature"));
-                let line = failure_for_log(&url, &error);
-                assert_eq!(line, "Could not open a link to http://ymer.lan:8080 in the browser: the launcher failed");
+                let said = |why: &str| format!("{COULD_NOT} {name} {why}");
+                assert_eq!(failure_for_log(&url, &error), said("failed (exit status: 3)"));
+                assert!(!name.contains("ymer.lan"), "{name}");
+                // Ended by a signal.
+                let error = launcher_failed(&launcher, 9);
+                assert_eq!(failure_for_log(&url, &error), said("failed (signal: 9 (SIGKILL))"));
             }
+        }
+
+        /// Only a launcher of the `open` crate is named and only a status that is
+        /// a number is repeated, whatever else the text holds and wherever in it.
+        #[cfg(unix)]
+        #[test]
+        fn a_logged_failure_repeats_nothing_it_does_not_recognize() {
+            let url = Url::parse(SIGNED).unwrap();
+            let line = |text: String| failure_for_log(&url, &std::io::Error::other(text));
+            let said = |why: &str| format!("{COULD_NOT} {why}");
+            // A program that is not one of the launchers.
+            let mut other = std::process::Command::new("share-token-123");
+            other.arg(SIGNED);
+            assert_eq!(line(launcher_failed(&other, EXIT_3).to_string()), said("the launcher failed (exit status: 3)"));
+            // The words that come before the status, inside the command. A link
+            // cannot hold a space, but nothing here should rest on that.
+            let mut odd = std::process::Command::new("share-token-123");
+            odd.arg("http://ymer.lan:8080/public/share-token-123 failed with X-Amz-Signature=5ec2e7");
+            let text = format!("Launcher {odd:?} failed with X-Amz-Signature=5ec2e7");
+            assert_eq!(line(text), said("the launcher failed"));
+            assert_eq!(line(launcher_failed(&odd, EXIT_3).to_string()), said("the launcher failed (exit status: 3)"));
+            // A text of another shape.
+            assert_eq!(line(format!("could not start a browser for {SIGNED}")), said("the launcher failed"));
+            let status = format!("ExitStatus(unix_wait_status({SIGNED}))");
+            assert_eq!(line(format!("{SIGNED} failed with {status}")), said("the launcher failed"));
         }
 
         /// "No launcher installed" is worth reading and has no link in it.
@@ -432,10 +506,7 @@ mod desktop {
         fn a_logged_failure_keeps_the_systems_own_words() {
             let url = Url::parse(SIGNED).unwrap();
             let line = failure_for_log(&url, &std::io::Error::from_raw_os_error(2));
-            assert_eq!(
-                line,
-                "Could not open a link to http://ymer.lan:8080 in the browser: No such file or directory (os error 2)"
-            );
+            assert_eq!(line, format!("{COULD_NOT} No such file or directory (os error 2)"));
         }
     }
 }
