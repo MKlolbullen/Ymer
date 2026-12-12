@@ -942,9 +942,17 @@ jobs:
       # Caches Gradle and its downloaded plugins between runs. By default the action
       # only saves on the default branch, and tag runs never run there, so every
       # release downloaded Gradle and its dependencies cold (and met Maven Central's
-      # 429s). Tag and manual runs save too (a rerun of a tag finds its own cache);
-      # a manual "build" run on main saves the cache that every later tag restores.
-      # Pull requests only read it.
+      # 429s). Tag and manual runs save too; pull requests only read. That helps
+      # less than it sounds:
+      #   - A cache saved by a tag run is only for reruns of that tag. No other tag
+      #     can read it.
+      #   - A tag run can also read a cache saved on main, and the only run that
+      #     saves one there is this workflow started by hand in "build" mode on main.
+      #     GitHub deletes a cache that no run has read for 7 days, so such a run
+      #     helps the tags of the next week, longer while pull request runs of this
+      #     workflow keep reading it.
+      # A release after a quiet week still downloads everything cold. What protects
+      # it then is the three tries in the Build step.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
