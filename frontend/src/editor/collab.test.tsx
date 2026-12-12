@@ -229,6 +229,28 @@ test("a viewer is told the server cannot save without a word about edits of thei
   expect(pendingPages("u1")).toEqual([]);
 });
 
+test("after a token request was answered late, the next one is answered quickly again", async () => {
+  const { provider, fire } = open();
+  fire((c) => c.onStatus?.({ status: "connected" }));
+  fire((c) => c.onAuthenticated?.({ scope: "read-write" }));
+
+  // The server asks for a fresh token; fetching it fails three times, then works.
+  collabToken.mockRejectedValue(new TypeError("Failed to fetch"));
+  await act(() => provider.sendToken());
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  collabToken.mockResolvedValue("token");
+  await act(() => vi.advanceTimersByTimeAsync(4000));
+  expect(provider.sendToken).toHaveBeenCalledTimes(4);
+
+  // The server waits 20 seconds for an answer. A minute later one failed fetch must not
+  // be followed by a wait that had grown during the earlier trouble (8 seconds here).
+  collabToken.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await act(() => provider.sendToken());
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(provider.sendToken).toHaveBeenCalledTimes(6);
+});
+
 // --- Background sync of pages that are not open (offline/sync.ts) ------------------------
 
 async function backgroundSync(answer: (config: Config) => void) {

@@ -119,7 +119,11 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
         // A new socket authenticates by itself when it opens.
         if (socket !== "connected") return;
         void provider.sendToken().then(() => {
-          if (resync && !token.failed) provider.startSync();
+          if (token.failed) return;
+          if (resync) provider.startSync();
+          // The server's request on an open connection is answered. Its next one must
+          // not start with the wait this one had grown to: it has 20 seconds for an answer.
+          else attempts = 0;
         });
       }, delay);
     };
