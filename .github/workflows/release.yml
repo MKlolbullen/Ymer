@@ -1,1611 +1,828 @@
-# Builds a Ymer release when a version tag is pushed.
-#
-#   python scripts/version.py set 0.1.0-beta.1   # bump every manifest
-#   git commit -am "Release 0.1.0-beta.1" && git tag v0.1.0-beta.1 && git push --follow-tags
-#
-# The tag must equal v<VERSION>. Pre-release versions (alpha, beta, rc) become
-# GitHub pre-releases. Every release starts as a draft, so you can read the
-# notes and try the files before publishing it.
-#
-# What a release contains:
-#   - Docker images ghcr.io/<owner>/ymer-{api,collab,web}:<version> (amd64 + arm64)
-#   - ymer-server-<version>.tar.gz/.zip: the Compose bundle with ymerctl
-#   - ymer_<version>_all.deb: the bundle as a systemd service (Debian, Ubuntu)
-#   - Ymer-Setup-<version>.exe: the bundle for Windows with Docker Desktop
-#   - Ymer desktop client: .msi and -setup.exe (Windows), .dmg (macOS), .AppImage/.deb/.rpm (Linux)
-#   - Ymer for Android: an .apk to install directly and an .aab for Google Play
-#   - Ymer for iOS (opt-in, needs a macOS runner): an .ipa, plus a Simulator build
-#   - the backend wheel and sdist, frontend static files, collab and source tarballs
-#   - SHA256SUMS, SPDX SBOMs, image digests and signed release provenance
-#
-# Pull requests that touch packaging run every build (images are built but not
-# pushed) plus a smoke test and unsigned release evidence.
-# Manual draft mode on the default branch creates/reuses v<VERSION> on the exact
-# event commit and dispatches this workflow on that tag. Signing stays on tag refs.
-# Manual build mode and PRs only produce Actions artifacts, never a release.
-# Tagged releases must pass the reusable supply-chain workflow before staging images.
-#
-# Every installer is installed and started before it is published: the server bundle
-# (smoke job), Setup.exe (silent install), the desktop packages (in clean containers,
-# on Windows and on macOS) and the Android APK (on an emulator).
-#
-# Signing is used when it is configured and never blocks a release otherwise:
-#   - Windows: with the seven variables of the windows-release-signing environment
-#     (docs/engineering/windows-signing.md) the installers are Authenticode-signed;
-#     without them they are published unsigned.
-#   - Android: see below.
-#   - The draft release's notes say which of the two happened.
-#   Set the repository variable YMER_REQUIRE_SIGNED_RELEASE to true to make a tagged
-#   release fail instead of publishing unsigned Windows or test-signed Android files.
-#
-# Phone apps (desktop/src-tauri with tauri.android.conf.json / tauri.ios.conf.json):
-#   - Android builds on Linux every time. With the ANDROID_KEYSTORE_BASE64,
-#     ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD secrets a tagged release is signed
-#     with that key (keep it: Play and installed apps only accept updates signed the
-#     same way). Without them, and in untagged builds, a one-off test key is used:
-#     the APK installs, but a later version cannot update it in place.
-#   - iOS needs macOS, so it only runs when asked: tick "Build the iOS app" when
-#     running the workflow by hand, or set the repository variable YMER_IOS_BUILD to
-#     true for tag builds. With the APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_P8
-#     and APPLE_DEVELOPMENT_TEAM secrets the .ipa is signed for App Store Connect
-#     (TestFlight); without them it is unsigned. A missing or cancelled iOS build
-#     never holds up the release.
-
-name: Release
-
-on:
-  push:
-    tags: ["v*"]
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - ".github/workflows/supply-chain.yml"
-      - "frontend/**"
-      - "collab/**"
-      - "scripts/security/**"
-      - "scripts/security_audit_summary.py"
-      - "packaging/**"
-      - "desktop/**"
-      - "scripts/version.py"
-      - "scripts/security/release_evidence.py"
-      - "scripts/security/install-syft.sh"
-      - "scripts/tests/**"
-      - "scripts/verify_android_packages.py"
-      - "scripts/android_ui.py"
-      - "backend/**"
-      - "infra/factory/**"
-      - "VERSION"
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: Create a complete draft release, or only build Actions artifacts
-        required: true
-        default: draft
-        type: choice
-        options:
-          - draft
-          - build
-      tag:
-        description: Draft mode only. Leave blank (recommended) to use v<VERSION>; otherwise exactly v<VERSION>, e.g. v1.0.0-rc.4 (no dot after the v)
-        required: false
-        default: ''
-        type: string
-      internal:
-        description: Private-repository internal build instead of an official draft (requires internal signing secrets)
-        required: false
-        default: false
-        type: boolean
-      ios:
-        description: Build the iOS app (needs a macOS runner)
-        required: false
-        type: boolean
-        default: false
-
-permissions:
-  contents: read
-
-concurrency:
-  # Serialize official drafts/tag releases, including auto-resolved manual tags.
-  # PRs, build-only rehearsals and private internal builds keep their own ref group.
-  group: release-${{ (github.event_name == 'pull_request' || inputs.mode == 'build' || inputs.internal) && github.ref || 'official' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
-  IS_RELEASE: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.mode != 'build' && !inputs.internal) }}
-
-jobs:
-  prepare-release:
-    name: Prepare manual draft release
-    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'build' && !inputs.internal
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: write
-    outputs:
-      release_tag: ${{ steps.prepare.outputs.release_tag }}
-      build_here: ${{ steps.prepare.outputs.build_here }}
-    steps:
-      - name: Require the default branch or an existing version-tag ref
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          # This guard runs before any repository code sees a write token.
-          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_REF" != refs/tags/v* ]]; then
-            echo "::error::Create drafts from $DEFAULT_BRANCH (recommended) or the exact matching version tag. Use mode=build for a feature branch."
-            exit 1
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Validate version before creating any tag
-        run: python3 scripts/version.py check
-      - name: Resolve and prepare the immutable version tag
-        id: prepare
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED_TAG: ${{ inputs.tag }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          tag="$(python3 scripts/security/prepare_release.py \
-            --repo "$GITHUB_REPOSITORY" --version "$(python3 scripts/version.py)" \
-            --tag "$REQUESTED_TAG" --source-sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
-            --default-branch "$DEFAULT_BRANCH")"
-          printf 'release_tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF" == "refs/tags/$tag" ]]; then
-            echo 'build_here=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'build_here=false' >> "$GITHUB_OUTPUT"
-          fi
-          # Markdown code spans are literal, not shell command substitutions.
-          # shellcheck disable=SC2016
-          printf '## Draft release requested\n\nTag: `%s`\n\nSource: `%s`\n' "$tag" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - name: Start the complete release on the exact prepared tag
-        if: steps.prepare.outputs.build_here == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREPARED_TAG: ${{ steps.prepare.outputs.release_tag }}
-          BUILD_IOS: ${{ inputs.ios }}
-        run: |
-          set -euo pipefail
-          # GITHUB_TOKEN-created tag pushes do not trigger another workflow, but
-          # workflow_dispatch does. Tag-scoped environments and provenance stay intact.
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREPARED_TAG" \
-            -f mode=draft -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
-          # shellcheck disable=SC2016
-          printf '\nThe full Windows, Linux and Android build runs in a separate workflow on `%s`. This launcher does not build installers. [Open Release runs](https://github.com/%s/actions/workflows/release.yml).\n' \
-            "$PREPARED_TAG" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
-
-  version:
-    name: Check version
-    needs: prepare-release
-    if: >-
-      !cancelled() && (needs.prepare-release.result == 'skipped'
-      || (needs.prepare-release.result == 'success' && needs.prepare-release.outputs.build_here == 'true'))
-    runs-on: ubuntu-24.04
-    env:
-      RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag || inputs.tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
-    outputs:
-      version: ${{ steps.v.outputs.version }}
-      prerelease: ${{ steps.v.outputs.prerelease }}
-      image_prefix: ${{ steps.v.outputs.image_prefix }}
-      release_tag: ${{ steps.v.outputs.release_tag }}
-      source_sha: ${{ steps.v.outputs.source_sha }}
-    steps:
-      - name: Validate build-only inputs
-        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build'
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ -n "$REQUESTED_TAG" ]]; then
-            echo "::error::Build-only mode does not take a tag (got '$REQUESTED_TAG'). To make a GitHub release, run again with mode=draft from the default branch and leave the tag blank: it then uses v plus the VERSION file, so bump VERSION first if that release is already published."
-            exit 1
-          fi
-      - name: Validate internal mode
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$TAG" || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo "::error::Internal builds must run from the default branch without a release tag."
-            exit 1
-          fi
-          # Actions artifacts are visible to signed-in readers even if the release is a draft.
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
-            { echo "::error::Internal builds require a private build repository; public draft releases do not make Actions artifacts private."; exit 1; }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.12"
-      - name: Manifests match VERSION and the release tag
-        run: |
-          if [ -n "$RELEASE_TAG" ]; then
-            ok=true
-            # Prints which manifest or tag disagrees and how to fix it.
-            if ! python scripts/version.py check --tag "$RELEASE_TAG"; then
-              echo "::error::Tag $RELEASE_TAG must be v<VERSION> (VERSION is $(cat VERSION)). Bump with 'python scripts/version.py set <version>', merge, then tag that commit v<version>."
-              ok=false
-            fi
-            if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
-              echo "::error::A release build must use its exact version-tag ref. Use mode=draft from the default branch to prepare and dispatch it."
-              ok=false
-            fi
-            "$ok"
-          else
-            python scripts/version.py check
-          fi
-      - name: Refuse an already published release
-        if: env.RELEASE_TAG != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
-      - id: v
-        run: |
-          source_sha=$(git rev-parse HEAD)
-          if [ "$source_sha" != "$GITHUB_SHA" ]; then
-            echo "::error::Release source must match the workflow event commit."
-            exit 1
-          fi
-          version=$(python scripts/version.py)
-          prerelease=$(python scripts/version.py prerelease)
-          {
-            printf 'version=%s\n' "$version"
-            printf 'prerelease=%s\n' "$prerelease"
-            printf 'image_prefix=ghcr.io/%s/ymer\n' "${GITHUB_REPOSITORY_OWNER,,}"
-            printf 'release_tag=%s\n' "$RELEASE_TAG"
-            printf 'source_sha=%s\n' "$source_sha"
-          } >> "$GITHUB_OUTPUT"
-          if [ -z "$RELEASE_TAG" ]; then
-            # shellcheck disable=SC2016
-            printf '## Build-only rehearsal\n\nNo GitHub release will be created. Downloads are Actions artifacts. Use manual mode `draft` from the default branch for a complete Windows, Linux and Android release.\n' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-  supply-chain:
-    name: Release supply-chain gate
-    needs: version
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.version.outputs.release_tag != '' }}
-    uses: ./.github/workflows/supply-chain.yml
-    with:
-      source_sha: ${{ needs.version.outputs.source_sha }}
-    permissions:
-      contents: read
-
-  test:
-    name: Lint and test
-    needs: version
-    # Preparation is intentionally skipped on PR/tag/build routes. Override the
-    # transitive implicit success() check, but require every direct build input.
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
-    runs-on: ubuntu-24.04
-    env:
-      YMER_REQUIRE_TEST_DB: '1'
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
-        # A throwaway database for the tests: no password needed.
-        env:
-          POSTGRES_USER: ymer
-          POSTGRES_DB: ymer
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U ymer -d ymer"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-      redis:
-        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
-        ports: ["6379:6379"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: '0.13.12'
-          enable-cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "22"
-      - name: Create the test database and extensions
-        env:
-          PGHOST: localhost
-          POSTGRES_USER: ymer
-          POSTGRES_DB: ymer
-        run: sh infra/postgres/init/01-init.sh
-      - name: Install
-        run: |
-          cp .env.example .env
-          cd backend && uv lock --check && uv sync --locked --python 3.12 --extra dev --require-build-hashes
-          cd ../collab && npm ci
-          cd ../frontend && npm ci
-      - run: make lint
-      - run: make test
-      - name: Mobile and release regression tests
-        run: |
-          python3 -m unittest discover -s scripts/tests -v
-          node --test desktop/scripts/*.test.mjs
-
-  build:
-    name: Build source artifacts
-    needs: version
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
-    runs-on: ubuntu-24.04
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: '0.13.12'
-          enable-cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "22"
-      - name: Backend wheel and source distribution
-        working-directory: backend
-        run: |
-          uv lock --check
-          uv build --python 3.12 --build-constraints build-requirements.txt --require-build-hashes --out-dir ../dist
-      - name: Check packaged Python artifacts
-        run: |
-          python - <<'PY'
-          import tarfile
-          import zipfile
-          from pathlib import Path
-          wheel, = Path("dist").glob("ymer-*.whl")
-          sdist, = Path("dist").glob("ymer-*.tar.gz")
-          with zipfile.ZipFile(wheel) as z:
-              assert "ymer/__init__.py" in z.namelist()
-              assert any(n.startswith("ymer/templates/files/") for n in z.namelist())
-          with tarfile.open(sdist) as t:
-              names = t.getnames()
-              for required in ("uv.lock", "build-requirements.txt", "pyproject.toml"):
-                  assert any(n.endswith("/" + required) for n in names), required
-          print("Python wheel and sdist content checks passed")
-          PY
-      - name: Frontend (static files)
-        run: |
-          cd frontend && npm ci && npm run build
-          tar -czf "../dist/ymer-frontend-$VERSION.tar.gz" -C dist --transform "s,^\.,ymer-frontend-$VERSION," .
-      - name: Collaboration server (source, run with Node 22.18+)
-        run: |
-          git archive --format=tar.gz --prefix="ymer-collab-$VERSION/" \
-            -o "dist/ymer-collab-$VERSION.tar.gz" HEAD collab
-      - name: Full source
-        run: git archive --format=tar.gz --prefix="ymer-$VERSION/" -o "dist/ymer-$VERSION-source.tar.gz" HEAD
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist-core
-          path: dist/
-          retention-days: 7
-
-  server-packages:
-    name: Server bundle and .deb
-    needs: version
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - run: packaging/build.sh bundle && packaging/build.sh deb
-      - name: One-file VM installer
-        run: |
-          bash -n packaging/vm/install-ymer.sh
-          VERSION=$(python3 scripts/version.py)
-          sed "s/^RELEASE_VERSION=\"\"/RELEASE_VERSION=\"$VERSION\"/" packaging/vm/install-ymer.sh > dist/install-ymer.sh
-          chmod 755 dist/install-ymer.sh
-          grep -q "^RELEASE_VERSION=\"$VERSION\"" dist/install-ymer.sh
-      - name: Check the .deb
-        run: |
-          dpkg-deb --info dist/*.deb
-          dpkg-deb --contents dist/*.deb
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist-server
-          path: dist/
-          retention-days: 7
-
-  images:
-    name: Image ${{ matrix.image }}
-    needs: [version, supply-chain]
-    if: >-
-      !cancelled() && needs.version.result == 'success'
-      && (needs.supply-chain.result == 'success'
-      || (needs.version.outputs.release_tag == '' && needs.supply-chain.result == 'skipped'))
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        image: [api, collab, web]
-    env:
-      TAG: ${{ needs.version.outputs.image_prefix }}-${{ matrix.image }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Log in to the GitHub container registry
-        if: env.IS_RELEASE == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Tags
-        id: tags
-        run: |
-          echo "tags=$TAG:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        id: build-image
-        with:
-          context: .
-          file: packaging/docker/${{ matrix.image }}.Dockerfile
-          # Validate both production API architectures even on PRs.
-          platforms: ${{ (env.IS_RELEASE == 'true' || matrix.image == 'api') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ env.IS_RELEASE == 'true' }}
-          tags: ${{ steps.tags.outputs.tags }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
-      - name: Install checksum-verified Syft
-        if: env.IS_RELEASE == 'true'
-        run: bash scripts/security/install-syft.sh
-      - name: Record published index and generate platform SBOMs
-        if: env.IS_RELEASE == 'true'
-        env:
-          IMAGE_DIGEST: ${{ steps.build-image.outputs.digest }}
-          IMAGE_COMPONENT: ${{ matrix.image }}
-          VERSION: ${{ needs.version.outputs.version }}
-          SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
-        run: |
-          python3 scripts/security/release_evidence.py image \
-            --name "$TAG" --digest "$IMAGE_DIGEST" --component "$IMAGE_COMPONENT" \
-            --output image-evidence --syft "$RUNNER_TEMP/syft-bin/syft"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: env.IS_RELEASE == 'true'
-        with:
-          name: image-evidence-${{ matrix.image }}
-          path: image-evidence/
-          if-no-files-found: error
-          retention-days: 7
-
-  smoke:
-    name: Smoke-test the bundle
-    needs: [version, server-packages]
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.server-packages.result == 'success' }}
-    runs-on: ubuntu-24.04
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      YMER_IMAGE_PREFIX: ymer-ci
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - name: Build the images locally
-        run: |
-          for image in api collab web; do
-            docker build -q -t "$YMER_IMAGE_PREFIX-$image:$VERSION" -f "packaging/docker/$image.Dockerfile" .
-          done
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: dist-server
-          path: dist
-      - name: Start bundle with default registration
-        run: |
-          mkdir run
-          tar -C run -xzf "dist/ymer-server-$VERSION.tar.gz"
-          cd "run/ymer-server-$VERSION"
-          ./ymerctl start
-          ./ymerctl status
-      - run: python3 packaging/smoke.py http://localhost:8080 --save-state smoke-state.json
-      - name: Back up, wipe all data, restore and check it came back
-        run: |
-          cd "run/ymer-server-$VERSION"
-          echo 'YMER_BACKUP_PASSPHRASE=ci passphrase' >> ymer.env
-          ./ymerctl backup
-          ./ymerctl compose down -v
-          ./ymerctl start
-          ./ymerctl restore backups/ymer-backup-*.tar.gz.enc --yes
-          cd "$GITHUB_WORKSPACE"
-          python3 packaging/smoke.py http://localhost:8080 --expect-restored smoke-state.json
-          rm -f smoke-state.json
-          ls -l "run/ymer-server-$VERSION/backups"
-      - name: Check the monitoring rules and config
-        run: |
-          m="$PWD/packaging/bundle/monitoring"
-          docker run --rm -v "$m:/m:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check rules /m/alerts.yml
-          sed 's#/etc/prometheus/alerts.yml#/m/alerts.yml#' "$m/prometheus.yml" > prometheus-ci.yml
-          docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check config --syntax-only /p.yml
-          python3 -c "import json; json.load(open('$m/grafana/dashboards/ymer.json'))"
-      - run: ./run/ymer-server-"$VERSION"/ymerctl stop
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "22"
-      - name: Install locked collaboration smoke-test client
-        working-directory: collab
-        run: npm ci
-      - name: Start fresh private bundle and verify both owners
-        env:
-          COMPOSE_PROJECT_NAME: ymer-private-smoke
-          YMER_HTTP_PORT: "8081"
-        run: |
-          mkdir private
-          tar -C private -xzf "dist/ymer-server-$VERSION.tar.gz"
-          bundle="private/ymer-server-$VERSION"
-          "$bundle/ymerctl" init
-          echo 'YMER_REGISTRATION_ENABLED=false' >> "$bundle/ymer.env"
-          "$bundle/ymerctl" start
-          python3 packaging/smoke.py http://localhost:8081 --private-bundle "$bundle" --collab
-      - name: Logs
-        if: failure()
-        run: |
-          for dir in run private; do
-            bundle="$dir/ymer-server-$VERSION"
-            if [ -f "$bundle/ymer.env" ]; then
-              if [ "$dir" = private ]; then export COMPOSE_PROJECT_NAME=ymer-private-smoke; fi
-              "$bundle/ymerctl" compose logs --no-color
-            fi
-          done
-
-  windows-setup:
-    name: Windows Setup.exe
-    needs: [version, server-packages]
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.server-packages.result == 'success' }}
-    runs-on: windows-2022
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: dist-server
-          path: server
-      - name: Unpack the bundle
-        shell: pwsh
-        run: |
-          Expand-Archive "server/ymer-server-$env:VERSION.zip" -DestinationPath staged
-          Move-Item "staged/ymer-server-$env:VERSION" bundle
-      - name: Check ymerctl.ps1
-        shell: pwsh
-        run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\bundle\ymerctl.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { $errors; exit 1 }
-          $env:YMER_ENV_FILE = "$env:RUNNER_TEMP\ymer.env"
-          powershell -NoProfile -ExecutionPolicy Bypass -File bundle\ymerctl.ps1 init
-          $text = Get-Content $env:YMER_ENV_FILE -Raw
-          if ($text -notmatch "(?m)^YMER_SECRET_KEY=[0-9a-f]{64}$") { $text; throw "init did not write a secret" }
-          powershell -NoProfile -ExecutionPolicy Bypass -File bundle\ymerctl.ps1 url
-      - name: Build the installer
-        shell: pwsh
-        run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" `
-            "/DBundleDir=$PWD\bundle" "/DOutputDir=$PWD\dist" packaging\windows\ymer.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Install silently and check the files
-        shell: pwsh
-        run: |
-          Start-Process -Wait -FilePath "dist\Ymer-Setup-$env:VERSION.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
-          $app = "$env:LOCALAPPDATA\Programs\Ymer"
-          foreach ($f in "compose.yaml", "ymerctl.ps1", "ymer.env", "unins000.exe") {
-            if (-not (Test-Path "$app\$f")) { throw "missing $f after install" }
-          }
-          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Ymer\Start Ymer.lnk")) { throw "no Start menu shortcut" }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ env.IS_RELEASE == 'true' && 'unsigned-windows' || 'dist-windows' }}
-          path: dist/
-          retention-days: 7
-
-  desktop:
-    name: Desktop client (${{ matrix.name }})
-    needs: version
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux
-            os: ubuntu-22.04
-            args: ""
-          - name: Windows
-            os: windows-2022
-            args: ""
-          - name: macOS
-            os: macos-15
-            args: --target universal-apple-darwin
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "22"
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable ref, explicit toolchain
-        with:
-          toolchain: '1.100.1'
-          targets: ${{ matrix.name == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: desktop/src-tauri
-      - name: Linux build dependencies
-        if: matrix.name == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Build
-        working-directory: desktop
-        shell: bash
-        env:
-          # No Apple certificate: sign ad hoc, or Apple Silicon Macs call the
-          # downloaded app "damaged". Ignored on Linux and Windows.
-          APPLE_SIGNING_IDENTITY: "-"
-        run: |
-          npm ci
-          npm run icons
-          npx tauri build --ci ${{ matrix.args }}
-      - name: Collect the installers
-        shell: bash
-        env:
-          MATRIX_OS: ${{ matrix.name }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          if [[ "$MATRIX_OS" == Linux ]]; then
-            # linuxdeploy tools also end in .AppImage; only collect Tauri's versioned outputs.
-            for format in appimage deb rpm; do
-              extension="$format"
-              if [[ "$format" == appimage ]]; then extension=AppImage; fi
-              pattern="Ymer Desktop_${VERSION}_*.$extension"
-              if [[ "$format" == rpm ]]; then pattern="Ymer Desktop-${VERSION}-*.rpm"; fi
-              mapfile -d '' -t installers < <(
-                find desktop/src-tauri/target -type f -path "*/release/bundle/$format/*" \
-                  -name "$pattern" -print0
-              )
-              if [[ "${#installers[@]}" -ne 1 ]]; then
-                echo "::error::Expected one Ymer Linux $extension installer; found ${#installers[@]}."
-                exit 1
-              fi
-              filename="$(basename "${installers[0]}")"
-              filename="Ymer-Desktop-${filename#Ymer Desktop[ _-]}"
-              cp "${installers[0]}" "dist/$filename"
-              if [[ "$format" == deb && "$VERSION" == *-* ]]; then
-                # Tauri writes the version as it is, and dpkg sorts 1.0.0-rc.3 after
-                # 1.0.0: the final release would look like a downgrade. Debian's form
-                # is 1.0.0~rc.3 (the .rpm and the server .deb already use it).
-                unpacked="$(mktemp -d)"
-                dpkg-deb --raw-extract "dist/$filename" "$unpacked"
-                chmod 755 "$unpacked"  # mktemp makes it 700, and it becomes the package's "./"
-                sed -i "s/^Version: .*/Version: ${VERSION/-/\~}/" "$unpacked/DEBIAN/control"
-                dpkg-deb --root-owner-group --build "$unpacked" "dist/$filename" >/dev/null
-                rm -rf "$unpacked"
-                dpkg --compare-versions "$(dpkg-deb --field "dist/$filename" Version)" lt "${VERSION%%-*}"
-              fi
-            done
-          else
-            find desktop/src-tauri/target -path '*/release/bundle/*' -type f \
-              \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.dmg' \) \
-              -exec cp {} dist/ \;
-            # Keep desktop package names stable on the other platforms.
-            for f in dist/*; do mv "$f" "dist/Ymer-Desktop-${f#*_}"; done
-          fi
-          ls -l dist
-      # Each installer must really install and open its window, on a machine that
-      # has only what the installer itself brings or asks for.
-      - name: Install and start the Linux packages
-        if: matrix.name == 'Linux'
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          DEBIAN_IMAGE: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
-          FEDORA_IMAGE: fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
-        run: |
-          set -euo pipefail
-          packaging/desktop-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.deb" "$DEBIAN_IMAGE"
-          packaging/desktop-smoke.sh "dist/Ymer-Desktop-${VERSION}_amd64.AppImage" "$DEBIAN_IMAGE"
-          rpm=(dist/Ymer-Desktop-*.rpm)
-          packaging/desktop-smoke.sh "${rpm[0]}" "$FEDORA_IMAGE"
-      - name: Install and start the Windows packages
-        if: matrix.name == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          function Test-App([string]$label, [string[]]$roots) {
-            $exe = $roots | ForEach-Object { Join-Path $_ 'Ymer Desktop\ymer-desktop.exe' } |
-              Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-            if (-not $exe) { throw "${label}: ymer-desktop.exe was not installed under $($roots -join ', ')" }
-            $app = Start-Process -FilePath $exe -PassThru
-            Start-Sleep -Seconds 20
-            if ($app.HasExited) { throw "${label}: the app exited during start-up with code $($app.ExitCode)" }
-            $app.Refresh()
-            if (-not $app.MainWindowTitle) { throw "${label}: the app is running but opened no window" }
-            Write-Output "${label}: running from $exe (window title: '$($app.MainWindowTitle)')"
-            Stop-Process -Id $app.Id -Force
-            Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          }
-          function Assert-Absent([string]$when) {
-            $left = @($env:LOCALAPPDATA, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'Ymer Desktop\ymer-desktop.exe' } |
-              Where-Object { Test-Path -LiteralPath $_ }
-            if ($left) { throw "${when}: ymer-desktop.exe is still present at $($left -join ', ')" }
-          }
-          $setup = @(Get-ChildItem dist -Filter '*-setup.exe')
-          $msi = @(Get-ChildItem dist -Filter '*.msi')
-          if ($setup.Count -ne 1 -or $msi.Count -ne 1) { throw 'Expected one setup EXE and one MSI.' }
-
-          # The MSI goes first and is removed again before the setup EXE runs: each installer
-          # reuses the folder the other one left in the registry, so they are tried one at a time.
-          Assert-Absent 'Before the MSI'
-          $log = Join-Path $env:RUNNER_TEMP 'msi.log'
-          $run = Start-Process -FilePath msiexec.exe -ArgumentList '/i', "`"$($msi[0].FullName)`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
-          if ($run.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "The MSI exited with code $($run.ExitCode)." }
-          Test-App 'msi' @($env:ProgramFiles)
-          $run = Start-Process -FilePath msiexec.exe -ArgumentList '/x', "`"$($msi[0].FullName)`"", '/qn', '/norestart' -Wait -PassThru
-          if ($run.ExitCode -ne 0) { throw "Removing the MSI exited with code $($run.ExitCode)." }
-          Assert-Absent 'After removing the MSI'
-
-          $run = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S' -Wait -PassThru
-          if ($run.ExitCode -ne 0) { throw "The setup EXE exited with code $($run.ExitCode)." }
-          Test-App 'setup.exe' @($env:LOCALAPPDATA, $env:ProgramFiles)
-          $uninstall = @($env:LOCALAPPDATA, $env:ProgramFiles) | ForEach-Object { Join-Path $_ 'Ymer Desktop\uninstall.exe' } |
-            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $uninstall) { throw 'The setup EXE installed no uninstaller.' }
-      - name: Open the macOS disk image and start the app
-        if: matrix.name == 'macOS'
-        run: |
-          set -euo pipefail
-          dmg=(dist/*.dmg)
-          [[ "${#dmg[@]}" -eq 1 ]]
-          mount="$RUNNER_TEMP/ymer-dmg"
-          hdiutil attach "${dmg[0]}" -nobrowse -readonly -mountpoint "$mount"
-          trap 'hdiutil detach "$mount" -force >/dev/null 2>&1 || true' EXIT
-          app=("$mount"/*.app)
-          [[ -d "${app[0]}" ]] || { echo "::error::The disk image holds no app."; exit 1; }
-          cp -R "${app[0]}" "$RUNNER_TEMP/Ymer.app"
-          binary="$RUNNER_TEMP/Ymer.app/Contents/MacOS/ymer-desktop"
-          archs="$(lipo -archs "$binary")"
-          echo "architectures: $archs"
-          [[ "$archs" == *x86_64* && "$archs" == *arm64* ]] || { echo "::error::The app is not universal."; exit 1; }
-          # Apple Silicon refuses code without at least an ad-hoc signature.
-          codesign --verify --deep --strict "$RUNNER_TEMP/Ymer.app"
-          codesign -dv "$RUNNER_TEMP/Ymer.app" 2>&1 | grep -E 'Signature|Identifier|TeamIdentifier' || true
-          "$binary" > "$RUNNER_TEMP/app.log" 2>&1 &
-          pid=$!
-          sleep 20
-          if ! kill -0 "$pid" 2>/dev/null; then
-            cat "$RUNNER_TEMP/app.log"
-            echo "::error::The app exited during start-up."
-            exit 1
-          fi
-          echo "The app is running."
-          kill "$pid" || true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ env.IS_RELEASE == 'true' && matrix.name == 'Windows' && 'unsigned-desktop-Windows' || format('dist-desktop-{0}', matrix.name) }}
-          path: dist/
-          retention-days: 7
-
-  android:
-    name: Android app
-    needs: version
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
-    runs-on: ubuntu-24.04
-    outputs:
-      signing: ${{ steps.key.outputs.signing }}
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "22"
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: "17"
-      # Caches Gradle and its downloaded plugins between runs.
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable ref, explicit toolchain
-        with:
-          toolchain: '1.100.1'
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: desktop/src-tauri
-      - name: Relay tests
-        working-directory: desktop/src-tauri
-        run: cargo test -p ymer-relay --locked
-      - name: Signing key
-        id: key
-        working-directory: desktop/src-tauri/gen/android
-        env:
-          REQUIRE_SIGNED: ${{ vars.YMER_REQUIRE_SIGNED_RELEASE }}
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          INTERNAL_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
-          INTERNAL_KEYSTORE: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEYSTORE_BASE64 || '' }}
-          INTERNAL_CERT_SHA256: ${{ vars.YMER_INTERNAL_ANDROID_CERT_SHA256 }}
-          INTERNAL_ALIAS: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEY_ALIAS || '' }}
-          INTERNAL_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal && secrets.YMER_INTERNAL_ANDROID_KEY_PASSWORD || '' }}
-        run: |
-          set -euo pipefail
-          umask 077
-          if [ "$INTERNAL_BUILD" = true ]; then
-            if [ -z "$INTERNAL_KEYSTORE" ] || [ -z "$INTERNAL_ALIAS" ] || [ -z "$INTERNAL_PASSWORD" ]; then
-              echo "::error::Internal Android signing secrets are missing. See docs/engineering/internal-builds.md."
-              exit 1
-            fi
-            printf '%s' "$INTERNAL_KEYSTORE" | base64 -d > "$RUNNER_TEMP/upload.jks"
-            alias="$INTERNAL_ALIAS"; pass="$INTERNAL_PASSWORD"
-            keytool -list -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" -storepass:env INTERNAL_PASSWORD >/dev/null
-            echo "::notice::Android is using the dedicated internal signing key."
-            echo "signing=internal" >> "$GITHUB_OUTPUT"
-          elif [ "$IS_RELEASE" = true ] && [ -n "$ANDROID_KEYSTORE_BASE64$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" ]; then
-            if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-              echo "::error::Android release signing is half configured: set all of ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD, or none."
-              exit 1
-            fi
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
-            alias="$ANDROID_KEY_ALIAS"; pass="$ANDROID_KEY_PASSWORD"
-            keytool -list -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" -storepass:env ANDROID_KEY_PASSWORD >/dev/null
-            echo "signing=release" >> "$GITHUB_OUTPUT"
-          else
-            if [ "$IS_RELEASE" = true ]; then
-              if [ "$REQUIRE_SIGNED" = true ]; then
-                echo "::error::YMER_REQUIRE_SIGNED_RELEASE is true, but ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD are not set."
-                exit 1
-              fi
-              echo "::warning::No Android release key is configured: this release's Android packages are signed with a one-off test key. They install, but a later version will not update them in place. See DEVELOPMENT.md, 'Signing and stores'."
-            else
-              echo "::notice::Non-release Android build: using an ephemeral test signing key."
-            fi
-            echo "signing=test" >> "$GITHUB_OUTPUT"
-            alias=ymer-test; pass="$(openssl rand -hex 16)"
-            keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
-              -keyalg RSA -keysize 2048 -validity 10000 -storepass "$pass" -keypass "$pass" \
-              -dname "CN=Ymer test build"
-          fi
-          printf 'storeFile=%s\nkeyAlias=%s\npassword=%s\n' "$RUNNER_TEMP/upload.jks" "$alias" "$pass" > keystore.properties
-          # Record the expected public certificate digest, not credentials.
-          export YMER_SIGNING_PASSWORD="$pass"
-          keytool -exportcert -keystore "$RUNNER_TEMP/upload.jks" -alias "$alias" \
-            -storepass:env YMER_SIGNING_PASSWORD | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/android-cert.sha256"
-          unset YMER_SIGNING_PASSWORD
-          if [[ "$INTERNAL_BUILD" == true && "$(cat "$RUNNER_TEMP/android-cert.sha256")" != "$INTERNAL_CERT_SHA256" ]]; then
-            echo "::error::Internal key does not match the pinned public certificate. See docs/engineering/internal-builds.md."
-            exit 1
-          fi
-      - name: Build
-        working-directory: desktop
-        run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          npm ci
-          npm run icons
-          # Gradle asks Google's mirror of Maven Central first (gen/android/build.gradle.kts
-          # and buildSrc), because Maven Central answers 429 (rate limited) to CI runners.
-          # Rust is already built after the first try, so trying again is cheap.
-          build() { npx tauri android build --ci --apk --aab --target aarch64 --target armv7 --target x86_64; }
-          for attempt in 1 2 3; do
-            if build; then break; fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::The Android build failed three times."
-              exit 1
-            fi
-            delay=$((attempt * 90))
-            echo "::warning::Android build failed (attempt $attempt of 3), retrying in $delay s"
-            sleep "$delay"
-          done
-      - name: Install checksum-verified bundletool
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
-            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
-            -o "$RUNNER_TEMP/bundletool.jar"
-          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
-      - name: Check and collect the packages
-        env:
-          INTERNAL_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
-        run: |
-          set -euo pipefail
-          out=desktop/src-tauri/gen/android/app/build/outputs
-          mapfile -d '' -t apks < <(find "$out/apk" -type f -name '*-release.apk' -print0)
-          mapfile -d '' -t aabs < <(find "$out/bundle" -type f -name '*-release.aab' -print0)
-          if [[ "${#apks[@]}" -ne 1 || "${#aabs[@]}" -ne 1 ]]; then
-            echo "::error::Expected exactly one universal release APK and one AAB."
-            exit 1
-          fi
-          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
-          code=$(python3 scripts/version.py android-code)
-          extra=()
-          if [[ "$INTERNAL_BUILD" == true ]]; then extra+=(--signer-output dist/android-signer.sha256); fi
-          python3 scripts/verify_android_packages.py \
-            --apk "${apks[0]}" --aab "${aabs[0]}" --build-tools "$tools" \
-            --bundletool "$RUNNER_TEMP/bundletool.jar" \
-            --expected-cert-file "$RUNNER_TEMP/android-cert.sha256" \
-            --version "$VERSION" --version-code "$code" --output-dir dist "${extra[@]}"
-          ls -l dist
-      - name: Recheck privacy before uploading internally signed Android packages
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.internal }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]] ||
-            { echo "::error::Refusing to upload internally signed Android packages to a non-private repository."; exit 1; }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist-android
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Remove temporary signing material
-        if: always()
-        run: rm -f "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/android-cert.sha256" "$RUNNER_TEMP/apk-signers.txt" "$RUNNER_TEMP/aab-verification.txt" desktop/src-tauri/gen/android/keystore.properties
-
-  android-smoke:
-    name: Android app starts (emulator)
-    needs: [version, android]
-    # Set the repository variable YMER_SKIP_ANDROID_EMULATOR to true if the hosted
-    # runners cannot run an emulator; the release then goes ahead without this check.
-    if: >-
-      !cancelled() && needs.version.result == 'success' && needs.android.result == 'success'
-      && vars.YMER_SKIP_ANDROID_EMULATOR != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: dist-android
-          path: dist
-      - name: Let the emulator use hardware acceleration
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
-            sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Install the APK on an emulator and start it
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          disable-animations: true
-          script: bash packaging/android-smoke.sh "dist/Ymer-Android-${VERSION}.apk" android-first-launch.png
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: android-first-launch
-          path: |
-            android-first-launch.png
-            android-first-launch.xml
-          if-no-files-found: ignore
-          retention-days: 7
-
-  ios:
-    name: iOS app
-    needs: version
-    if: >-
-      !cancelled() && needs.version.result == 'success'
-      && (inputs.ios || vars.YMER_IOS_BUILD == 'true')
-    runs-on: macos-15
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "22"
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable ref, explicit toolchain
-        with:
-          toolchain: '1.100.1'
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: desktop/src-tauri
-      - name: Generate the Xcode project
-        working-directory: desktop
-        run: |
-          npm ci
-          npx tauri ios init --ci
-          npm run icons
-      - name: Build
-        working-directory: desktop
-        env:
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
-        run: |
-          mkdir -p ../dist
-          if [ -n "$APPLE_API_KEY" ]; then
-            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
-            printf '%s' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH"
-            npx tauri ios build --ci --target aarch64 --export-method app-store-connect
-          else
-            echo "::warning::No Apple signing secrets: the iOS app is unsigned (Simulator, or sideloading after re-signing)."
-            # Missing secrets arrive as empty strings, which Tauri reads as incomplete credentials.
-            unset APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8 APPLE_API_KEY_PATH APPLE_DEVELOPMENT_TEAM
-            npx tauri ios build --ci --target aarch64 --no-sign
-          fi
-          ipa=$(find src-tauri/gen/apple/build -name '*.ipa' | head -n1)
-          cp "$ipa" "../dist/Ymer-iOS-$VERSION.ipa"
-          npx tauri ios build --ci --target aarch64-sim --no-sign
-          app=$(find src-tauri/gen/apple/build -maxdepth 3 -path '*arm64-sim*' -name '*.app' | head -n1)
-          (cd "$(dirname "$app")" && zip -qry "$GITHUB_WORKSPACE/dist/Ymer-iOS-Simulator-$VERSION.zip" "$(basename "$app")")
-          ls -l ../dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist-ios
-          path: dist/
-          retention-days: 7
-
-  evidence-contract:
-    name: Release evidence contract
-    needs: version
-    if: ${{ !cancelled() && needs.version.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - name: Evidence regression tests
-        run: python3 -m unittest discover -s scripts/tests -p test_release_evidence.py
-
-  windows-sign:
-    name: Windows installers (Authenticode when configured)
-    needs: [version, supply-chain, windows-setup, desktop]
-    if: >-
-      ${{ !cancelled() && needs.version.result == 'success'
-      && needs.version.outputs.release_tag != '' && needs.supply-chain.result == 'success'
-      && needs.windows-setup.result == 'success' && needs.desktop.result == 'success' }}
-    runs-on: windows-2025
-    timeout-minutes: 20
-    environment: windows-release-signing
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      signed: ${{ steps.config.outputs.sign }}
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      SIGN_ENDPOINT: ${{ vars.YMER_WINDOWS_SIGNING_ENDPOINT }}
-      SIGN_ACCOUNT: ${{ vars.YMER_WINDOWS_SIGNING_ACCOUNT }}
-      SIGN_PROFILE: ${{ vars.YMER_WINDOWS_SIGNING_PROFILE }}
-      SIGN_SUBJECT: ${{ vars.YMER_WINDOWS_PUBLISHER_SUBJECT }}
-      REQUIRE_SIGNED: ${{ vars.YMER_REQUIRE_SIGNED_RELEASE }}
-    steps:
-      # The signing variables live in the windows-release-signing environment. With all
-      # seven set the installers are signed and verified; with none set they are passed
-      # on unsigned (unless YMER_REQUIRE_SIGNED_RELEASE is true); a partial set fails.
-      - name: Check the signing configuration
-        id: config
-        shell: pwsh
-        run: |
-          $names = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
-            'SIGN_ENDPOINT', 'SIGN_ACCOUNT', 'SIGN_PROFILE', 'SIGN_SUBJECT')
-          $missing = @($names | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
-          if ($missing.Count -eq $names.Count) {
-            if ($env:REQUIRE_SIGNED -eq 'true') {
-              throw 'YMER_REQUIRE_SIGNED_RELEASE is true, but Windows signing is not configured. See docs/engineering/windows-signing.md.'
-            }
-            Write-Output '::warning::Windows signing is not configured: this release ships unsigned Windows installers (SmartScreen warns on first launch). See docs/engineering/windows-signing.md.'
-            "sign=false" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          if ($missing.Count) {
-            throw "Windows signing is half configured. Missing: $($missing -join ', '). See docs/engineering/windows-signing.md."
-          }
-          if ($env:SIGN_ENDPOINT -notmatch '^https://[a-z0-9]+\.codesigning\.azure\.net/?$') {
-            throw 'Expected a regional Microsoft Artifact Signing HTTPS endpoint.'
-          }
-          "sign=true" >> $env:GITHUB_OUTPUT
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: unsigned-windows
-          path: to-sign/setup
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: unsigned-desktop-Windows
-          path: to-sign/desktop
-      - name: Check expected installer inputs
-        shell: pwsh
-        run: |
-          $setup = @(Get-ChildItem -LiteralPath 'to-sign/setup' -File -Force)
-          $desktop = @(Get-ChildItem -LiteralPath 'to-sign/desktop' -File -Force)
-          if ($setup.Count -ne 1 -or $setup[0].Name -cne "Ymer-Setup-$env:VERSION.exe") {
-            throw 'Expected exactly the versioned Windows server installer.'
-          }
-          if ($desktop.Count -ne 2 -or
-              @($desktop | Where-Object Name -like "Ymer-Desktop-${env:VERSION}_*-setup.exe").Count -ne 1 -or
-              @($desktop | Where-Object Name -like "Ymer-Desktop-${env:VERSION}_*.msi").Count -ne 1) {
-            throw 'Expected exactly the versioned desktop setup EXE and MSI.'
-          }
-          if (@(Get-ChildItem -LiteralPath 'to-sign/setup', 'to-sign/desktop' -Directory -Force).Count) {
-            throw 'Unexpected directories in Windows packages.'
-          }
-      - name: Authenticate to Microsoft Artifact Signing
-        if: steps.config.outputs.sign == 'true'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign and timestamp Windows installers
-        if: steps.config.outputs.sign == 'true'
-        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
-        with:
-          endpoint: ${{ vars.YMER_WINDOWS_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.YMER_WINDOWS_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.YMER_WINDOWS_SIGNING_PROFILE }}
-          files-folder: ${{ github.workspace }}/to-sign
-          files-folder-filter: exe,msi
-          files-folder-recurse: true
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-          exclude-environment-credential: true
-          exclude-azure-cli-credential: false
-      - name: Verify Windows trust, publisher and timestamp
-        if: steps.config.outputs.sign == 'true'
-        shell: pwsh
-        run: |
-          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-          $tool = Get-ChildItem -LiteralPath $sdk -Directory |
-            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' -and (Test-Path -LiteralPath "$($_.FullName)\x64\signtool.exe") } |
-            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-          if (-not $tool) { throw 'SignTool was not found in the Windows SDK.' }
-          $signTool = "$($tool.FullName)\x64\signtool.exe"
-          $files = @(Get-ChildItem -LiteralPath 'to-sign/setup', 'to-sign/desktop' -File -Force)
-          if ($files.Count -ne 3) { throw 'Windows signing inputs changed unexpectedly.' }
-          foreach ($file in $files) {
-            & $signTool verify /pa /all /tw /v $file.FullName
-            if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed for $($file.Name)." }
-            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
-            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate -or
-                $signature.SignerCertificate.Subject -cne $env:SIGN_SUBJECT) {
-              throw "Invalid signature, absent timestamp, or unexpected publisher for $($file.Name)."
-            }
-          }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist-windows
-          path: to-sign/setup/
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist-desktop-Windows
-          path: to-sign/desktop/
-          if-no-files-found: error
-          retention-days: 7
-
-  evidence:
-    name: Assemble release evidence
-    if: >-
-      !cancelled() && needs.version.result == 'success' && needs.test.result == 'success'
-      && needs.build.result == 'success' && needs.server-packages.result == 'success'
-      && needs.images.result == 'success' && needs.smoke.result == 'success'
-      && needs.windows-setup.result == 'success'
-      && needs.desktop.result == 'success'
-      && needs.android.result == 'success'
-      && (needs.android-smoke.result == 'success' || needs.android-smoke.result == 'skipped')
-      && (needs.windows-sign.result == 'success'
-      || (needs.version.outputs.release_tag == '' && needs.windows-sign.result == 'skipped'))
-      && (needs.supply-chain.result == 'success'
-      || (needs.version.outputs.release_tag == '' && needs.supply-chain.result == 'skipped'))
-      && (needs.ios.result == 'success' || needs.ios.result == 'skipped') && needs.evidence-contract.result == 'success'
-    needs: [version, supply-chain, test, build, server-packages, images, smoke, windows-setup, desktop, windows-sign, android, android-smoke, ios, evidence-contract]
-
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
-      RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - name: Evidence regression tests
-        run: python3 -m unittest discover -s scripts/tests -p test_release_evidence.py
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: dist-*
-          path: incoming
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: env.IS_RELEASE == 'true'
-        with:
-          pattern: image-evidence-*
-          path: incoming
-      - name: Install checksum-verified Syft
-        run: bash scripts/security/install-syft.sh
-      - name: Generate and verify release manifest, SBOMs and checksums
-        run: |
-          python3 scripts/security/release_evidence.py collect \
-            --input incoming --output evidence --syft "$RUNNER_TEMP/syft-bin/syft"
-          python3 scripts/security/release_evidence.py verify --output evidence --current-run
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-evidence
-          path: evidence/
-          if-no-files-found: error
-          retention-days: 7
-
-  attest:
-    name: Sign release evidence
-    needs: [version, evidence]
-    # Override the implicit success() check: optional iOS can be skipped upstream.
-    if: >-
-      ${{ !cancelled() && needs.version.result == 'success'
-      && needs.evidence.result == 'success' && needs.version.outputs.release_tag != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-evidence
-          path: evidence
-      - name: Verify subject bytes and signing identity
-        env:
-          SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
-          RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
-        run: |
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
-          cd evidence/dist
-          sha256sum --strict --check SHA256SUMS
-          python3 - <<'PY'
-          import json, os, re
-          from pathlib import Path
-          manifest = json.loads(Path("release-manifest.json").read_text())
-          assert manifest["source_sha"] == os.environ["GITHUB_SHA"]
-          assert manifest["release_tag"] == os.environ["RELEASE_TAG"]
-          assert manifest["run_id"] == os.environ["GITHUB_RUN_ID"]
-          attempt = manifest["run_attempt"]
-          assert isinstance(attempt, str) and attempt.isascii() and attempt.isdecimal()
-          assert 1 <= int(attempt) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
-          files = {p.name for p in Path(".").iterdir() if p.is_file()}
-          expected = {p["name"] for p in manifest["artifacts"]}
-          assert files == expected | {"release-manifest.json", "SHA256SUMS"}
-          data = json.loads(Path("image-digests.json").read_text())
-          assert data["status"] == "published"
-          assert set(data["images"]) == {"api", "collab", "web"}
-          prefix = "ghcr.io/" + os.environ["GITHUB_REPOSITORY_OWNER"].lower() + "/ymer-"
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              for component, image in sorted(data["images"].items()):
-                  assert image["name"] == prefix + component
-                  assert image["source_sha"] == os.environ["GITHUB_SHA"]
-                  assert image["run_id"] == manifest["run_id"]
-                  assert image["run_attempt"] == manifest["run_attempt"]
-                  assert image["version"] == manifest["version"]
-                  assert re.fullmatch(r"sha256:[0-9a-f]{64}", image["digest"])
-                  print(f"{component}_name={image['name']}", file=out)
-                  print(f"{component}_digest={image['digest']}", file=out)
-                  assert set(image["platforms"]) == {"amd64", "arm64"}
-                  for arch, platform in sorted(image["platforms"].items()):
-                      assert re.fullmatch(r"sha256:[0-9a-f]{64}", platform["digest"])
-                      assert platform["sbom"] == f"image-{component}-{arch}.spdx.json"
-                      print(f"{component}_{arch}_digest={platform['digest']}", file=out)
-          PY
-        id: subjects
-      - name: Attest every release asset
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: evidence/dist/*
-      - name: Attest source dependency SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: evidence/dist/ymer-*-source.tar.gz
-          sbom-path: evidence/dist/source.spdx.json
-      - name: Attest api OCI index provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.api_name }}
-          subject-digest: ${{ steps.subjects.outputs.api_digest }}
-      - name: Attest api amd64 SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.api_name }}
-          subject-digest: ${{ steps.subjects.outputs.api_amd64_digest }}
-          sbom-path: evidence/dist/image-api-amd64.spdx.json
-      - name: Attest api arm64 SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.api_name }}
-          subject-digest: ${{ steps.subjects.outputs.api_arm64_digest }}
-          sbom-path: evidence/dist/image-api-arm64.spdx.json
-      - name: Attest collab OCI index provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.collab_name }}
-          subject-digest: ${{ steps.subjects.outputs.collab_digest }}
-      - name: Attest collab amd64 SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.collab_name }}
-          subject-digest: ${{ steps.subjects.outputs.collab_amd64_digest }}
-          sbom-path: evidence/dist/image-collab-amd64.spdx.json
-      - name: Attest collab arm64 SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.collab_name }}
-          subject-digest: ${{ steps.subjects.outputs.collab_arm64_digest }}
-          sbom-path: evidence/dist/image-collab-arm64.spdx.json
-      - name: Attest web OCI index provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.web_name }}
-          subject-digest: ${{ steps.subjects.outputs.web_digest }}
-      - name: Attest web amd64 SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.web_name }}
-          subject-digest: ${{ steps.subjects.outputs.web_amd64_digest }}
-          sbom-path: evidence/dist/image-web-amd64.spdx.json
-      - name: Attest web arm64 SBOM
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ steps.subjects.outputs.web_name }}
-          subject-digest: ${{ steps.subjects.outputs.web_arm64_digest }}
-          sbom-path: evidence/dist/image-web-arm64.spdx.json
-
-  promote:
-    name: Promote signed images
-    needs: [version, evidence, attest]
-    if: >-
-      ${{ !cancelled() && needs.version.result == 'success'
-      && needs.evidence.result == 'success' && needs.attest.result == 'success'
-      && needs.version.outputs.release_tag != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    concurrency:
-      group: release-image-promotion
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
-      RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
-      PRERELEASE: ${{ needs.version.outputs.prerelease }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-evidence
-          path: evidence
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - name: Verify evidence and promote recorded indexes
-        run: python3 scripts/security/release_evidence.py promote --output evidence
-
-  release:
-    name: Draft GitHub release
-    needs: [version, evidence, attest, promote, android, windows-sign]
-    if: >-
-      ${{ !cancelled() && needs.version.result == 'success'
-      && needs.evidence.result == 'success' && needs.attest.result == 'success'
-      && needs.promote.result == 'success' && needs.version.outputs.release_tag != '' }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
-      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
-      GH_TOKEN: ${{ github.token }}
-      ANDROID_SIGNING: ${{ needs.android.outputs.signing }}
-      WINDOWS_SIGNED: ${{ needs.windows-sign.outputs.signed }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.version.outputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-evidence
-          path: evidence
-      - name: Verify release assets and existing tag
-        run: |
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
-          python3 scripts/security/release_evidence.py verify --output evidence --current-run --allow-earlier-attempt
-          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
-          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SOURCE_SHA"
-      - name: Release notes from CHANGELOG.md
-        run: |
-          awk -v v="$VERSION" '
-            /^## \[/ { if (on) exit; on = index($0, "[" v "]") > 0; next }
-            on { print }
-          ' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md || echo "CHANGELOG.md has no notes for $VERSION; GitHub will generate them."
-      - name: Say how the installers are signed
-        run: |
-          {
-            if [ "$WINDOWS_SIGNED" != true ]; then
-              echo "- **Windows:** the installers are not code-signed. Windows SmartScreen warns on first launch: choose **More info**, then **Run anyway**."
-            fi
-            if [ "$ANDROID_SIGNING" != release ]; then
-              echo "- **Android:** the packages use a one-off test key. They cannot update an installation signed by another key; back up or sync its data before replacing it. The \`.aab\` is not for Google Play."
-            fi
-            echo "- **macOS:** the desktop client is not notarized. Right-click the app and choose **Open** the first time."
-            echo "- Check any download with \`sha256sum --check SHA256SUMS\` and \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
-          } > signing.md
-          cat signing.md
-      - name: Create the draft release, or add the files to an existing one
-        env:
-          PRERELEASE: ${{ needs.version.outputs.prerelease }}
-        run: |
-          set -euo pipefail
-          # Only drafts can be retried. API/auth/network errors never fall through
-          # into creation, and a published release must never have its assets replaced.
-          release_state="$(python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG")"
-          if [[ "$release_state" == draft ]]; then
-            gh release view "$RELEASE_TAG" --json body --jq .body > existing-notes.md
-            python3 - <<'PYNOTES'
-          from pathlib import Path
-          start, end = "<!-- ymer-installing -->", "<!-- /ymer-installing -->"
-          body = Path("existing-notes.md").read_text()
-          if start in body and end in body:
-              before, rest = body.split(start, 1)
-              body = before + rest.split(end, 1)[1]
-          signing = Path("signing.md").read_text()
-          Path("body.md").write_text(body.rstrip() + "\n\n" + start + "\n## Installing\n\n" + signing + end + "\n")
-          PYNOTES
-            # Recheck immediately before each mutating operation.
-            python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
-            gh release edit "$RELEASE_TAG" --notes-file body.md
-            python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
-            gh release upload "$RELEASE_TAG" evidence/dist/* --clobber
-          else
-            args=(--draft --verify-tag --title "Ymer $VERSION")
-            if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
-            if grep -q '[^[:space:]]' notes.md; then
-              { cat notes.md; printf '\n## Installing\n\n'; cat signing.md; } > body.md
-              args+=(--notes-file body.md)
-            else
-              args+=(--generate-notes --notes "$(printf '## Installing\n\n'; cat signing.md)")
-            fi
-            gh release create "$RELEASE_TAG" evidence/dist/* "${args[@]}"
-          fi
-          # Do not report success on a partial or wrong-sized upload. Evidence
-          # verification already requires every Windows, Linux and Android format.
-          gh release view "$RELEASE_TAG" --json assets,isDraft,url > uploaded.json
-          python3 - <<'PYASSETS'
-          import json, os
-          from pathlib import Path
-          release = json.loads(Path("uploaded.json").read_text())
-          assets = release["assets"]
-          expected = {p.name: p.stat().st_size for p in Path("evidence/dist").iterdir()}
-          actual = {a["name"]: a["size"] for a in assets}
-          assert release["isDraft"], "Release was published while assets were being uploaded"
-          assert len(assets) == len(actual) and actual == expected, "Incomplete or wrong-sized release upload"
-          assert all(size > 0 for size in actual.values()), "Empty release asset"
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write(f"## Complete draft release\n\n{release['url']}\n\n")
-              summary.write("Windows: setup EXE and MSI. Linux: DEB, RPM and AppImage. Android: APK and AAB.\n\n")
-              summary.write(f"All {len(actual)} asset names and sizes verified. Review the draft before publishing.\n")
-          print(f"Complete draft release: {release['url']} ({len(actual)} verified assets)")
-          PYASSETS
-
-  publish-internal:
-    name: Publish internal test build
-    needs: [version, test, smoke, windows-setup, desktop, android, android-smoke]
-    if: >-
-      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.internal
-      && needs.version.result == 'success' && needs.test.result == 'success'
-      && needs.smoke.result == 'success' && needs.windows-setup.result == 'success'
-      && needs.desktop.result == 'success' && needs.android.result == 'success'
-      && (needs.android-smoke.result == 'success' || needs.android-smoke.result == 'skipped')
-      && needs.version.outputs.release_tag == '' }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: dist-*
-          path: packages
-      - name: Verify and publish the internal downloads
-        shell: bash
-        run: |
-          set -euo pipefail
-          export GH_REPO="$GITHUB_REPOSITORY"
-          [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]
-          default_branch="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
-          [[ "$GITHUB_REF" == "refs/heads/$default_branch" ]]
-          is_private() { [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" == private ]]; }
-          is_private ||
-            { echo "::error::Refusing to create an internal release outside a private repository."; exit 1; }
-          mkdir internal-assets
-          for file in \
-            "dist-android/Ymer-Android-$VERSION.apk" \
-            "dist-android/android-signer.sha256" \
-            "dist-windows/Ymer-Setup-$VERSION.exe" \
-            "dist-desktop-Windows/Ymer-Desktop-${VERSION}_x64-setup.exe" \
-            "dist-desktop-Linux/Ymer-Desktop-${VERSION}_amd64.deb" \
-            "dist-desktop-Linux/Ymer-Desktop-${VERSION}_amd64.AppImage"; do
-            test -s "packages/$file"
-            cp -- "packages/$file" internal-assets/
-          done
-          signer="$(cat internal-assets/android-signer.sha256)"
-          [[ "$signer" =~ ^[0-9a-f]{64}$ ]]
-          (cd internal-assets && sha256sum -- * > SHA256SUMS && sha256sum --check SHA256SUMS)
-
-          tag="internal-$VERSION-$GITHUB_RUN_ID"
-          gh release create "$tag" internal-assets/* --draft --prerelease --latest=false \
-            --target "$SOURCE_SHA" --title "Ymer $VERSION (internal)" \
-            --notes "Private testing only. Android is signed with the internal key (certificate SHA-256: $signer). Windows installers are unsigned; Linux downloads have SHA-256 checksums. Not the official signed Ymer release. Source: $SOURCE_SHA."
-          # Do not publish a partial upload. Compare exact sorted asset names.
-          expected="$(cd internal-assets && printf '%s\n' * | LC_ALL=C sort)"
-          gh release view "$tag" --json isDraft,assets \
-            --jq 'if .isDraft and all(.assets[]; .size > 0) then .assets[].name else error("Expected a complete draft") end' \
-            > uploaded.txt
-          [[ "$(LC_ALL=C sort uploaded.txt)" == "$expected" ]]
-          is_private ||
-            { echo "::error::Repository is no longer private; refusing to publish."; exit 1; }
-          gh release edit "$tag" --draft=false --prerelease --latest=false
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$SOURCE_SHA" ]]
-          gh release view "$tag" --json isDraft,isPrerelease,url \
-            --jq 'if (.isDraft | not) and .isPrerelease then .url else error("Expected a published prerelease") end'
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 9de1ead..0b5e655 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -4,8 +4,8 @@
+ #   git commit -am "Release 0.1.0-beta.1" && git tag v0.1.0-beta.1 && git push --follow-tags
+ #
+ # The tag must equal v<VERSION>. Pre-release versions (alpha, beta, rc) become
+-# GitHub pre-releases. Every release starts as a draft, so you can read the
+-# notes and try the files before publishing it.
++# GitHub pre-releases. Tagged pushes and manual publish mode stage a draft,
++# verify the uploaded bytes, and then publish. Explicit draft mode stops there.
+ #
+ # What a release contains:
+ #   - Docker images ghcr.io/<owner>/ymer-{api,collab,web}:<version> (amd64 + arm64)
+@@ -20,7 +20,7 @@
+ #
+ # Pull requests that touch packaging run every build (images are built but not
+ # pushed) plus a smoke test and unsigned release evidence.
+-# Manual draft mode on the default branch creates/reuses v<VERSION> on the exact
++# Manual publish or draft mode on the default branch creates/reuses v<VERSION> on the exact
+ # event commit and dispatches this workflow on that tag. Signing stays on tag refs.
+ # Manual build mode and PRs only produce Actions artifacts, never a release.
+ # Tagged releases must pass the reusable supply-chain workflow before staging images.
+@@ -78,20 +78,21 @@ on:
+   workflow_dispatch:
+     inputs:
+       mode:
+-        description: Create a complete draft release, or only build Actions artifacts
++        description: Publish a verified release, keep a draft, or only build Actions artifacts
+         required: true
+-        default: draft
++        default: publish
+         type: choice
+         options:
++          - publish
+           - draft
+           - build
+       tag:
+-        description: Draft mode only. Leave blank (recommended) to use v<VERSION>; otherwise exactly v<VERSION>, e.g. v1.0.0-rc.4 (no dot after the v)
++        description: Publish or draft mode only. Leave blank (recommended) to use v<VERSION>; otherwise exactly v<VERSION>, e.g. v1.0.0-rc.4 (no dot after the v)
+         required: false
+         default: ''
+         type: string
+       internal:
+-        description: Private-repository internal build instead of an official draft (requires internal signing secrets)
++        description: Private-repository internal build instead of an official release (requires internal signing secrets)
+         required: false
+         default: false
+         type: boolean
+@@ -116,7 +117,7 @@ env:
+ 
+ jobs:
+   prepare-release:
+-    name: Prepare manual draft release
++    name: Prepare manual release
+     if: github.event_name == 'workflow_dispatch' && inputs.mode != 'build' && !inputs.internal
+     runs-on: ubuntu-24.04
+     permissions:
+@@ -133,7 +134,7 @@ jobs:
+           set -euo pipefail
+           # This guard runs before any repository code sees a write token.
+           if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_REF" != refs/tags/v* ]]; then
+-            echo "::error::Create drafts from $DEFAULT_BRANCH (recommended) or the exact matching version tag. Use mode=build for a feature branch."
++            echo "::error::Create releases from $DEFAULT_BRANCH (recommended) or the exact matching version tag. Use mode=build for a feature branch."
+             exit 1
+           fi
+       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+@@ -162,19 +163,20 @@ jobs:
+           fi
+           # Markdown code spans are literal, not shell command substitutions.
+           # shellcheck disable=SC2016
+-          printf '## Draft release requested\n\nTag: `%s`\n\nSource: `%s`\n' "$tag" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
++          printf '## Release requested\n\nTag: `%s`\n\nSource: `%s`\n' "$tag" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+       - name: Start the complete release on the exact prepared tag
+         if: steps.prepare.outputs.build_here == 'false'
+         env:
+           GH_TOKEN: ${{ github.token }}
+           PREPARED_TAG: ${{ steps.prepare.outputs.release_tag }}
+           BUILD_IOS: ${{ inputs.ios }}
++          RELEASE_MODE: ${{ inputs.mode }}
+         run: |
+           set -euo pipefail
+           # GITHUB_TOKEN-created tag pushes do not trigger another workflow, but
+           # workflow_dispatch does. Tag-scoped environments and provenance stay intact.
+           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREPARED_TAG" \
+-            -f mode=draft -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
++            -f mode="$RELEASE_MODE" -f tag="$PREPARED_TAG" -f internal=false -f ios="$BUILD_IOS"
+           # shellcheck disable=SC2016
+           printf '\nThe full Windows, Linux and Android build runs in a separate workflow on `%s`. This launcher does not build installers. [Open Release runs](https://github.com/%s/actions/workflows/release.yml).\n' \
+             "$PREPARED_TAG" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+@@ -201,7 +203,7 @@ jobs:
+           REQUESTED_TAG: ${{ inputs.tag }}
+         run: |
+           if [[ -n "$REQUESTED_TAG" ]]; then
+-            echo "::error::Build-only mode does not take a tag (got '$REQUESTED_TAG'). To make a GitHub release, run again with mode=draft from the default branch and leave the tag blank: it then uses v plus the VERSION file, so bump VERSION first if that release is already published."
++            echo "::error::Build-only mode does not take a tag (got '$REQUESTED_TAG'). To make a GitHub release, run again with mode=publish from the default branch and leave the tag blank: it then uses v plus the VERSION file, so bump VERSION first if that release is already published."
+             exit 1
+           fi
+       - name: Validate internal mode
+@@ -236,7 +238,7 @@ jobs:
+               ok=false
+             fi
+             if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
+-              echo "::error::A release build must use its exact version-tag ref. Use mode=draft from the default branch to prepare and dispatch it."
++              echo "::error::A release build must use its exact version-tag ref. Use mode=publish from the default branch to prepare and dispatch it."
+               ok=false
+             fi
+             "$ok"
+@@ -266,7 +268,7 @@ jobs:
+           } >> "$GITHUB_OUTPUT"
+           if [ -z "$RELEASE_TAG" ]; then
+             # shellcheck disable=SC2016
+-            printf '## Build-only rehearsal\n\nNo GitHub release will be created. Downloads are Actions artifacts. Use manual mode `draft` from the default branch for a complete Windows, Linux and Android release.\n' >> "$GITHUB_STEP_SUMMARY"
++            printf '## Build-only rehearsal\n\nNo GitHub release will be created. Downloads are Actions artifacts. Use manual mode `publish` from the default branch for a complete Windows, Linux and Android release.\n' >> "$GITHUB_STEP_SUMMARY"
+           fi
+ 
+   supply-chain:
+@@ -1511,7 +1513,7 @@ jobs:
+           PYNOTES
+             # Recheck immediately before each mutating operation.
+             python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+-            gh release edit "$RELEASE_TAG" --notes-file body.md
++            gh release edit "$RELEASE_TAG" --notes-file body.md --prerelease="$PRERELEASE"
+             python3 scripts/security/release_evidence.py guard-release --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+             gh release upload "$RELEASE_TAG" evidence/dist/* --clobber
+           else
+@@ -1541,10 +1543,45 @@ jobs:
+           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+               summary.write(f"## Complete draft release\n\n{release['url']}\n\n")
+               summary.write("Windows: setup EXE and MSI. Linux: DEB, RPM and AppImage. Android: APK and AAB.\n\n")
+-              summary.write(f"All {len(actual)} asset names and sizes verified. Review the draft before publishing.\n")
++              summary.write(f"All {len(actual)} asset names and sizes verified. Publish mode verifies digests and publishes next; draft mode stops here.\n")
+           print(f"Complete draft release: {release['url']} ({len(actual)} verified assets)")
+           PYASSETS
+ 
++  publish:
++    name: Publish verified GitHub release
++    needs: [version, evidence, release]
++    if: >-
++      ${{ !cancelled() && needs.version.result == 'success'
++      && needs.evidence.result == 'success' && needs.release.result == 'success'
++      && needs.version.outputs.release_tag != ''
++      && ((github.event_name == 'push' && github.ref_type == 'tag')
++      || (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish' && !inputs.internal)) }}
++    runs-on: ubuntu-24.04
++    timeout-minutes: 15
++    permissions:
++      contents: write
++    env:
++      RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
++      SOURCE_SHA: ${{ needs.version.outputs.source_sha }}
++      VERSION: ${{ needs.version.outputs.version }}
++      PRERELEASE: ${{ needs.version.outputs.prerelease }}
++      GH_TOKEN: ${{ github.token }}
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
++        with:
++          ref: ${{ needs.version.outputs.source_sha }}
++          persist-credentials: false
++      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
++        with:
++          name: release-evidence
++          path: evidence
++      - name: Verify the draft bytes and publish
++        run: |
++          set -euo pipefail
++          python3 scripts/security/release_evidence.py verify --output evidence --current-run --allow-earlier-attempt
++          python3 scripts/security/publish_release.py --repo "$GITHUB_REPOSITORY" \
++            --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" --prerelease "$PRERELEASE" --dist evidence/dist
++
+   publish-internal:
+     name: Publish internal test build
+     needs: [version, test, smoke, windows-setup, desktop, android, android-smoke]
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 44defc4..a734737 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -8,6 +8,9 @@ before tagging. If the section is missing or empty, GitHub generates the notes.
+ 
+ ## [Unreleased]
+ 
++## [1.0.4] - 2026-12-12
++
++- **Automatic release publication:** version-tag pushes and the default manual publish mode now publish after every release check and uploaded asset digest matches the verified evidence. Use explicit draft mode for manual review or build mode for Actions-only artifacts.
+ - **Builds that survive failures:** a build whose worker stops responding, whose AI provider is down for a moment, or whose sandbox fails now waits and tries again by itself, a little longer each time, and picks up after the last finished task instead of starting over. The Build page shows when the next attempt starts, when the worker last reported in, and why a build ended. **Stop** asks first, then kills the running command within seconds; builds also have a time limit (`YMER_FACTORY_MAX_RUN_SECONDS`, 2 hours). A connector call that changes something outside Ymer is never sent twice; if a build stopped before hearing back, the page asks someone to check whether it happened. The database now refuses impossible status changes and edits to finished builds or their logs. Log lines are numbered, can be replayed in full after a reload, have keys and tokens masked, and are trimmed after 90 days. Docker sandboxes have process, disk and `/tmp` limits, can run on a separate Docker host, and `flask --app wsgi factory-sandbox-check` tests the boundary. Migration 0036. See [Durable builds](docs/engineering/durable-runs.md).
+ - **Get paid through the customer portal, with Stripe or Paddle:** workspace owners ask a portal customer for a payment from the factory's Customer section: once (a deposit, a milestone, a final invoice), or every month or year (hosting, maintenance). The customer sees it on their project page, gets an email, and pays on the provider's own checkout. Subscriptions can be managed in the provider's customer portal. A payment can hold back approving the brief (no work before the deposit) or delivery (the customer's download and every deploy). Stripe (your own account) and Paddle (merchant of record, which handles sales tax and VAT) sit behind one interface and can both be set up. `YMER_BILLING_PROVIDER` picks the default, and each workspace can pick another under **Customer portal → Payments**, which also shows money received, money outstanding and monthly subscription revenue. Webhooks are signature-checked and applied once, in any order. `YMER_BILLING_PROVIDER=fake` gives a test checkout with no keys for development, and `flask --app wsgi billing-check` shows what is set up. Migration 0035. See [Billing](docs/engineering/billing.md).
+ - **Independent review before every release:** after a build's checks pass, a **test evaluator** runs the tests in a fresh sandbox and judges whether they really test what was asked (deleted or weakened tests count against it), and an independent **reviewer** reads the change since the last release against the brief for bugs, security problems and claims the code does not back up. Each works in its own conversation with read-only tools; the build agent cannot review or approve its own work. A rejection blocks the release, and its findings become a fix task for the next build. The Checks panel shows each verdict, the model that gave it and its findings. Their tokens count in the workspace's monthly budget. `YMER_FACTORY_REVIEW_MODEL` picks another model to judge with, `YMER_FACTORY_RELEASE_SEPARATE_APPROVER=true` makes another editor approve a release than the one who started its builds, and `YMER_FACTORY_REVIEW=false` turns the review off. See [Parallel builds, review roles and scaling](docs/engineering/parallel-builds.md).
+diff --git a/DEVELOPMENT.md b/DEVELOPMENT.md
+index e84da35..524e231 100644
+--- a/DEVELOPMENT.md
++++ b/DEVELOPMENT.md
+@@ -1330,17 +1330,17 @@ Before a release, an administrator must protect `v*` tags from updates and delet
+ see [release provenance](docs/engineering/release-provenance.md).
+ 
+ To create the release from the accepted default-branch commit, open **Actions → Release →
+-Run workflow**, select the default branch, choose **draft** mode and leave **tag** blank:
++Run workflow**, select the default branch, choose **publish** mode and leave **tag** blank:
+ 
+ ```sh
+-gh workflow run release.yml --ref main -f mode=draft
++gh workflow run release.yml --ref main -f mode=publish
+ ```
+ 
+ The launcher validates every version manifest, creates or reuses `v<VERSION>` only on that
+ exact commit, then dispatches the full workflow on the tag. It never moves a conflicting
+ tag or replaces an already published release. The launcher finishes before the separate
+ tagged build; open the Release runs linked in its summary for the installer build and
+-complete draft. A tag created with `GITHUB_TOKEN` does not trigger another push run, so
++published release. A tag created with `GITHUB_TOKEN` does not trigger another push run, so
+ the explicit dispatch is required. Release signing still runs on the protected tag ref.
+ 
+ To rerun an existing release candidate, select that exact tag and enter it:
+@@ -1356,8 +1356,8 @@ gh workflow run release.yml --ref my-branch -f mode=build
+ ```
+ 
+ PR runs are also build-only, even when they are green. Their downloads live under Actions
+-artifacts, not Releases. The first job states this in its summary. Manual **draft** mode is
+-the default; it prepares a release rather than silently doing another rehearsal. The
++artifacts, not Releases. The first job states this in its summary. Manual **publish** mode is
++the default; choose **draft** explicitly to build and upload without publishing. The
+ private-repository **internal** option remains separate and requires its dedicated key.
+ 
+ Use a full rerun or a new dispatch if evidence was already assembled; rerunning only
+@@ -1379,15 +1379,13 @@ builds everything in parallel:
+ 
+ Every build job must succeed, the desktop builds on all three systems included. Evidence requires actual
+ Windows setup EXE and MSI, Linux DEB/RPM/AppImage, and Android APK/AAB files—not just successful job names.
+-Last, the workflow creates a
++Last, the workflow stages a
+ **draft** GitHub release with all files, a `SHA256SUMS` file and the changelog section as notes, followed by an
+ "Installing" section that says how the installers are signed. If the changelog section is missing or empty, GitHub
+-generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. Publish the draft once
+-it looks right. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
++generates the release notes instead. Alpha, beta and rc versions are marked as pre-releases. The publish job compares every uploaded asset's name, size and SHA-256 digest with the verified evidence, rechecks the immutable tag, publishes, and verifies the final state. Explicit draft mode stops before this job. Pull requests that touch `packaging/`, `desktop/` or the workflow run every job except the push and
+ the release.
+ 
+-**Create the draft from main, or push the matching tag, then review it.** `git tag` and `git push` as above also start the workflow, which
+-creates a draft. An existing draft may be retried; an already published release is refused before image
++**Publish from main, or push the matching new tag.** `git tag` and `git push` as above also start the workflow and publish after all gates pass. An existing draft may be retried; an already published release is refused before image
+ promotion and again before asset upload. Do not publish an empty release in the GitHub UI to create its tag.
+ The tag must be `v` followed by exactly what `VERSION` holds on the tagged commit
+ (`v1.0.0-rc.3` for `1.0.0-rc.3`), or the first job fails and nothing is built. Never move an old tag to repair
+diff --git a/VERSION b/VERSION
+index 21e8796..ee90284 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-1.0.3
++1.0.4
+diff --git a/backend/pyproject.toml b/backend/pyproject.toml
+index e499bc8..6e82834 100644
+--- a/backend/pyproject.toml
++++ b/backend/pyproject.toml
+@@ -1,6 +1,6 @@
+ [project]
+ name = "ymer"
+-version = "1.0.3"
++version = "1.0.4"
+ description = "Ymer backend: Flask API for the multi-user creator platform"
+ requires-python = ">=3.12"
+ dependencies = [
+diff --git a/backend/uv.lock b/backend/uv.lock
+index 5ddec8e..981c2fc 100644
+--- a/backend/uv.lock
++++ b/backend/uv.lock
+@@ -2204,7 +2204,7 @@ wheels = [
+ 
+ [[package]]
+ name = "ymer"
+-version = "1.0.3"
++version = "1.0.4"
+ source = { editable = "." }
+ dependencies = [
+     { name = "alembic" },
+diff --git a/backend/ymer/__init__.py b/backend/ymer/__init__.py
+index 8fa0647..d47b028 100644
+--- a/backend/ymer/__init__.py
++++ b/backend/ymer/__init__.py
+@@ -3,4 +3,4 @@
+ from ymer.app import create_app
+ 
+ __all__ = ["create_app"]
+-__version__ = "1.0.3"
++__version__ = "1.0.4"
+diff --git a/collab/package-lock.json b/collab/package-lock.json
+index 3281a3a..4e92bd3 100644
+--- a/collab/package-lock.json
++++ b/collab/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "ymer-collab",
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "ymer-collab",
+-      "version": "1.0.3",
++      "version": "1.0.4",
+       "dependencies": {
+         "@hocuspocus/extension-database": "^4.9.0",
+         "@hocuspocus/extension-logger": "^4.9.0",
+diff --git a/collab/package.json b/collab/package.json
+index 191a233..086ad1c 100644
+--- a/collab/package.json
++++ b/collab/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "ymer-collab",
+   "private": true,
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "type": "module",
+   "description": "Ymer realtime collaboration service (Hocuspocus / Yjs)",
+   "engines": {
+diff --git a/desktop/package-lock.json b/desktop/package-lock.json
+index cc5a4d0..cd1cde2 100644
+--- a/desktop/package-lock.json
++++ b/desktop/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "ymer-desktop",
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "ymer-desktop",
+-      "version": "1.0.3",
++      "version": "1.0.4",
+       "devDependencies": {
+         "@tauri-apps/cli": "2.13.0"
+       }
+diff --git a/desktop/package.json b/desktop/package.json
+index eebb3c7..426388f 100644
+--- a/desktop/package.json
++++ b/desktop/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "ymer-desktop",
+   "private": true,
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "description": "Ymer desktop client: opens a Ymer server in its own window",
+   "scripts": {
+     "tauri": "tauri",
+diff --git a/desktop/src-tauri/Cargo.lock b/desktop/src-tauri/Cargo.lock
+index 72333ca..a6c04e7 100644
+--- a/desktop/src-tauri/Cargo.lock
++++ b/desktop/src-tauri/Cargo.lock
+@@ -4845,7 +4845,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "ymer-desktop"
+-version = "1.0.3"
++version = "1.0.4"
+ dependencies = [
+  "tauri",
+  "tauri-build",
+diff --git a/desktop/src-tauri/Cargo.toml b/desktop/src-tauri/Cargo.toml
+index 965fdec..12f3d5c 100644
+--- a/desktop/src-tauri/Cargo.toml
++++ b/desktop/src-tauri/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "ymer-desktop"
+-version = "1.0.3"
++version = "1.0.4"
+ description = "Ymer desktop client"
+ edition = "2021"
+ rust-version = "1.90"
+diff --git a/desktop/src-tauri/tauri.android.conf.json b/desktop/src-tauri/tauri.android.conf.json
+index 9c9496a..05e303b 100644
+--- a/desktop/src-tauri/tauri.android.conf.json
++++ b/desktop/src-tauri/tauri.android.conf.json
+@@ -16,7 +16,7 @@
+   "bundle": {
+     "android": {
+       "minSdkVersion": 26,
+-      "versionCode": 10003900
++      "versionCode": 10004900
+     }
+   }
+ }
+diff --git a/desktop/src-tauri/tauri.conf.json b/desktop/src-tauri/tauri.conf.json
+index c935e14..d51e2b2 100644
+--- a/desktop/src-tauri/tauri.conf.json
++++ b/desktop/src-tauri/tauri.conf.json
+@@ -1,7 +1,7 @@
+ {
+   "$schema": "https://schema.tauri.app/config/2",
+   "productName": "Ymer Desktop",
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "identifier": "app.ymer.desktop",
+   "build": {
+     "frontendDist": "../src"
+@@ -36,7 +36,7 @@
+     ],
+     "windows": {
+       "wix": {
+-        "version": "1.0.3900"
++        "version": "1.0.4900"
+       }
+     }
+   },
+diff --git a/desktop/src-tauri/tauri.ios.conf.json b/desktop/src-tauri/tauri.ios.conf.json
+index 7b32589..e89a489 100644
+--- a/desktop/src-tauri/tauri.ios.conf.json
++++ b/desktop/src-tauri/tauri.ios.conf.json
+@@ -16,7 +16,7 @@
+   "bundle": {
+     "iOS": {
+       "minimumSystemVersion": "15.0",
+-      "bundleVersion": "1.0.3900"
++      "bundleVersion": "1.0.4900"
+     }
+   }
+ }
+diff --git a/docs/engineering/release-candidate.md b/docs/engineering/release-candidate.md
+index d45d8a1..c0332af 100644
+--- a/docs/engineering/release-candidate.md
++++ b/docs/engineering/release-candidate.md
+@@ -117,7 +117,7 @@ The private triage command remains necessary; no exceptions are granted.
+ Release workflow changes: a tagged run must audit its exact source commit
+ before pushing even staging OCI images, assembling signed release evidence,
+ or drafting a release. Manual rehearsals use `mode=build` from a selected
+-branch with the tag field blank; no signing/promotion occurs. Manual `mode=draft`
++branch with the tag field blank; no signing/promotion occurs. Manual `mode=publish` (default) or `mode=draft`
+ on the default branch prepares `v<VERSION>` at the exact event SHA and dispatches
+ the complete tagged build. PRs remain build-only. Frontend and
+ collab-only changes also trigger release rehearsals. Tagged Android builds
+@@ -126,7 +126,7 @@ test keys unless `YMER_REQUIRE_SIGNED_RELEASE=true` requires stable signing.
+ Both APK and AAB signatures must match the signing certificate used by
+ the build. Temporary signing material is removed. iOS remains opt-in.
+ A build-only dispatch never creates a GitHub release, even from a tag. Draft mode
+-creates a complete draft, not an automatically published release. Its evidence
++creates a complete draft, not an automatically published release. Publish mode and version-tag pushes publish only after verifying the complete draft and each uploaded digest. Release evidence
+ must include Windows EXE/MSI, Linux DEB/RPM/AppImage and Android APK/AAB packages.
+ Do not retag an existing published version. Prepare the next unused version
+ with scripts/version.py, merge, audit, then create the matching tag.
+diff --git a/docs/engineering/release-provenance.md b/docs/engineering/release-provenance.md
+index 240997c..29ad6b5 100644
+--- a/docs/engineering/release-provenance.md
++++ b/docs/engineering/release-provenance.md
+@@ -6,15 +6,15 @@ PRs #56 and #57 are merged. CI and all 13 applicable release jobs passed on each
+ 
+ ## Trust boundaries and artifact flow
+ 
+-1. The version job resolves the source SHA and checks it against the event SHA. Downstream checkouts use that immutable SHA with credential persistence disabled. Manual `mode=draft` on the default branch validates manifests, creates/reuses `v<VERSION>` only on that exact event SHA, and explicitly dispatches a separate complete build on the tag. The launcher has tag-creation and dispatch permissions; a pre-checkout guard rejects feature branches. Conflicting tags and published releases are refused. Signing and attestation still run on the exact tag ref, e.g. `gh workflow run release.yml --ref v0.2.0 -f mode=draft -f tag=v0.2.0`. Manual `mode=build` and PRs have no release mutation path.
++1. The version job resolves the source SHA and checks it against the event SHA. Downstream checkouts use that immutable SHA with credential persistence disabled. Manual `mode=publish` (default) or `mode=draft` on the default branch validates manifests, creates/reuses `v<VERSION>` only on that exact event SHA, and explicitly dispatches a separate complete build on the tag. The launcher has tag-creation and dispatch permissions; a pre-checkout guard rejects feature branches. Conflicting tags and published releases are refused. Signing and attestation still run on the exact tag ref, e.g. `gh workflow run release.yml --ref v0.2.0 -f mode=publish -f tag=v0.2.0`. Manual `mode=build` and PRs have no release mutation path.
+ 2. On PRs, ordinary builds and bundle smoke run without publication. A read-only evidence job downloads each artifact group separately, rejects duplicate filenames and missing mandatory groups, scans the actual full source archive using Syft, and emits release-manifest.json, source.spdx.json, image-digests.json (not-published), and SHA256SUMS. The source SBOM describes dependencies in source, not a complete native binary inventory.
+ 3. On releases, each image builder pushes a run-and-attempt-specific staging tag, records the exact Buildx output digest, inspects the index by digest, requires both platform descriptors and generates an SPDX SBOM for each immutable child manifest using Syft. Staging tags and digests can be visible and pulled before signing. The SHA-256-verified Syft 1.57.2 binary is from the upstream public release API. The evidence job validates source/run identity and SBOM hashes before assembling the final files.
+ 4. Only the release signing job has id-token:write and attestations:write. Pinned GitHub actions/attest v4.2.2 creates build provenance for every release asset and each OCI index, an SBOM predicate for the source archive, and a separate SBOM predicate for each image architecture. Attestations are stored in GitHub's attestation service (not pushed into OCI registry referrers in this phase). No private signing keys are required. The signed release manifest links image digests, SBOMs and checksums.
+-5. After every attestation succeeds, a separate job verifies the evidence and promotes each recorded index by digest to its version tag and, for stable releases, `latest`; it verifies each resulting tag against that digest. The publishing job has contents:write but not signing permissions. It verifies the evidence bytes and existing tag commit, and creates a draft only after promotion succeeds. PRs neither push nor sign nor publish.
++5. After every attestation succeeds, a separate job verifies the evidence and promotes each recorded index by digest to its version tag and, for stable releases, `latest`; it verifies each resulting tag against that digest. The publishing job has contents:write but not signing permissions. It verifies the evidence bytes and existing tag commit, and stages a draft only after promotion succeeds. A separate publish job checks every uploaded asset's name, size and SHA-256 digest against the verified evidence, rechecks the tag, publishes, and verifies the result. Tag pushes and explicit publish mode run this job; draft mode stops before it. PRs neither push nor sign nor publish.
+ 
+ The repository now has active immutable release tag ruleset [28756058](https://github.com/MKlolbullen/Ymer/rules/28756058), matching `refs/tags/v*`, forbidding update and deletion, with no bypass actors. The main engineering gate [28756098](https://github.com/MKlolbullen/Ymer/rules/28756098) is also active. Verify both before any release. A second tag check only narrows the race; it does not prevent a permitted bypass actor from moving a tag between verification and release creation. Limit bypass permissions and protect tag creation as appropriate for the repository.
+ 
+-Promotion of the three images is not atomic. A failure can leave some version or `latest` tags promoted and others unchanged, even though no draft is created. Inspect each tag against the signed `image-digests.json` before use; correct partial promotion only through an authorized release rerun. Staging tags are not automatically deleted. Official draft launchers and tagged builds share a serialized workflow group; launchers dispatch and finish without waiting for their child build. Promotion jobs also share a concurrency group. Operators must sequence different stable releases to avoid an older release moving `latest` after a newer one. GitHub may replace a pending run in a concurrency group.
++Promotion of the three images is not atomic. A failure can leave some version or `latest` tags promoted and others unchanged, even though no draft is created. Inspect each tag against the signed `image-digests.json` before use; correct partial promotion only through an authorized release rerun. Staging tags are not automatically deleted. Official release launchers and tagged builds share a serialized workflow group; launchers dispatch and finish without waiting for their child build. Promotion jobs also share a concurrency group. Operators must sequence different stable releases to avoid an older release moving `latest` after a newer one. GitHub may replace a pending run in a concurrency group.
+ 
+ Complete evidence from an earlier successful attempt of the same workflow run may be reused by downstream signing, promotion and publication. Source, version, tag, run ID and evidence-internal image attempt identity still must match; future attempts are rejected. Assembly retains strict same-attempt image records: if image/evidence generation fails and a retry mixes image build attempts, use a fresh dispatch on the exact immutable tagged commit. No cross-run reuse.
+ 
+diff --git a/frontend/package-lock.json b/frontend/package-lock.json
+index ca86eb8..efc7c12 100644
+--- a/frontend/package-lock.json
++++ b/frontend/package-lock.json
+@@ -1,12 +1,12 @@
+ {
+   "name": "ymer-frontend",
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "ymer-frontend",
+-      "version": "1.0.3",
++      "version": "1.0.4",
+       "dependencies": {
+         "@excalidraw/excalidraw": "^0.18.1",
+         "@hocuspocus/provider": "^4.9.0",
+diff --git a/frontend/package.json b/frontend/package.json
+index 17c5fec..2e9f52a 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "ymer-frontend",
+   "private": true,
+-  "version": "1.0.3",
++  "version": "1.0.4",
+   "type": "module",
+   "scripts": {
+     "dev": "vite",
+diff --git a/scripts/tests/test_release_workflow.py b/scripts/tests/test_release_workflow.py
+index 83460b2..32b964e 100644
+--- a/scripts/tests/test_release_workflow.py
++++ b/scripts/tests/test_release_workflow.py
+@@ -258,6 +258,7 @@ class WorkflowEligibilityTests(unittest.TestCase):
+         # Android/Windows signing are output-only direct needs here: evidence
+         # already requires them. Full-DAG failure tests cover those producers.
+         "release": {"version", "evidence", "attest", "promote"},
++        "publish": {"version", "evidence", "release"},
+         "publish-internal": {"version", "test", "smoke", "windows-setup", "desktop", "android"},
+     }
+ 
+@@ -295,6 +296,24 @@ class WorkflowEligibilityTests(unittest.TestCase):
+                 self.assertTrue(all(result == "skipped" for name, result in results.items()
+                                     if name != "prepare-release"))
+ 
++    def test_publish_is_explicit_and_needs_complete_release(self):
++        for event, mode, tag, internal, expected in (
++                ("push", "", True, False, "success"),
++                ("workflow_dispatch", "publish", True, False, "success"),
++                ("workflow_dispatch", "draft", True, False, "skipped"),
++                ("workflow_dispatch", "build", False, False, "skipped"),
++                ("workflow_dispatch", "publish", False, False, "skipped"),
++                ("workflow_dispatch", "publish", False, True, "skipped"),
++                ("pull_request", "", False, False, "skipped")):
++            with self.subTest(event=event, mode=mode, tag=tag, internal=internal):
++                dag = release_fixture(event=event, mode=mode, tag=tag, internal=internal,
++                                      build_here="true" if tag else "false")
++                self.assertEqual(dag.run()["publish"], expected)
++                if expected == "success":
++                    for job in ("test", "android", "windows-sign", "desktop", "evidence",
++                                "attest", "promote", "release"):
++                        self.assertEqual(dag.run({job: "failure"})["publish"], "skipped")
++
+     def test_failed_or_cancelled_version_blocks_every_consumer(self):
+         for state in ("failure", "cancelled", "skipped"):
+             with self.subTest(version=state):
+@@ -412,29 +431,30 @@ class WorkflowGuardTests(unittest.TestCase):
+                                      env={**os.environ, "REQUESTED_TAG": tag})
+                 self.assertEqual(run.returncode == 0, allowed)
+ 
+-    def test_launcher_dispatches_tagged_run_with_no_publish(self):
++    def test_launcher_preserves_publish_or_draft_mode(self):
+         script = step_script("Start the complete release on the exact prepared tag")
+-        with tempfile.TemporaryDirectory() as temp:
+-            root = Path(temp)
+-            stub = root / "gh"
+-            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\n')
+-            stub.chmod(0o755)
+-            capture, summary = root / "argv", root / "summary"
+-            run = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+-                                 env={**os.environ, "PATH": str(root) + ":" + os.environ["PATH"],
+-                                      "CAPTURE": str(capture), "GITHUB_STEP_SUMMARY": str(summary),
+-                                      "GITHUB_REPOSITORY": "owner/repo", "GH_TOKEN": "fixture",
+-                                      "PREPARED_TAG": "v1.0.0-rc.3", "BUILD_IOS": "false"})
+-            self.assertEqual(run.returncode, 0, run.stderr)
+-            self.assertEqual(capture.read_text().splitlines(), [
+-                "workflow", "run", "release.yml", "--repo", "owner/repo", "--ref", "v1.0.0-rc.3",
+-                "-f", "mode=draft", "-f", "tag=v1.0.0-rc.3", "-f", "internal=false", "-f", "ios=false"])
+-            self.assertIn("separate workflow", summary.read_text())
++        for mode in ("draft", "publish"):
++            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
++                root = Path(temp)
++                stub = root / "gh"
++                stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPTURE"\n')
++                stub.chmod(0o755)
++                capture, summary = root / "argv", root / "summary"
++                run = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
++                                     env={**os.environ, "PATH": str(root) + ":" + os.environ["PATH"],
++                                          "CAPTURE": str(capture), "GITHUB_STEP_SUMMARY": str(summary),
++                                          "GITHUB_REPOSITORY": "owner/repo", "GH_TOKEN": "fixture",
++                                          "PREPARED_TAG": "v1.0.0-rc.3", "BUILD_IOS": "false", "RELEASE_MODE": mode})
++                self.assertEqual(run.returncode, 0, run.stderr)
++                self.assertEqual(capture.read_text().splitlines(), [
++                    "workflow", "run", "release.yml", "--repo", "owner/repo", "--ref", "v1.0.0-rc.3",
++                    "-f", f"mode={mode}", "-f", "tag=v1.0.0-rc.3", "-f", "internal=false", "-f", "ios=false"])
++                self.assertIn("separate workflow", summary.read_text())
+ 
+     def test_release_event_gates_and_immutable_checkout(self):
+         # Guard the YAML routing too; actionlint validates the expression syntax in CI.
+         text = WORKFLOW.read_text()
+-        self.assertIn("default: draft", text)
++        self.assertIn("default: publish", text)
+         self.assertIn("inputs.mode != 'build' && !inputs.internal", text)
+         self.assertIn("steps.prepare.outputs.build_here == 'false'", text)
+         self.assertIn("needs.prepare-release.outputs.build_here == 'true'", text)
+diff --git a/scripts/security/publish_release.py b/scripts/security/publish_release.py
+new file mode 100644
+index 0000000..050da6e
+--- /dev/null
++++ b/scripts/security/publish_release.py
+@@ -0,0 +1,110 @@
++"""Publish only a complete draft whose asset digests match verified release evidence."""
++import argparse
++import os
++import subprocess
++import sys
++from pathlib import Path
++from urllib.parse import quote
++
++from prepare_release import matching_tag
++from release_evidence import github_release_request, require, sha256
++
++
++def get_release(repository, tag):
++    endpoint = f"repos/{repository}/releases"
++    status, release = github_release_request(f"{endpoint}/tags/{quote(tag, safe='')}")
++    if status == 404:
++        require(isinstance(release, dict) and release.get("message") == "Not Found",
++                "invalid tag lookup response")
++        # Drafts are not necessarily returned by the exact published-tag endpoint.
++        for page in range(1, 101):
++            status, records = github_release_request(f"{endpoint}?per_page=100&page={page}")
++            require(status == 200 and isinstance(records, list), "invalid release listing")
++            matches = [r for r in records if r.get("tag_name") == tag]
++            require(len(matches) <= 1, "duplicate matching releases")
++            if matches:
++                return matches[0]
++            if len(records) < 100:
++                break
++        raise ValueError("the verified draft release does not exist")
++    require(status == 200 and isinstance(release, dict), "invalid release lookup")
++    return release
++
++
++def verify_release(repository, tag, dist, prerelease, draft, release_id=None):
++    release = get_release(repository, tag)
++    require(release.get("tag_name") == tag and release.get("draft") is draft
++            and release.get("prerelease") is prerelease, "unexpected release state or type")
++    current_id = release.get("id")
++    require(type(current_id) is int and current_id > 0
++            and (release_id is None or release_id == current_id), "release identity changed")
++    # Explicit pagination avoids a truncated embedded asset list.
++    assets = []
++    for page in range(1, 101):
++        code, batch = github_release_request(
++            f"repos/{repository}/releases/{current_id}/assets?per_page=100&page={page}")
++        require(code == 200 and isinstance(batch, list), "could not list uploaded assets")
++        assets.extend(batch)
++        if len(batch) < 100:
++            break
++    else:
++        raise ValueError("asset listing did not terminate")
++    expected = {}
++    for path in dist.iterdir():
++        require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
++                "unexpected local release asset")
++        expected[path.name] = (path.stat().st_size, "sha256:" + sha256(path))
++    require(expected and "SHA256SUMS" in expected and "release-manifest.json" in expected,
++            "release evidence is incomplete")
++    actual = {}
++    for a in assets:
++        name = a.get("name")
++        require(isinstance(name, str) and name not in actual and a.get("state") == "uploaded",
++                "duplicate or incomplete uploaded asset")
++        actual[name] = (a.get("size"), a.get("digest"))
++    require(actual == expected, "uploaded asset names, sizes or SHA-256 digests differ from evidence")
++    return release
++
++
++def publish(repository, tag, source_sha, prerelease, dist):
++    require(repository == os.environ.get("GITHUB_REPOSITORY")
++            and source_sha == os.environ.get("GITHUB_SHA")
++            and os.environ.get("GITHUB_REF") == f"refs/tags/{tag}"
++            and os.environ.get("GH_TOKEN"), "publication must run on its authenticated source tag")
++    before = verify_release(repository, tag, dist, prerelease, True)
++    require(matching_tag(repository, tag, source_sha), "release tag does not exist")
++    # Recheck the exact release immediately before mutation; never upload or replace assets here.
++    release_id = before["id"]
++    current = get_release(repository, tag)
++    require(current.get("id") == release_id and current.get("draft") is True
++            and current.get("prerelease") is prerelease, "draft changed before publication")
++    subprocess.run(["gh", "api", "--method", "PATCH",
++                    f"repos/{repository}/releases/{release_id}", "--field", "draft=false",
++                    "--raw-field", "make_latest=" + ("false" if prerelease else "true")],
++                   check=True, stdout=subprocess.DEVNULL, timeout=60)
++    after = verify_release(repository, tag, dist, prerelease, False, release_id)
++    require(matching_tag(repository, tag, source_sha), "release tag changed")
++    url = after["html_url"]
++    print(f"Published verified release: {url}")
++    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
++        summary.write(f"## Published verified release\n\n{url}\n\nAll uploaded asset digests match verified evidence.\n")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--repo", required=True)
++    parser.add_argument("--tag", required=True)
++    parser.add_argument("--source-sha", required=True)
++    parser.add_argument("--prerelease", required=True, choices=["true", "false"])
++    parser.add_argument("--dist", required=True, type=Path)
++    args = parser.parse_args()
++    try:
++        publish(args.repo, args.tag, args.source_sha, args.prerelease == "true", args.dist)
++    except (ValueError, OSError, subprocess.SubprocessError) as error:
++        print(f"publish-release: {error}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/tests/test_publish_release.py b/scripts/tests/test_publish_release.py
+new file mode 100644
+index 0000000..42adf2e
+--- /dev/null
++++ b/scripts/tests/test_publish_release.py
+@@ -0,0 +1,121 @@
++"""Publication is exercised with a fake authenticated GitHub response."""
++import hashlib
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "security"))
++import publish_release
++
++
++class PublishTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name)
++        self.dist = self.root / "dist"
++        self.dist.mkdir()
++        for name in ("Ymer.apk", "SHA256SUMS", "release-manifest.json"):
++            (self.dist / name).write_bytes(name.encode())
++        self.repo, self.tag, self.sha = "owner/Ymer", "v1.2.3-rc.1", "a" * 40
++        self.draft = True
++        self.prerelease = True
++        self.records = [dict(name=p.name, size=p.stat().st_size, state="uploaded",
++                             digest="sha256:" + hashlib.sha256(p.read_bytes()).hexdigest())
++                        for p in self.dist.iterdir()]
++        self.api = patch.object(publish_release, "github_release_request", side_effect=self.request)
++        self.api.start()
++        self.addCleanup(self.api.stop)
++        self.tag_check = patch.object(publish_release, "matching_tag", return_value=True)
++        self.tag_check.start()
++        self.addCleanup(self.tag_check.stop)
++        self.run = patch.object(publish_release.subprocess, "run", side_effect=self.mutate)
++        self.command = self.run.start()
++        self.addCleanup(self.run.stop)
++        env = patch.dict(os.environ, {"GITHUB_REPOSITORY": self.repo, "GITHUB_SHA": self.sha,
++                                      "GITHUB_REF": f"refs/tags/{self.tag}", "GH_TOKEN": "fixture",
++                                      "GITHUB_STEP_SUMMARY": str(self.root / "summary")})
++        env.start()
++        self.addCleanup(env.stop)
++
++    def request(self, path):
++        if "/assets?" in path:
++            return 200, self.records
++        release = {"id": 42, "tag_name": self.tag, "draft": self.draft,
++                   "prerelease": self.prerelease, "html_url": "https://example.test/release"}
++        if "/tags/" in path and self.draft:
++            return 404, {"message": "Not Found"}
++        if "/releases?" in path:
++            return 200, [release]
++        return 200, release
++
++    def mutate(self, *args, **kwargs):
++        self.draft = False
++
++    def publish(self):
++        publish_release.publish(self.repo, self.tag, self.sha, self.prerelease, self.dist)
++
++    def test_exact_assets_publish_and_verify(self):
++        self.publish()
++        self.assertFalse(self.draft)
++        self.command.assert_called_once()
++        self.assertIn("make_latest=false", self.command.call_args.args[0])
++        self.assertIn("Published verified release", (self.root / "summary").read_text())
++
++    def test_stable_release_can_be_latest(self):
++        self.prerelease = False
++        self.publish()
++        self.assertIn("make_latest=true", self.command.call_args.args[0])
++
++    def test_invalid_upload_never_publishes(self):
++        saved = [dict(a) for a in self.records]
++        for mode in ("wrong_bytes", "missing_digest", "wrong_size", "missing", "extra", "duplicate", "not_uploaded"):
++            with self.subTest(mode=mode):
++                self.records = [dict(a) for a in saved]
++                if mode == "wrong_bytes":
++                    self.records[0]["digest"] = "sha256:" + "0" * 64
++                elif mode == "missing_digest":
++                    self.records[0].pop("digest")
++                elif mode == "wrong_size":
++                    self.records[0]["size"] += 1
++                elif mode == "missing":
++                    self.records.pop()
++                elif mode == "extra":
++                    self.records.append(dict(self.records[0], name="unexpected"))
++                elif mode == "duplicate":
++                    self.records.append(dict(self.records[0]))
++                else:
++                    self.records[0]["state"] = "starter"
++                with self.assertRaises(ValueError):
++                    self.publish()
++                self.command.assert_not_called()
++
++    def test_already_published_never_mutates(self):
++        self.draft = False
++        with self.assertRaises(ValueError):
++            self.publish()
++        self.command.assert_not_called()
++
++    def test_mismatched_event_ref_never_mutates(self):
++        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}):
++            with self.assertRaises(ValueError):
++                self.publish()
++        self.command.assert_not_called()
++
++    def test_missing_tag_never_mutates(self):
++        with patch.object(publish_release, "matching_tag", return_value=False):
++            with self.assertRaises(ValueError):
++                self.publish()
++        self.command.assert_not_called()
++
++    def test_failed_postcondition_is_not_reported_as_success(self):
++        def changed_asset(*args, **kwargs):
++            self.draft = False
++            self.records[0]["digest"] = "sha256:" + "0" * 64
++        self.command.side_effect = changed_asset
++        with self.assertRaises(ValueError):
++            self.publish()
++        self.assertFalse((self.root / "summary").exists())
