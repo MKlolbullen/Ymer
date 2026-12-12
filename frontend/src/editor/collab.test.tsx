@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi, type Mock } from "vitest";
 
 import { setSession } from "@/lib/session";
 import { clearPending, markPending, pendingPages } from "@/offline/store";
-import { syncPage, syncPendingPages } from "@/offline/sync";
+import { syncPage, syncPendingPages, useBackgroundSync } from "@/offline/sync";
 
 import { collabNotice, useCollabSession } from "./collab";
 
@@ -225,6 +225,30 @@ test("a viewer is told the server cannot save without a word about edits of thei
   fire((c) => c.onStateless?.({ payload: '{"type":"save-failed"}' }));
   expect(hook.result.current.readOnly).toBe(true);
   expect(collabNotice(hook.result.current, true)).toBe("The server can't save changes to this page right now.");
+  // Nor does their device list the page as having edits waiting to sync.
+  expect(pendingPages("u1")).toEqual([]);
+});
+
+test("after a token request was answered late, the next one is answered quickly again", async () => {
+  const { provider, fire } = open();
+  fire((c) => c.onStatus?.({ status: "connected" }));
+  fire((c) => c.onAuthenticated?.({ scope: "read-write" }));
+
+  // The server asks for a fresh token; fetching it fails three times, then works.
+  collabToken.mockRejectedValue(new TypeError("Failed to fetch"));
+  await act(() => provider.sendToken());
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  collabToken.mockResolvedValue("token");
+  await act(() => vi.advanceTimersByTimeAsync(4000));
+  expect(provider.sendToken).toHaveBeenCalledTimes(4);
+
+  // The server waits 20 seconds for an answer. A minute later one failed fetch must not
+  // be followed by a wait that had grown during the earlier trouble (8 seconds here).
+  collabToken.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await act(() => provider.sendToken());
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(provider.sendToken).toHaveBeenCalledTimes(6);
 });
 
 // --- Background sync of pages that are not open (offline/sync.ts) ------------------------
@@ -311,4 +335,75 @@ test("a page whose sync could not be checked stays on the pending list", async (
   latest().config.onAuthenticationFailed?.({ reason: "permission-denied" });
   await again;
   expect(pendingPages("u1")).toEqual([]);
+});
+
+/** The server took everything this device had; a moment later the sync counts as done. */
+async function answerSynced(unsaved: boolean) {
+  const provider = latest();
+  if (unsaved) provider.config.onStateless?.({ payload: '{"type":"save-failed"}' });
+  provider.isSynced = true;
+  provider.config.onUnsyncedChanges?.({ number: 0 });
+  await act(() => vi.advanceTimersByTimeAsync(300));
+}
+
+test("a page left pending while the browser stays online is tried again by itself", async () => {
+  markPending("u1", "p2");
+  const hook = renderHook(() => useBackgroundSync("u1"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(providers.length).toBe(1);
+  // The collab service has the edits but cannot save them right now.
+  await answerSynced(true);
+  expect(pendingPages("u1")).toEqual(["p2"]);
+
+  // No restart and no `online` event: the app has been open and online all along. The
+  // server has saved the page meanwhile, so the next try takes it off the list.
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(providers.length).toBe(2);
+  await answerSynced(false);
+  expect(pendingPages("u1")).toEqual([]);
+
+  // With nothing pending, nothing connects.
+  await act(() => vi.advanceTimersByTimeAsync(10 * 60_000));
+  expect(providers.length).toBe(2);
+
+  // A page that lands on the list later (the server told an open page it cannot save,
+  // and the page was closed) is picked up as well.
+  markPending("u1", "p3");
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(providers.length).toBe(3);
+  await answerSynced(false);
+  expect(pendingPages("u1")).toEqual([]);
+
+  hook.unmount();
+  markPending("u1", "p2");
+  await act(() => vi.advanceTimersByTimeAsync(10 * 60_000));
+  expect(providers.length).toBe(3);
+  clearPending("u1", "p2");
+});
+
+test("pending pages are tried when the app comes back to the front", async () => {
+  // A phone suspends the app in the background, timers included.
+  markPending("u1", "p2");
+  const hook = renderHook(() => useBackgroundSync("u1"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  await answerSynced(true);
+  expect(providers.length).toBe(1);
+
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  visibility.mockReturnValue("hidden");
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(providers.length).toBe(1);
+  visibility.mockReturnValue("visible");
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(providers.length).toBe(2);
+  await answerSynced(false);
+  expect(pendingPages("u1")).toEqual([]);
+  visibility.mockRestore();
+  hook.unmount();
 });

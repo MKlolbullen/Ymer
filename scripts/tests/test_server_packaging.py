@@ -199,6 +199,20 @@ class BundleFiles(unittest.TestCase):
                 if value:
                     self.assertNotRegex(value[1], r":-\}$")
 
+    def test_collab_waits_set_in_ymer_env_reach_the_collab_container(self):
+        # The collab service gets no env_file, only what compose lists for it. Without
+        # these lines a setting in ymer.env, such as YMER_COLLAB_REAUTH_MS=0 to turn the
+        # access re-check off, changed nothing. Unset must arrive empty, which the
+        # service reads as "use the default".
+        config = (ROOT / "collab/src/config.ts").read_text()
+        names = re.findall(r'milliseconds\(env, "(\w+)"', config)
+        self.assertIn("YMER_COLLAB_REAUTH_MS", names)
+        compose = (BUNDLE / "compose.yaml").read_text()
+        collab_env = compose.split("\n  collab:\n", 1)[1].split("\n    depends_on:", 1)[0]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIn(f"      {name}: ${{{name}:-}}", collab_env.splitlines())
+
     def test_installer_refuses_https_with_a_package_whose_caddy_cannot_start(self):
         # Published releases up to 1.0.3 have the empty defaults; the installer downloads
         # the newest published package, so it must tell before it installs one.

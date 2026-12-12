@@ -217,22 +217,25 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   fresh collab token and has Flask check it. A refused user is disconnected, a user who
   lost write access is reconnected read-only, and a connection whose check could not be
   made (no answer within `YMER_COLLAB_REAUTH_TIMEOUT_MS`, 20 s, or an error from Flask) is
-  disconnected and has to connect again. The one exception: while Flask itself does not
-  answer, connections are kept and asked again later, so an API outage does not end live
-  editing. When Flask cannot be asked on connect, the client gets the reason
+  disconnected and has to connect again. An empty token counts as no answer: apps up to
+  1.0.3 send one when they could not fetch a token. The one exception: while Flask itself
+  does not answer, connections are kept and asked again later, so an API outage does not
+  end live editing. When Flask cannot be asked on connect, the client gets the reason
   `backend-unavailable` instead of `permission-denied` and tries again.
 - **Storage**: Hocuspocus loads and saves the merged Yjs state through Flask
   (`GET/PUT /internal/collab/documents/<page_id>`), debounced (2 s, at most 10 s). These
   routes are outside `/api`, need `X-Ymer-Collab-Secret` = `YMER_COLLAB_SECRET`, and should
   not be routed from the internet by the production reverse proxy. A save that fails is
   repeated (`YMER_COLLAB_SAVE_RETRY_MS` 1 s, doubling up to
-  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s) and the document stays in memory until one
-  succeeds; clients are told with the stateless messages `save-failed` and
-  `save-recovered`. A save Flask refuses (400, 401, 413) is logged once and repeated every
-  ten times the longest pause (5 minutes), when the document changes and at a stop. A 404
-  (page deleted) ends the retries. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
-  (8 s) unless only refused documents are left. Waits must be numbers of milliseconds
-  between a per-setting minimum and 2147483647; anything else stops the start.
+  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s, each pause up to a fifth shorter at random so that
+  documents which failed together are not sent together again) and the document stays in
+  memory until one succeeds; clients are told with the stateless messages `save-failed` and
+  `save-recovered`. Each failed attempt is one line in the log. A save Flask refuses (400,
+  401, 413) is logged once and repeated every ten times the longest pause (5 minutes), when
+  the document changes and at a stop. A 404 (page deleted) ends the retries, and clients
+  get `save-recovered` then too. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS` (8 s)
+  unless only refused documents are left. Waits must be numbers of milliseconds between a
+  per-setting minimum and 2147483647; anything else stops the start.
 - **Versions**: a save takes an automatic snapshot when the newest is older than
   `YMER_VERSION_INTERVAL` (10 min). "Save version" sends the editor's live state.
   Restoring replays an old version's content as a new edit, after snapshotting the

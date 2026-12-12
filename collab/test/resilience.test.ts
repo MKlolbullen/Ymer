@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { createServer as createHttpServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, afterEach, before, beforeEach, test } from "node:test";
+import { format } from "node:util";
 
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import * as Y from "yjs";
@@ -313,6 +314,26 @@ test("a page that Flask says is gone is dropped instead of being retried for eve
   assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
 });
 
+test("when a page whose save was failing turns out to be gone, those still on it are told the wait is over", async () => {
+  const { server, ws, http: base } = await start();
+  const alice = await connect(ws, "alice-token");
+  flask.putStatus = 502;
+  alice.doc.getText("t").insert(0, "written during the outage");
+  await until(() => alice.notices.includes('{"type":"save-failed"}'), "the notice");
+
+  // Someone deletes the page before a save works. There is nothing left to wait for, so
+  // the app must not go on saying that the server cannot save right now.
+  flask.putStatus = 404;
+  await until(() => alice.notices.length > 1, "the notice that it is over");
+  assert.deepEqual(alice.notices, ['{"type":"save-failed"}', '{"type":"save-recovered"}']);
+  assert.equal(await gauge(base, "ymer_collab_unsaved_documents"), 0);
+  const attempts = flask.puts.length;
+  await sleep(200);
+  assert.equal(flask.puts.length, attempts, "no retries for a page that no longer exists");
+  alice.provider.destroy();
+  await until(() => server.hocuspocus.getDocumentsCount() === 0, "the document to unload");
+});
+
 for (const status of [400, 401, 413]) {
   test(`a save Flask refuses with ${status} is not repeated at the pace of an outage, and the document is kept`, async () => {
     // An outage would be retried after 20, 40, 80 and 100 ms; a refusal only after a second.
@@ -398,6 +419,60 @@ test("a save Flask is too busy for is still repeated", async () => {
   flask.putStatus = 204;
   await until(() => flask.stored.has(DOC), "the save");
   alice.provider.destroy();
+});
+
+test("the pause before a retry varies, so documents that failed together are not sent together again", async () => {
+  // Up to a fifth sooner, as Math.random decides: 0 is a fifth sooner, just under 1 not sooner at all.
+  const { server, ws } = await start({ saveRetry: 2000, saveRetryMax: 2000 });
+  const random = Math.random;
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    Math.random = () => 0;
+    const alice = await connect(ws, "alice-token");
+    flask.putStatus = 502;
+    alice.doc.getText("t").insert(0, "x");
+    await until(() => flask.puts.length >= 2, "the retry", 5000);
+    const pause = flask.puts[1]!.at - flask.puts[0]!.at;
+    assert.ok(pause >= 1580 && pause < 1950, `retried after ${pause} ms`);
+    // Do not leave the next retry to arrive in the middle of another test.
+    flask.putStatus = 204;
+    assert.deepEqual(await server.shutdown(1000), []);
+  } finally {
+    Math.random = random;
+    console.error = logged;
+  }
+});
+
+test("a save that keeps failing is logged in one line per attempt", async () => {
+  // Hocuspocus logs whatever a failed save throws. With the error itself that was two
+  // stack traces per document and attempt, for as long as an outage lasts.
+  const { ws } = await start();
+  const errors: string[] = [];
+  const logged = console.error;
+  console.error = (...args: unknown[]) => void errors.push(format(...args));
+  try {
+    const alice = await connect(ws, "alice-token");
+    flask.putStatus = 502;
+    alice.doc.getText("t").insert(0, "x");
+    await until(() => flask.puts.length >= 2, "the save to be retried");
+    // Flask not answering at all is reported with the reason the request failed.
+    flask.down = true;
+    await until(() => flask.cutOff >= 2, "two saves that got no answer");
+    flask.down = false;
+    flask.putStatus = 204;
+    await until(() => flask.stored.has(DOC), "the save");
+    alice.provider.destroy();
+
+    const failures = errors.filter((line) => line.includes(DOC));
+    assert.ok(failures.length >= 4, `${failures.length} lines`);
+    for (const line of failures) assert.ok(!line.includes("\n"), line);
+    assert.equal(errors.filter((line) => line.includes("    at ")).length, 0, "no stack traces");
+    assert.ok(failures.some((line) => line.includes(`store ${DOC} failed: 502 (failed attempts in a row: 2)`)), failures.join(" | "));
+    assert.ok(failures.some((line) => new RegExp(`store ${DOC} failed: fetch failed: \\w+`).test(line)), failures.join(" | "));
+  } finally {
+    console.error = logged;
+  }
 });
 
 test("a page found to be gone only after its last editor left is unloaded too", async () => {
@@ -517,6 +592,26 @@ test("the service exits on SIGTERM even when a document cannot be saved", async 
     assert.equal(code, 1, "it must exit, with an error status because a document was left unsaved");
     assert.match(output, new RegExp("1 unsaved document\\(s\\): " + DOC));
     alice.provider.destroy();
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
+test("a stop that gives up leaves nothing running, so the process ends without being told to exit", async () => {
+  // main.ts calls process.exit, which hides what a stop leaves behind. Code that embeds
+  // the server, and a test run, would wait for ever.
+  flask.putStatus = 503;
+  const child = spawn(process.execPath, [new URL("./stop-unsaved.child.ts", import.meta.url).pathname, backendUrl, SECRET, DOC], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  try {
+    await until(() => output.includes("unsaved: " + DOC), "the stop to give up", 10_000);
+    const code = await Promise.race([exited, sleep(5000).then(() => "still running")]);
+    assert.equal(code, 0, "the process must end by itself once the stop has returned");
   } finally {
     child.kill("SIGKILL");
   }
@@ -772,6 +867,34 @@ test("a client that does not answer a re-check is disconnected", async () => {
   await until(() => silent.statuses.includes("disconnected"), "the silent client to be dropped");
   assert.equal(server.hocuspocus.getConnectionsCount(), 0);
   silent.provider.destroy();
+});
+
+test("an empty token in answer to a re-check counts as no answer, not as a refusal", async () => {
+  // Apps up to 1.0.3 send an empty token when they could not fetch one, say during a
+  // moment without network on a phone.
+  const { server, ws } = await start({ reauthInterval: 100, reauthTimeout: 500 });
+  let failing = false;
+  let empty = 0;
+  const alice = await connect(ws, async () => {
+    if (!failing) return "alice-token";
+    empty += 1;
+    return "";
+  });
+  failing = true;
+  await until(() => empty > 0, "the re-check to be answered with an empty token");
+  const checked = flask.authorizeCalls;
+  await sleep(150);
+  // Closed as refused, the app would connect again at once, still without a token, be
+  // refused for real and show "You no longer have access to this page" until reopened.
+  assert.equal(server.hocuspocus.getConnectionsCount(), 1, "the connection is kept until the answer is overdue");
+  assert.equal(flask.authorizeCalls, checked, "Flask is not asked about an empty token");
+
+  // The token can be fetched again by the time the unanswered check closes the
+  // connection, so the app connects again and is let in.
+  failing = false;
+  await until(() => alice.scopes.length >= 2, "the app to be let in again", 5000);
+  assert.deepEqual(alice.failures, []);
+  alice.provider.destroy();
 });
 
 test("while Flask is down a client that cannot answer a re-check is kept", async () => {
