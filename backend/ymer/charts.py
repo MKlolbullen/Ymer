@@ -91,8 +91,22 @@ def _date_key(value: str, bucket: DateBucket) -> tuple[str, str]:
             return str(day.year), str(day.year)
 
 
-def _groups_of(prop: DatabaseProperty | None, value: Any, bucket: DateBucket) -> list[_Group]:
-    """The groups one row's value puts it in. An empty value gives the "No value" group."""
+def _option_index(prop: DatabaseProperty | None) -> dict[str, tuple[int, dict]]:
+    """Option id -> (where it comes among the options, the option) of a select."""
+    options = prop.config.get("options", []) if prop is not None else []
+    return {o["id"]: (i, o) for i, o in enumerate(options)}
+
+
+def _groups_of(
+    prop: DatabaseProperty | None,
+    value: Any,
+    bucket: DateBucket,
+    index: dict[str, tuple[int, dict]],
+) -> list[_Group]:
+    """The groups one row's value puts it in. An empty value gives the "No value" group.
+
+    ``index`` is :func:`_option_index` of the property, made once for the chart. Made
+    again for every row, a select with thousands of options took a minute to chart."""
     if prop is None:
         return [_Group(key="all", label="All rows")]
     t = prop.type
@@ -109,8 +123,6 @@ def _groups_of(prop: DatabaseProperty | None, value: Any, bucket: DateBucket) ->
     if value is None or value == "" or value == []:
         return empty
     if t in {T.SELECT, T.MULTI_SELECT}:
-        options = prop.config.get("options", [])
-        index = {o["id"]: (i, o) for i, o in enumerate(options)}
         ids = value if isinstance(value, list) else [value]
         found = [
             _Group(
@@ -157,7 +169,11 @@ def _groups_of(prop: DatabaseProperty | None, value: Any, bucket: DateBucket) ->
             return empty
         return [_Group(key=key, label=label, order=(0, key))]
     if isinstance(value, list):  # rollup "show original"
-        return [_Group(key=str(v), label=str(v), order=(0, str(v).lower())) for v in value] or empty
+        # Ordered as text is below: a formula can be a list in one row and a number or
+        # a text in the next, and the groups of both are sorted together.
+        return [
+            _Group(key=str(v), label=str(v), order=(0, 1, str(v).lower())) for v in value
+        ] or empty
     if isinstance(value, bool):
         value = "Yes" if value else "No"
     if isinstance(value, int | float):
@@ -215,18 +231,23 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
     x_prop = by_id.get(str(config.x)) if config.x else None
     split_prop = by_id.get(str(config.split_by)) if config.split_by else None
     measure_key = str(config.measure) if config.measure else None
+    x_index, split_index = _option_index(x_prop), _option_index(split_prop)
 
     x_groups: dict[str | None, _Group] = {}
     s_groups: dict[str | None, _Group] = {}
-    # (x key, series key) -> (numbers, row count)
-    cells: dict[tuple, tuple[list[float], int]] = defaultdict(lambda: ([], 0))
+    # (x key, series key) -> [numbers, row count]. Added to in place: a new list of
+    # numbers for every row copied all the earlier ones, and a chart that summed 80 000
+    # rows in one group took nine seconds, where counting them took two.
+    cells: dict[tuple, list] = defaultdict(lambda: [[], 0])
 
     for lr in rows:
         xs = _groups_of(
-            x_prop, lr.values.get(str(config.x)) if x_prop else None, config.date_bucket
+            x_prop, lr.values.get(str(config.x)) if x_prop else None, config.date_bucket, x_index
         )
         ss = (
-            _groups_of(split_prop, lr.values.get(str(config.split_by)), config.date_bucket)
+            _groups_of(
+                split_prop, lr.values.get(str(config.split_by)), config.date_bucket, split_index
+            )
             if split_prop
             else [_Group(key="value", label="")]
         )
@@ -235,11 +256,10 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
             x_groups.setdefault(xg.key, xg)
             for sg in ss:
                 s_groups.setdefault(sg.key, sg)
-                numbers, count = cells[(xg.key, sg.key)]
-                cells[(xg.key, sg.key)] = (
-                    numbers + [number] if number is not None else numbers,
-                    count + 1,
-                )
+                cell = cells[(xg.key, sg.key)]
+                if number is not None:
+                    cell[0].append(number)
+                cell[1] += 1
 
     if config.hide_empty:
         x_groups.pop(None, None)
@@ -255,9 +275,24 @@ def chart_data(props: list[DatabaseProperty], rows: list[LoadedRow], config: Cha
         return _aggregate(config.aggregate, numbers, count)
 
     if config.sort != "x" and x_list:
+        # A group's total is added up over the series it has rows in. Asking every
+        # series about every group is groups x series, and there can be as many of
+        # each as there are rows. In the order of the series, as before: fractions can
+        # add up to another total in another order.
+        rank = {s.key: i for i, s in enumerate(series_list)}
+        found: dict[str | None, list[int]] = defaultdict(list)
+        for x_key, s_key in cells:
+            if s_key in rank:
+                found[x_key].append(rank[s_key])
 
         def total(g: _Group) -> float:
-            return sum(value(g.key, s.key) or 0 for s in series_list)
+            parts = [value(g.key, series_list[i].key) or 0 for i in sorted(found[g.key])]
+            try:
+                return sum(parts)
+            except OverflowError:
+                # Whole numbers that add up to more than the largest fraction, and then
+                # a fraction. Added up as fractions, the total is infinity.
+                return sum(map(float, parts))
 
         x_list.sort(key=total, reverse=config.sort == "value_desc")
     x_list = x_list[: config.limit]

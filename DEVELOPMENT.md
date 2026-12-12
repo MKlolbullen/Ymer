@@ -279,9 +279,11 @@ database, editors change its rows, properties and views.
     `reverse_of`; it reads and writes the same links from the other side. Deleting either
     half deletes both. Relation values are written as row ids and read as `[{id, title}]`;
     `title` is null when the reader cannot see the related database.
-  - Rollups (`count`, `count_values`, `count_unique`, `sum`, `average`, `min`, `max`,
-    `percent_checked`, `show_original`) are computed on read over one relation. A rollup
-    over a database the reader cannot see is empty. Rollups of rollups are refused.
+  - Rollups (`count`, `count_values`, `count_unique`, `sum`, `average`, `median`,
+    `weighted_average`, `min`, `max`, `percent_checked`, `top_option`, `show_original`) are
+    computed on read over one relation, or over two in a row (`through_property_id`). A
+    rollup over a database the reader cannot see is empty. A rollup can read another rollup
+    or a formula; long chains are computed a stretch at a time and share the read's limits.
   - `database_views`: table or board, with `config` = `{sorts, filters, group_by, hidden,
     widths}`. `GET .../rows?view_id=` applies the filters (all must match) and sorts; empty
     values sort last. Filtering and sorting run in Python over the loaded rows so computed
