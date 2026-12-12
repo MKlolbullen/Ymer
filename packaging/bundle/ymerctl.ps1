@@ -11,7 +11,11 @@
 # The copy is a cast, not "$_": typed in a session, a word that looks like a number
 # arrives as a number, and only a cast gives back what was typed (30s, 1.10, 007) where
 # "$_" would print the number (30, 1.1, 7).
-$Words = @($args | ForEach-Object { [string] $_ })
+# A comma typed in a session makes a list of the words around it. They are put back
+# together with the comma (TAGS=a,b), where the cast would join them with a space. A
+# number in such a list has lost what was typed by then (1.10,2.20 arrives as 1.1,2.2),
+# so a value like that needs quotes.
+$Words = @($args | ForEach-Object { if ($_ -is [array]) { $_ -join "," } else { [string] $_ } })
 # "menu" before a command is how the Stop and Update shortcuts run it. Their window closes
 # when the script ends, so after an error it waits for Enter, as "launch" does.
 $Pause = $Words.Count -gt 0 -and $Words[0] -eq "menu"

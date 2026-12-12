@@ -290,6 +290,10 @@ try {
   # docker must still get what was typed, not the number printed again (30, 1.1, 7).
   Test-Case "compose logs --since 30s 1.10 007, typed in a session" `
     @("compose", "logs", "--since", "30s", "1.10", "007") 0 @("info", "$Compose logs --since 30s 1.10 007") -Captured
+  # Typed in a session, a comma makes a list out of one word. docker must get the word
+  # with its comma, not the parts with a space between them.
+  Test-Case "compose run -e TAGS=a,b web, typed in a session" @("compose", "run", "-e", "TAGS=a,b", "web") 0 `
+    @("info", "$Compose run -e TAGS=a,b web") -Captured
   Test-Case "launch" @("launch") 0 ($up + $Opened)
   Test-Case "url" @("url") 0 @() -Output ([regex]::Escape($OpenUrl))
   Test-Case "help" @("help") 0 @() -Output "Usage"
@@ -366,5 +370,5 @@ if ($Failures.Count) {
   $Failures | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
   exit 1
 }
-if ($Checked -lt 40) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 41) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"
