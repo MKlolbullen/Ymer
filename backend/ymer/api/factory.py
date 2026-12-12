@@ -92,7 +92,7 @@ from ymer.factory.packs import PackError, get_pack
 from ymer.factory.plan import PlanError, run_view
 from ymer.factory.releases import delivery_json
 from ymer.factory.runner import recover, sandbox_for, start_inline
-from ymer.factory.side_effects import UNRESOLVED_STATUSES, effect_json
+from ymer.factory.side_effects import UNRESOLVED_STATUSES, effect_json, unresolved
 from ymer.factory.side_effects import resolve as resolve_effect
 from ymer.factory.stacks import STACKS, stacks_json
 from ymer.factory.states import EndReason, move
@@ -909,9 +909,18 @@ def build_json(project: FactoryProject) -> dict:
         .order_by(FactoryRun.created_at.desc())
         .limit(1)
     ).first()
+    unresolved = db_session.scalars(
+        select(FactorySideEffect)
+        .where(
+            FactorySideEffect.factory_id == project.page_id,
+            FactorySideEffect.status.in_(UNRESOLVED_STATUSES),
+        )
+        .order_by(FactorySideEffect.created_at.desc())
+    ).all()
     sandbox = sandbox_for(current_app)
     return {
         "latest_run": run_json(latest) if latest else None,
+        "unresolved_changes": [effect_json(effect) for effect in unresolved],
         "file_count": db_session.scalar(
             select(func.count()).where(FactoryFile.factory_id == project.page_id)
         ),
@@ -935,17 +944,7 @@ def start_run(workspace_id: uuid.UUID, page_id: uuid.UUID):
         raise Conflict("Approve the architecture and its tasks before building.")
     if _active_run(project) is not None:
         raise Conflict("A build is already running.")
-    if (
-        db_session.scalar(
-            select(FactorySideEffect.id)
-            .where(
-                FactorySideEffect.factory_id == project.page_id,
-                FactorySideEffect.status.in_(UNRESOLVED_STATUSES),
-            )
-            .limit(1)
-        )
-        is not None
-    ):
+    if unresolved(db_session, project.page_id) is not None:
         raise Conflict("Reconcile unresolved connector changes before starting another build.")
     chat = factory_ai(project, "build").chat
     if chat is None:
@@ -1079,7 +1078,7 @@ def get_run(workspace_id: uuid.UUID, page_id: uuid.UUID, run_id: uuid.UUID):
         has_more=more,
         stage=project.stage,
         plan=run_view(db_session, run),
-        # Outside changes an attempt sent without hearing back (ymer/factory/side_effects.py).
+        # Kept for clients that poll a single build's endpoint.
         unresolved_changes=[effect_json(e) for e in effects],
     )
 

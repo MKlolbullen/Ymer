@@ -2,9 +2,12 @@
 """The agent runtime: driver contracts and terminal states, the toolbox and its policy,
 skills, and MCP connectors (catalog, client, builds that call them, revocation)."""
 
+import http.client
 import json
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +17,7 @@ from tests.test_factory import _approved_brief, team  # noqa: F401 (fixture)
 from tests.test_factory_build import _events, _planned
 from ymer.ai.providers import AiError, AiRefused, OpenAICompatibleProvider
 from ymer.factory import build as build_mod
+from ymer.factory import side_effects
 from ymer.factory.agent import (
     TOOLS,
     AnthropicAgent,
@@ -21,7 +25,7 @@ from ymer.factory.agent import (
     driver_for,
     start_session,
 )
-from ymer.factory.build import Budgets, RunFailed, RunStopped, work_on_task
+from ymer.factory.build import Budgets, RunFailed, RunStopped, TaskCancelled, work_on_task
 from ymer.factory.lease import LeaseLost
 from ymer.factory.mcp import ConnectorError, parse_connectors
 from ymer.factory.mcp.client import McpClient, McpError, result_text
@@ -40,6 +44,7 @@ from ymer.factory.runtime.protocol import (
 )
 from ymer.factory.runtime.run_tools import RunTools, tool_name, wrap_output
 from ymer.factory.runtime.toolbox import Effect, Tool, Toolbox
+from ymer.factory.scheduler import Scheduler
 from ymer.factory.skills import (
     SkillError,
     catalog,
@@ -466,6 +471,36 @@ def test_client_timeout_covers_the_whole_answer():
         assert time.monotonic() - started < 2
 
 
+@pytest.mark.parametrize("phase", ["open", "json", "sse"])
+def test_client_converts_incomplete_http_reads(phase):
+    class Response:
+        status = 200
+        headers = {"content-type": "text/event-stream" if phase == "sse" else "application/json"}
+        closed = False
+
+        def read(self, size):
+            raise http.client.IncompleteRead(b"partial")
+
+        def readline(self, size):
+            raise http.client.IncompleteRead(b"partial")
+
+        def close(self):
+            self.closed = True
+
+    response = Response()
+    client = McpClient("http://example.test")
+
+    def open_response(*args, **kwargs):
+        if phase == "open":
+            raise http.client.IncompleteRead(b"partial")
+        return response
+
+    client._open = open_response
+    with pytest.raises(McpError, match="cut off"):
+        client.call_tool("write", {})
+    assert response.closed is (phase != "open")
+
+
 def test_client_keeps_server_error_text_out_of_its_errors():
     with serve(FakeMcp()) as base, McpClient(f"{base}/leaky") as client:
         client.initialize()
@@ -544,6 +579,126 @@ def test_result_text_clips_and_describes_other_content():
         40,
     )
     assert error and text.startswith("[image content omitted]") and "cut" in text
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {},
+        {"isError": False},
+        {"content": [], "isError": "false"},
+        {"content": [], "isError": None},
+        {"content": [], "isError": 0},
+    ],
+)
+def test_malformed_write_reply_requires_reconciliation(result, monkeypatch):
+    [connector] = parse_connectors(_entry(), environ={})
+    tools = _run_tools({})
+    effect = SimpleNamespace(id=uuid.uuid4(), connector="docs", tool="write")
+    prior = SimpleNamespace(effect=effect, replay=None)
+    monkeypatch.setattr(run_tools_mod.side_effects, "begin", lambda *a, **kw: prior)
+    monkeypatch.setattr(run_tools_mod, "check_lease", lambda session: None)
+    monkeypatch.setattr(
+        run_tools_mod.side_effects, "finish", lambda *a, **kw: pytest.fail("finished unknown write")
+    )
+    tools.session = NoSession()
+    tools.clients[connector.id] = SimpleNamespace(call_tool=lambda *a: result)
+    remote = SimpleNamespace(name="write")
+    with pytest.raises(side_effects.ReconcileRequired) as caught:
+        tools._connector_handler(connector, remote, writes=True)(ToolCall("c", "write", {}))
+    assert caught.value.effect_id == effect.id
+
+
+def test_incomplete_write_reply_requires_reconciliation(monkeypatch):
+    [connector] = parse_connectors(_entry(), environ={})
+    tools = _run_tools({})
+    effect = SimpleNamespace(id=uuid.uuid4(), connector="docs", tool="write")
+    monkeypatch.setattr(
+        run_tools_mod.side_effects,
+        "begin",
+        lambda *a, **kw: SimpleNamespace(effect=effect, replay=None),
+    )
+    monkeypatch.setattr(run_tools_mod, "check_lease", lambda session: None)
+    monkeypatch.setattr(
+        run_tools_mod.side_effects, "finish", lambda *a, **kw: pytest.fail("finished unknown write")
+    )
+    tools.session = NoSession()
+    client = McpClient("http://example.test")
+
+    def incomplete(*args, **kwargs):
+        raise http.client.IncompleteRead(b"partial")
+
+    client._open = incomplete
+    tools.clients[connector.id] = client
+    with pytest.raises(side_effects.ReconcileRequired) as caught:
+        tools._connector_handler(connector, SimpleNamespace(name="write"), writes=True)(
+            ToolCall("c", "write", {})
+        )
+    assert caught.value.effect_id == effect.id
+
+
+def test_result_text_accepts_empty_content_and_boolean_error():
+    assert result_text({"content": []}, 100) == ("(no output)", False)
+    assert result_text({"content": [], "isError": False}, 100) == ("(no output)", False)
+    assert result_text({"content": [], "isError": True}, 100) == ("(no output)", True)
+
+
+@pytest.mark.parametrize("reconcile", [True, False])
+def test_waiting_connector_is_cancelled_under_lock(reconcile):
+    entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.cancel = threading.Event()
+    lock = threading.RLock()
+
+    class SignallingLock:
+        def __enter__(self):
+            if threading.current_thread().name == "waiting-connector":
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    scheduler.lock = SignallingLock()
+    calls = []
+
+    def call_tool(call):
+        calls.append(call.id)
+        if call.id == "first":
+            entered.set()
+            assert release.wait(5)
+            if reconcile:
+                raise side_effects.ReconcileRequired(
+                    SimpleNamespace(id=uuid.uuid4(), connector="docs", tool="write")
+                )
+        return ToolResult(call.id, "ok")
+
+    scheduler.toolbox = SimpleNamespace(
+        tools={"remote": SimpleNamespace(source="connector")}, call=call_tool
+    )
+
+    def second():
+        threading.current_thread().name = "waiting-connector"
+        return scheduler._call_tool(ToolCall("second", "remote", {}))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(scheduler._call_tool, ToolCall("first", "remote", {}))
+        try:
+            assert entered.wait(5)
+            other = pool.submit(second)
+            assert waiting.wait(5)
+            if not reconcile:
+                scheduler.cancel.set()
+        finally:
+            release.set()
+        if reconcile:
+            with pytest.raises(side_effects.ReconcileRequired):
+                first.result(timeout=5)
+        else:
+            first.result(timeout=5)
+        with pytest.raises(TaskCancelled):
+            other.result(timeout=5)
+    assert scheduler.cancel.is_set() and calls == ["first"]
 
 
 def test_connector_names_and_output_wrapping():

@@ -73,6 +73,19 @@ def root_run_id(run: FactoryRun) -> uuid.UUID:
     return uuid.UUID(root) if root else run.id
 
 
+def unresolved(
+    session: Session, factory_id: uuid.UUID, *, root: uuid.UUID | None = None
+) -> FactorySideEffect | None:
+    """Find an uncertain change in a factory, optionally limited to one retry chain."""
+    query = select(FactorySideEffect).where(
+        FactorySideEffect.factory_id == factory_id,
+        FactorySideEffect.status.in_(UNRESOLVED_STATUSES),
+    )
+    if root is not None:
+        query = query.where(FactorySideEffect.root_run_id == root)
+    return session.scalars(query.order_by(FactorySideEffect.created_at).limit(1)).first()
+
+
 def begin(
     session: Session,
     run: FactoryRun,

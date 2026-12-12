@@ -401,6 +401,7 @@ export type Factory = {
   plan_approved_by: Person | null;
   build: {
     latest_run: FactoryRun | null;
+    unresolved_changes: SideEffect[];
     file_count: number;
     sandbox: string | null;
   };
@@ -780,10 +781,11 @@ export function useFactoryMutations(workspaceId: string, pageId: string) {
     resolveSideEffect: useMutation({
       mutationFn: ({ id, made }: { id: string; made: boolean }) =>
         api<{ side_effect: SideEffect }>(`${url}/side-effects/${id}`, { method: "POST", json: { made } }),
-      onSuccess: () =>
+      onSuccess: () => {
         void qc.invalidateQueries({
           queryKey: factoryKey(workspaceId, pageId),
-        }),
+        });
+      },
     }),
   };
 }

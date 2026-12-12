@@ -13,6 +13,7 @@ import pytest
 
 from tests.test_factory import _approved_brief, team  # noqa: F401 (fixture)
 from ymer.db import db_session
+from ymer.factory import side_effects
 from ymer.factory.build import read_tasks
 from ymer.factory.ci import files_hash
 from ymer.factory.ci_scripts import CI_DIR, STEPS, ci_files, step_command
@@ -364,6 +365,51 @@ def test_auto_fix_builds_until_its_limit(app, client, team):
     # Turning auto-fix on again resets its tries.
     data = client.put(url, json={"auto_fix": True}, headers=h).get_json()["factory"]
     assert data["checks"]["fix_streak"] == 0
+
+
+@pytest.mark.parametrize("status", ["pending", "failed"])
+def test_auto_fix_waits_for_unresolved_connector_changes(app, client, team, status):
+    app.extensions["ymer_factory_sandbox"] = FailingSmoke()
+    h = team.editor.headers
+    data = _build(app, client, team)
+    with app.app_context():
+        run = db_session.query(FactoryRun).filter_by(factory_id=_factory_id(team)).one()
+        effect = side_effects.begin(
+            db_session, run, task_key=0, connector="gh", tool="write", arguments={}
+        ).effect
+        effect.status = status
+        effect_id = effect.id
+        db_session.commit()
+    client.put(f"{team.url}/checks/settings", json={"auto_fix": True}, headers=h)
+    assert client.post(f"{team.url}/checks", headers=h).status_code == 202
+    assert work_once(app)
+    data = client.get(team.url, headers=h).get_json()["factory"]
+    assert "Auto-fix skipped" in data["checks"]["latest"]["summary"]
+    assert "reconcile unresolved connector changes" in data["checks"]["latest"]["summary"]
+    assert data["checks"]["fix_streak"] == 0
+    with app.app_context():
+        latest = (
+            db_session.query(FactoryCiRun)
+            .filter_by(factory_id=_factory_id(team))
+            .order_by(FactoryCiRun.number.desc())
+            .first()
+        )
+        assert latest.fix_run_id is None
+        assert db_session.query(FactoryRun).filter_by(factory_id=_factory_id(team)).count() == 1
+        tasks = read_tasks(db_session, uuid.UUID(data["tasks"]["id"]))
+        assert next(t for t in tasks if t["title"].startswith("Fix failing checks"))["status"] == (
+            "To do"
+        )
+    assert (
+        client.post(
+            f"{team.url}/side-effects/{effect_id}", json={"made": True}, headers=h
+        ).status_code
+        == 200
+    )
+    assert client.post(f"{team.url}/checks", headers=h).status_code == 202
+    assert work_once(app)
+    with app.app_context():
+        assert db_session.query(FactoryRun).filter_by(factory_id=_factory_id(team)).count() > 1
 
 
 def test_checks_see_exactly_the_files_released(app, client, team):
