@@ -582,7 +582,7 @@ jobs:
           ./ymerctl check > check.txt || true
           grep 'ok .*alerts have somewhere to go' check.txt
           ./ymerctl compose down -v
-      - name: Keep a switched-off worker running and report a side service that cannot start
+      - name: Keep a switched-off worker running, report a side service that cannot start, stop a switched-off one
         run: |
           cd "run/ymer-server-$VERSION"
           # With builds off the Factory worker still deploys, serves previews and sends
@@ -601,8 +601,14 @@ jobs:
           cat start.err
           [ "$rc" = 3 ]
           grep -q 'did not stay up: caddy ' start.err
-          ./ymerctl compose rm -sf caddy
+          # HTTPS switched off again: Compose leaves the services of a profile that is off
+          # alone, but stop must stop Caddy all the same, and the next start removes it.
           sed -i -e '/^YMER_DOMAIN=ymer.example.com$/d' -e '/^YMER_FACTORY_SANDBOX=off$/d' ymer.env
+          caddy_state() { ./ymerctl compose --profile tls ps -a --format '{{.State}}' caddy; }
+          ./ymerctl stop
+          [ "$(caddy_state)" = exited ]
+          ./ymerctl start
+          [ -z "$(caddy_state)" ]
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:

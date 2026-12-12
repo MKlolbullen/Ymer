@@ -330,6 +330,8 @@ monitoring_services="prometheus alertmanager grafana node-exporter postgres-expo
 # (YMER_AI_EMBEDDING_PROVIDER=off, YMER_FACTORY_SANDBOX=off) a worker stays up and idle;
 # the Factory worker is also what deploys, serves previews and sends queued email.
 worker_services="ai-worker factory-worker"
+# Every profile in compose.yaml.
+all_profiles="tls,monitoring"
 
 profile_on() { case ",$COMPOSE_PROFILES," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
@@ -338,6 +340,12 @@ app_services() {
   profile_on tls && s="caddy $s"
   echo "$s"
 }
+
+# Run compose with every profile switched on: it leaves the services of a profile that is
+# off alone, so stopping or removing Caddy and monitoring that were started before they
+# were switched off in the settings needs this. In a subshell, because an assignment in
+# front of a function call outlives the call in some shells (bash before 5.1 as sh).
+compose_all() { (export COMPOSE_PROFILES="$all_profiles"; compose "$@"); }
 
 # "<service> <state> <restarts>" for each container of the given services.
 container_states() {
@@ -369,6 +377,15 @@ start() {
   init >/dev/null
   prepare
   echo "Starting Ymer (the first start downloads about 1 GB of images)..."
+  # Take away Caddy and monitoring that were started before they were switched off in
+  # the settings: left alone they run on, Caddy still answering on ports 80 and 443.
+  off=""
+  profile_on tls || off="caddy"
+  profile_on monitoring || off="$off $monitoring_services"
+  if [ -n "$off" ]; then
+    # shellcheck disable=SC2086
+    compose_all rm -sf $off >/dev/null 2>&1 || true
+  fi
   compose up -d --wait --wait-timeout 600 web
   extra="$worker_services"
   profile_on tls && extra="$extra caddy"
@@ -712,8 +729,8 @@ cmd=${1:-help}
 case $cmd in
   init) init ;;
   start|up) start ;;
-  stop|down) need_docker; prepare; compose stop ;;
-  restart) need_docker; prepare; compose stop; start ;;
+  stop|down) need_docker; prepare; compose_all stop ;;
+  restart) need_docker; prepare; compose_all stop; start ;;
   status|ps) need_docker; prepare; compose ps --all ;;
   logs) need_docker; prepare; compose logs --follow --tail 200 "$@" ;;
   update)

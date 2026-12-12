@@ -43,7 +43,9 @@ random secrets. Edit it and run `ymerctl restart`:
 `ymerctl start` waits until Ymer answers, then watches the services without a health
 check (the workers, and Caddy and the monitoring services when they are on) for 15
 seconds. If one does not stay up it prints that service's log and ends with exit code 3:
-Ymer itself is running, that part is not.
+Ymer itself is running, that part is not. `ymerctl stop` and `restart` also stop Caddy
+and the monitoring services that were switched off in the settings after they had been
+started.
 
 ## Production
 

@@ -289,6 +289,41 @@ class YmerctlTests(unittest.TestCase):
                     STUB_STATES=f"web running 0,api running 0,collab running 0,{up}")
                 self.assertRegex(check.stdout, rf"FAIL  not running, or restarting in a loop: {missing}\n")
 
+    def test_stop_and_restart_stop_what_a_switched_off_profile_left_running(self):
+        # Compose leaves the services of a profile that is off alone: Caddy and monitoring
+        # started before YMER_DOMAIN or YMER_MONITORING was taken away ran on through
+        # `ymerctl stop`, `systemctl stop ymer` and removing the package.
+        for command in ("stop", "down", "restart"):
+            with self.subTest(command=command):
+                self.ymerctl(command, STUB_STATES=WORKERS_UP)
+                stops = [line for line in self.calls().splitlines() if line.endswith(" stop")]
+                self.assertEqual(len(stops), 1, stops)
+                self.assertTrue(stops[0].startswith("profiles=tls,monitoring "), stops)
+
+    def test_start_removes_what_a_switched_off_profile_left_running(self):
+        monitoring = "prometheus alertmanager grafana node-exporter postgres-exporter"
+        self.ymerctl("start", STUB_STATES=WORKERS_UP)
+        calls = self.calls().splitlines()
+        removal = [line for line in calls if " rm " in line]
+        self.assertEqual(len(removal), 1, removal)
+        self.assertTrue(removal[0].startswith("profiles=tls,monitoring "), removal)
+        self.assertTrue(removal[0].endswith(f" rm -sf caddy {monitoring}"), removal)
+        # Before Ymer starts: Caddy may hold a port the new settings give to Ymer.
+        self.assertLess(calls.index(removal[0]), next(i for i, line in enumerate(calls) if " up -d " in line))
+        # Only that call has every profile on: the rest must not start what is off.
+        self.assertEqual([line for line in calls if " compose " in line and not line.startswith("profiles= ")], removal)
+
+        up = f"{WORKERS_UP},caddy running 0," + ",".join(f"{name} running 0" for name in monitoring.split())
+        self.set("YMER_MONITORING=true")
+        self.ymerctl("start", STUB_STATES=up)
+        self.assertRegex(self.calls(), r"(?m)^profiles=tls,monitoring .* rm -sf caddy$")
+        self.set("YMER_DOMAIN=ymer.example.com", "YMER_ACME_EMAIL=ops@example.com")
+        self.ymerctl("start", STUB_STATES=up)
+        self.assertNotIn(" rm ", self.calls())
+        self.set("YMER_MONITORING=false")
+        self.ymerctl("start", STUB_STATES=up)
+        self.assertRegex(self.calls(), rf"(?m)^profiles=tls,monitoring .* rm -sf {monitoring}$")
+
     def test_check_reports_a_restart_loop(self):
         up = "web running 0,api running 0,collab running 0,ai-worker running 0"
         check = self.ymerctl(
