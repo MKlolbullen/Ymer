@@ -20,20 +20,29 @@ DEB = ROOT / "packaging/deb"
 INSTALLER = ROOT / "packaging/vm/install-ymer.sh"
 
 # Answers like `docker`/`docker compose` for what ymerctl asks; everything else succeeds
-# silently. STUB_PS_ALL: a stopped postgres container exists. STUB_RUNNING: services
-# reported as running. STUB_STATES: what `docker inspect` says about the containers
-# ("service state restarts", comma-separated) the first time ymerctl looks, and
-# STUB_STATES_LATER every time after that (default: the same).
+# silently. Each call is logged with the compose profiles it ran under.
+# STUB_PS_ALL: a stopped postgres container exists. STUB_RUNNING: services reported as
+# running. STUB_STATES: what `docker inspect` says about the containers ("service state
+# restarts [container id]", comma-separated) the first time ymerctl looks, and
+# STUB_STATES_LATER every time after that (default: the same). STUB_CORE: the same for
+# the look at Ymer's own services after a failed start ("service state exit-code health").
+# STUB_WAIT_FAILS: `up --wait` fails. STUB_UP_FAILS: services whose `up -d` fails.
 STUB_DOCKER = r"""#!/bin/sh
-printf '%s\n' "$*" >> "$STUB_LOG"
+printf '%s\n' "profiles=${COMPOSE_PROFILES:-} $*" >> "$STUB_LOG"
 case " $* " in
-  *" ps -a -q postgres "*) [ -n "${STUB_PS_ALL:-}" ] && echo 0123456789ab ;;
+  *" ps -a -q postgres ") [ -n "${STUB_PS_ALL:-}" ] && echo 0123456789ab ;;
   *" ps -a -q "*) echo 0123456789ab ;;
   *" ps --services --status running "*) printf '%s\n' ${STUB_RUNNING:-} ;;
+  " inspect "*ExitCode*) printf '%s\n' "${STUB_CORE:-}" | tr , '\n' ;;
   " inspect "*)
     if [ -e "$STUB_LOG.looked" ]; then states=${STUB_STATES_LATER-${STUB_STATES:-}}; else states=${STUB_STATES:-}; fi
     : > "$STUB_LOG.looked"
     printf '%s\n' "$states" | tr , '\n' ;;
+  *" up -d --wait "*) if [ -n "${STUB_WAIT_FAILS:-}" ]; then echo 'service "setup" didn'"'"'t complete successfully: exit 1' >&2; exit 1; fi ;;
+  *" up -d "*)
+    for service in ${STUB_UP_FAILS:-}; do
+      case " $* " in *" $service "*) echo "Bind for 127.0.0.1:3000 failed: port is already allocated" >&2; exit 1 ;; esac
+    done ;;
 esac
 exit 0
 """
