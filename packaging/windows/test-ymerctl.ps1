@@ -177,6 +177,77 @@ function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
   $script:Checked++
 }
 
+# A shortcut's window closes when the script ends, so "menu" and "launch" wait for Enter
+# after an error, and nothing else may wait: the uninstaller runs "stop" hidden and waits
+# for it. On Windows the prompt never shows in redirected output, so the wait is tested by
+# what the process does. Its input is a pipe that stays open and silent, like a window
+# nobody types in. Once the expected docker calls are in the log, all the script has left
+# to do is print, and then wait or leave.
+function Test-Wait([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
+    [int] $InfoExit = 0, [switch] $Waits) {
+  $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
+  $env:DOCKER_STUB_COMPOSE_EXIT = "0"
+  if (Test-Path $Log) { Remove-Item $Log }
+  $start = New-Object System.Diagnostics.ProcessStartInfo
+  $start.FileName = $ShellPath
+  $start.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$Script`" $Arguments"
+  $start.UseShellExecute = $false
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  $modulePath = $env:PSModulePath
+  if ($ClearModulePath) { $env:PSModulePath = $null }
+  try {
+    $p = [System.Diagnostics.Process]::Start($start)
+  } finally {
+    $env:PSModulePath = $modulePath
+  }
+  # Read both in the background, so that the process never blocks on a full pipe.
+  $stdout = $p.StandardOutput.ReadToEndAsync()
+  $stderr = $p.StandardError.ReadToEndAsync()
+  $want = $Calls -join "`n"
+  $giveUp = [DateTime]::UtcNow.AddMinutes(5)
+  while (-not $p.HasExited -and ((Read-DockerLog) -join "`n") -ne $want -and [DateTime]::UtcNow -lt $giveUp) {
+    Start-Sleep -Milliseconds 200
+  }
+  $problems = @()
+  if (-not $Waits) {
+    if (-not $p.WaitForExit(60000)) { $problems += "still running a minute after its last docker call" }
+  } elseif ($p.WaitForExit(5000)) {
+    $problems += "ended without waiting for Enter"
+  } else {
+    # Only the line feed: after a carriage return PowerShell looks for one more character.
+    # Writing fails when the process has just ended after all.
+    try {
+      $p.StandardInput.Write("`n")
+      $p.StandardInput.Close()
+    } catch {
+      $problems += "ended without waiting for Enter"
+    }
+    if (-not $p.WaitForExit(60000)) { $problems += "still running a minute after Enter" }
+  }
+  if (-not $p.HasExited) {
+    $p.Kill()
+    $p.WaitForExit()
+  } elseif ($p.ExitCode -ne $Code) {
+    $problems += "exit code $($p.ExitCode), expected $Code"
+  }
+  $got = Read-DockerLog
+  if (($got -join "`n") -ne $want) {
+    $problems += "docker calls:`n    " + ($got -join "`n    ") + "`n  expected:`n    " + ($Calls -join "`n    ")
+  }
+  if ($problems) {
+    $read = $stdout.Wait(10000) -and $stderr.Wait(10000)
+    $output = if ($read) { $stdout.Result + $stderr.Result } else { "(not read)" }
+    $Failures.Add("$Name`n  " + ($problems -join "`n  ") + "`n  output:`n$output")
+    Write-Host "FAIL $Name" -ForegroundColor Red
+  } else {
+    Write-Host "ok   $Name"
+  }
+  $p.Dispose()
+  $script:Checked++
+}
+
 try {
   # The cases are worth nothing unless "docker" is the stub in the shell under test,
   # started the way the cases start it. Ask that shell to run it and look for the call in
@@ -223,7 +294,7 @@ try {
       -Output "Docker Desktop is not running" -Absent "Press Enter"
   }
   # On Windows both shells write the Read-Host prompt to the console itself, never to
-  # redirected output, so the prompt can only be checked elsewhere.
+  # redirected output, so there the wait is only tested by the Test-Wait cases below.
   $prompt = if ($OnWindows) { "" } else { "(.|\n)*Press Enter to close" }
   Test-Case "launch, Docker not running" @("launch") 1 @("info") -InfoExit 1 `
     -Output "Docker Desktop is not running$prompt"
@@ -234,6 +305,10 @@ try {
     -Output "Docker Desktop is not running$prompt"
   Test-Case "menu update, compose fails" @("menu", "update") 1 @("info", "$Compose pull") -ComposeExit 1 `
     -Output "docker compose pull failed$prompt"
+  Test-Wait "stop, Docker not running, nobody to press Enter" @("stop") 1 @("info") -InfoExit 1
+  Test-Wait "menu stop, nobody to press Enter" @("menu", "stop") 0 @("info", "$Compose stop")
+  Test-Wait "menu stop, Docker not running, waits for Enter" @("menu", "stop") 1 @("info") -InfoExit 1 -Waits
+  Test-Wait "launch, Docker not running, waits for Enter" @("launch") 1 @("info") -InfoExit 1 -Waits
   foreach ($command in "backup", "backups", "restore", "check", "https") {
     Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
   }
@@ -269,5 +344,5 @@ if ($Failures.Count) {
   Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
   exit 1
 }
-if ($Checked -lt 35) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 39) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"
