@@ -133,6 +133,17 @@ def test_set_with_an_unsupported_version_changes_nothing(tmp_path, monkeypatch):
     assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
 
 
+def test_setting_the_current_version_rewrites_nothing(tmp_path, monkeypatch):
+    """A bump may only change version lines. A manifest laid out differently from how
+    `set` writes JSON would be reformatted by the next bump, in lines that have
+    nothing to do with the version."""
+    _copy_tree(tmp_path, monkeypatch)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert version.set_version(version.read_version()) == 0
+    after = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert [str(p.relative_to(tmp_path)) for p in before if after[p] != before[p]] == []
+
+
 def test_python_version_bump_preserves_dependency_graph(tmp_path, monkeypatch):
     _copy_tree(tmp_path, monkeypatch)
     before = tomllib.loads(version.PY_LOCK.read_text())

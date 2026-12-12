@@ -37,10 +37,14 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["xdg-utils"]
+        "depends": [
+          "xdg-utils"
+        ]
       },
       "rpm": {
-        "depends": ["xdg-utils"]
+        "depends": [
+          "xdg-utils"
+        ]
       }
     },
     "macOS": {
