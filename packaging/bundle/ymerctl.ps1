@@ -140,6 +140,9 @@ function Start-Ymer {
   Initialize-Settings
   Write-Host "Starting Ymer (the first start downloads about 1 GB of images)..."
   Invoke-Compose up -d --wait --wait-timeout 600 web
+  # Both workers, also when YMER_FACTORY_SANDBOX or YMER_AI_EMBEDDING_PROVIDER is off: they
+  # stay up then, and the Factory worker is also what deploys, serves previews and retries
+  # email.
   Invoke-Compose up -d ai-worker factory-worker
   Write-Host "Ymer is running at $(Get-Url)" -ForegroundColor Green
 }

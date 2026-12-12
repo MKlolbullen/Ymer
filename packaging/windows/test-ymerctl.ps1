@@ -309,6 +309,21 @@ try {
   Test-Wait "menu stop, nobody to press Enter" @("menu", "stop") 0 @("info", "$Compose stop")
   Test-Wait "menu stop, Docker not running, waits for Enter" @("menu", "stop") 1 @("info") -InfoExit 1 -Waits
   Test-Wait "launch, Docker not running, waits for Enter" @("launch") 1 @("info") -InfoExit 1 -Waits
+  # Both workers are started whatever the settings say. With builds off the Factory worker
+  # still deploys, serves previews and retries email, so leaving it out or removing it
+  # would stop those too.
+  $settings = [System.IO.File]::ReadAllText($EnvFile)
+  $bothOff = $settings
+  foreach ($name in "YMER_FACTORY_SANDBOX", "YMER_AI_EMBEDDING_PROVIDER") {
+    if ($settings -notmatch "(?m)^$name=fake$") { throw "'init' no longer writes $name=fake, which this case switches off" }
+    $bothOff = $bothOff.Replace("$name=fake", "$name=off")
+  }
+  try {
+    [System.IO.File]::WriteAllText($EnvFile, $bothOff)
+    Test-Case "start, Factory and embeddings off" @("start") 0 $up -Output "Ymer is running"
+  } finally {
+    [System.IO.File]::WriteAllText($EnvFile, $settings)
+  }
   foreach ($command in "backup", "backups", "restore", "check", "https") {
     Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
   }
@@ -344,5 +359,5 @@ if ($Failures.Count) {
   Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
   exit 1
 }
-if ($Checked -lt 39) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 40) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"
