@@ -497,6 +497,35 @@ def register_cli(app: Flask) -> None:
         if out:
             Path(out).write_text(json.dumps(report, indent=2) + "\n", "utf-8")
 
+    @app.cli.command("factory-skills-package")
+    @click.option(
+        "--out",
+        type=click.Path(file_okay=False),
+        help="The plugins folder to write (default: plugins/ at the top of the repository).",
+    )
+    @click.option("--check", is_flag=True, help="Only report files that are out of date.")
+    def factory_skills_package(out: str | None, check: bool) -> None:
+        """Package the built-in skills as a Claude Code and Codex plugin (YM-06-02)."""
+        from pathlib import Path
+
+        from ymer.factory.skills import catalog
+        from ymer.factory.skills.package import stale, write
+
+        root = Path(out) if out else Path(__file__).resolve().parents[2] / "plugins"
+        skills = catalog(None)  # the built-in skills only, never an admin's own folders
+        if check:
+            behind = stale(root, skills)
+            for rel in behind:
+                click.echo(f"out of date: {rel}")
+            if behind:
+                raise click.ClickException(
+                    "The skills plugin is out of date: run flask factory-skills-package."
+                )
+            click.echo(f"{root} is up to date ({len(skills)} skills).")
+            return
+        for rel in write(root, skills):
+            click.echo(f"wrote {rel}")
+
     @app.cli.command("factory-bench")
     @click.option("--builds", default=4, show_default=True, type=click.IntRange(1, 200))
     @click.option(

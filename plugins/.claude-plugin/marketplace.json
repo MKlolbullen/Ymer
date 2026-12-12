@@ -1,0 +1,15 @@
+{
+  "name": "ymer",
+  "description": "Skills from Ymer for Claude Code.",
+  "owner": {
+    "name": "Ymer"
+  },
+  "plugins": [
+    {
+      "name": "ymer-skills",
+      "source": "./ymer-skills",
+      "description": "Ymer's build playbooks (planning, implementation, architecture, security review, test gaps, handoff) for working on an app Ymer built or on any repository.",
+      "version": "1.6.6"
+    }
+  ]
+}

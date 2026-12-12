@@ -182,6 +182,14 @@ class Settings(BaseSettings):
     # list (see ymer/factory/mcp/__init__.py). Header values are named by environment
     # variable, never written here.
     mcp_servers: str | None = None
+    # Ymer's own MCP gateway (ymer.mcp, POST /api/mcp): AI clients such as Claude Code or
+    # Codex read a workspace's Factory projects with a person's scoped token. false turns
+    # the gateway off (every call answers 404; tokens are kept). Tokens last
+    # mcp_token_days unless made shorter, and a token is refused after
+    # mcp_rate_limit calls a minute.
+    mcp_gateway: bool = True
+    mcp_token_days: int = Field(default=30, ge=1, le=365)
+    mcp_rate_limit: int = Field(default=120, ge=1)
     # Run builds in the request that starts them (development) instead of in
     # `flask --app wsgi factory-worker`.
     factory_run_inline: bool = False
