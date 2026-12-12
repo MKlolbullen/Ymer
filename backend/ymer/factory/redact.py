@@ -5,16 +5,21 @@ of them can carry a secret: a key the agent found in an environment variable, a 
 a URL, a private key a test printed. :func:`redact` replaces, before a line is stored:
 
 - every value Ymer itself holds as a secret (settings whose names say key, secret, token
-  or password, the environment variables that hold connector headers, and other
-  environment variables named like secrets), wherever it appears;
+  or password, the environment variables that hold connector headers or the keys of the
+  model catalog, and other environment variables named like secrets), wherever it
+  appears;
 - strings shaped like well-known credentials (provider API keys, GitHub and GitLab
   tokens, AWS access keys, Slack tokens, JWTs, private key blocks), passwords in URLs,
   ``Authorization`` values and ``password=...``-style assignments.
 
 The patterns are deliberately broad: a log line with a false positive is still useful,
 a leaked key is not.
+
+The summary a model gives when it ends a task is kept outside the log (on the attempt,
+in later tasks' notes); ``build.work_on_task`` passes it through :func:`redact` too.
 """
 
+import json
 import os
 import re
 from collections.abc import Iterable
@@ -84,9 +89,30 @@ def _env_secrets(extra_names: Iterable[str] = ()) -> set[str]:
     return values
 
 
+def _catalog_key_names(settings: object | None) -> list[str]:
+    """The environment variables that hold the keys of the model catalog
+    (``api_key_env`` in ``YMER_AI_MODELS``): secrets whatever the admin called them.
+
+    The names are read the way the catalog reads them, without the spaces or line breaks
+    around them: the catalog accepts ``" CODEX_LOGIN "`` and uses the key in
+    ``CODEX_LOGIN``, so that is the variable to mask."""
+    try:
+        items = json.loads(getattr(settings, "ai_models", None) or "[]")
+    except (TypeError, ValueError):  # a bad list is reported elsewhere
+        return []
+    if not isinstance(items, list):
+        return []
+    names = [
+        item["api_key_env"].strip()
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("api_key_env"), str)
+    ]
+    return [name for name in names if name]
+
+
 def known_secrets(settings: object | None = None) -> set[str]:
     """The secret values this process holds: its settings', and the environment's."""
-    names: list[str] = []
+    names: list[str] = _catalog_key_names(settings)
     raw = getattr(settings, "mcp_servers", None)
     if raw:
         try:

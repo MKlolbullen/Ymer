@@ -1,6 +1,7 @@
 """Local chat, embedding and probe contracts against a loopback mock inference server."""
 
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -45,6 +46,20 @@ def endpoint():
                 self.end_headers()
             elif data.get("model") in ("restarting", "unknown"):
                 self.send_error(503 if data["model"] == "restarting" else 404)
+            elif data.get("model") in ("cut", "cut-chunked"):
+                # Half an answer, then the connection is gone (the server died mid-reply).
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if data["model"] == "cut":
+                    self.send_header("Content-Length", "1000")
+                    part = b'{"choices": ['
+                else:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    part = b'd\r\n{"choices": [\r\n'
+                self.end_headers()
+                self.wfile.write(part)
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR)
             elif self.path == "/v1/chat/completions":
                 if "tools" in data:
                     message = {
@@ -155,6 +170,16 @@ def test_a_local_server_that_is_down_or_restarting_is_worth_another_try(endpoint
     down = LocalProvider(model="qwen", base_url="http://127.0.0.1:9", api_key=None, timeout=1)
     with pytest.raises(AiTransient, match="unreachable"):
         down.chat({}, 10)
+
+
+@pytest.mark.parametrize(
+    ("model", "said"), [("cut", "closed the connection"), ("cut-chunked", "unreachable")]
+)
+def test_a_local_answer_cut_off_on_the_way_is_worth_another_try(endpoint, model, said):
+    # The server was reached and then lost: not a bad answer, and not a crash.
+    url, _ = endpoint
+    with pytest.raises(AiTransient, match=said):
+        LocalProvider(model=model, base_url=url, api_key=None, timeout=2).chat({}, 10)
 
 
 @pytest.mark.parametrize(

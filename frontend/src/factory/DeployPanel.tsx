@@ -7,6 +7,7 @@ import { CircleCheck, ExternalLink, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 
 import { Icon } from "@/components/icons";
+import { ApiError } from "@/lib/api";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import type { Page } from "@/lib/types";
 
@@ -445,6 +446,14 @@ export function DeployPanel({
   const actions = useDeployActions(page.workspace_id, page.id);
   const [editing, setEditing] = useState(false);
   const state = deploy.data;
+  // While a worker holds a deploy, a take-down is refused, and so is giving the server
+  // up. The server says when that was why (it knows; the page may be behind, or the
+  // deploy may have ended since): such a take-down was not left unanswered by the
+  // app's server. Any other failure may be, once no deploy is running.
+  const failure = actions.takeDown.error;
+  const refused = failure instanceof ApiError && failure.reason === "deploy_running";
+  const running = state?.deploying?.status === "deploying";
+  const unanswered = !!failure && !refused && !running;
   if (!state) {
     if (!release.deployable || !deploy.isError) return null; // still loading
     return (
@@ -611,8 +620,10 @@ export function DeployPanel({
         </p>
       )}
       {/* A server that no longer exists can never be asked to stop the app, which
-          would leave the factory locked for good. Offered only once asking has failed. */}
-      {actions.takeDown.isError && t?.kind === "ssh" && page.my_role === "owner" && (
+          would leave the factory locked for good. Offered only once asking has failed,
+          not when it was refused because a deploy is running, and not while one is:
+          giving the server up is refused for as long too. */}
+      {unanswered && t?.kind === "ssh" && page.my_role === "owner" && (
         <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
           Is the server gone for good?{" "}
           <button

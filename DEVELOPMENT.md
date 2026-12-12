@@ -970,7 +970,9 @@ hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migrati
   address).
 - **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server, and
   `-previous` there), cancels a queued deploy, and keeps the data volume. While a deploy
-  is running it answers 409: both would act on the same container. A page or workspace
+  is running it answers 409 with `reason: "deploy_running"` in the body: both would act
+  on the same container. By that reason the page tells this refusal from an SSH server
+  that did not answer; only the latter makes it offer to stop tracking the app. A page or workspace
   with a deployed (or deploying) app with a container cannot be deleted until it is
   taken down, since Ymer would forget how to reach it. Deploying an earlier release is the rollback.
 - **TLS**: `GET /api/factory-preview-host?domain=` also answers 200 for names with a live

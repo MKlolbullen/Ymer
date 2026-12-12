@@ -1,6 +1,7 @@
 # ruff: noqa: F811  (fixtures are imported from other test modules)
 """One-step deploy: targets, the deploy proxy, SSH deploys and deploying on acceptance."""
 
+import hashlib
 import io
 import json
 import tarfile
@@ -371,6 +372,10 @@ class FakeServer:
     def running(self) -> bool:
         return any(self.containers.values())
 
+    @staticmethod
+    def container_id(name: str) -> str:
+        return hashlib.sha256(name.encode()).hexdigest()
+
     def answer(self, command: str) -> tuple[int, str]:
         words = command.split()
         if command.startswith("docker version"):
@@ -398,9 +403,16 @@ class FakeServer:
             return 0, "abc123"
         if command.startswith("docker inspect"):
             return 0, "true\n" if self.containers.get(words[-1]) else "false\n"
+        if command.startswith("docker ps") and "--filter" in words:
+            wanted = words[words.index("--filter") + 1].removeprefix("label=ymer.generation=")
+            found = [n for n, (_image, made) in self.identities.items() if made == wanted]
+            return 0, "".join(f"{self.container_id(name)}\n" for name in found)
         if command.startswith("docker rm -f"):
-            self.containers.pop(words[-1], None)
-            self.identities.pop(words[-1], None)
+            ids = {self.container_id(name): name for name in self.containers}
+            for word in words[3:]:  # names, or ids as docker ps gave them
+                name = ids.get(word, word)
+                self.containers.pop(name, None)
+                self.identities.pop(name, None)
             return 0, ""
         if command.startswith("docker stop"):
             if words[-1] not in self.containers:
@@ -652,6 +664,95 @@ def test_ssh_leaves_a_container_it_did_not_start_when_the_last_check_fails(app, 
     assert "running again" not in second.error
     # Reconciling is still the way on, and it clears both names as before.
     server.armed = False
+    response = client.delete(
+        f"{team.url}/deploy?confirm_reconcile=true", headers=team.editor.headers
+    )
+    assert response.status_code == 200
+    assert server.containers == {}
+
+
+class IdentityUnreadable(ReplacedAfterReady):
+    """A server where, once the new release has been started, Docker answers the question
+    of which container holds a name with an error (``blind``), and where someone else may
+    have taken the app's name meanwhile (``replaced``)."""
+
+    def __init__(self, replaced: bool = False, fails: str = "", says: str = "") -> None:
+        BrokenServer.__init__(self, fails=fails)
+        self.replaced, self.says, self.blind = replaced, says, False
+
+    def answer(self, command):
+        if self.blind and command.startswith("docker container inspect --format"):
+            return 1, "Cannot connect to the Docker daemon"
+        if self.blind and self.says and command.startswith("docker ps"):
+            return 0, self.says
+        result = (ReplacedAfterReady if self.replaced else BrokenServer).answer(self, command)
+        if self.armed and command.startswith("docker run"):
+            self.blind = True
+        return result
+
+
+def test_ssh_brings_it_back_when_docker_no_longer_says_what_holds_the_name(
+    app, client, team, caplog
+):
+    server = IdentityUnreadable()
+    with caplog.at_level("WARNING", logger="ymer.factory.deploy.ssh"):
+        container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and "Could not verify" in second.error
+    # The new release went by the label this deploy gave it, never by the app's name.
+    new = FakeServer.container_id(container)
+    listed = f"docker ps --all --quiet --no-trunc --filter label=ymer.generation={second.id}"
+    assert listed in server.commands and f"docker rm -f {new}" in server.commands
+    assert f"docker rm -f {container}" not in server.commands
+    assert "running again" in second.error
+    assert server.containers == {container: True}
+    assert server.identities[container][1] == str(first.id)  # the release before it
+    assert "removing what this deploy started by its label instead (1 found)" in caplog.text
+    assert str(second.id) in caplog.text
+
+
+def test_ssh_leaves_a_container_it_cannot_identify_and_did_not_label(app, client, team):
+    server = IdentityUnreadable(replaced=True)
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and second.stop_reason == deploy.RECONCILE_REQUIRED
+    # Nothing carries this deploy's label, so nothing was removed, renamed or started.
+    after = server.commands[server.commands.index(_started(server)) + 1 :]
+    assert not [c for c in after if c.startswith(("docker rm", "docker rename", "docker start"))]
+    assert server.identities[container] == ("other:latest", "not-ours")
+    assert server.containers == {container: True, f"{container}-previous": False}
+    assert server.identities[f"{container}-previous"][1] == str(first.id)
+    assert "did not start" in second.error and f"{container}-previous" in second.error
+    assert "running again" not in second.error
+
+
+def _started(server: FakeServer) -> str:
+    return next(c for c in server.commands if c.startswith("docker run"))
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [{"fails": "docker ps"}, {"says": "WARNING: Error loading config file\n"}],
+    ids=["refused", "unreadable"],
+)
+def test_ssh_says_so_when_it_could_not_tell_what_to_undo(app, client, team, caplog, broken):
+    server = IdentityUnreadable(**broken)
+    with caplog.at_level("WARNING", logger="ymer.factory.deploy.ssh"):
+        container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and second.stop_reason == deploy.RECONCILE_REQUIRED
+    # Tried on the connection it had and on a new one, and changed nothing on the server.
+    after = server.commands[server.commands.index(_started(server)) + 1 :]
+    assert len([c for c in after if c.startswith("docker ps")]) == 2
+    assert not [c for c in after if c.startswith(("docker rm", "docker rename", "docker start"))]
+    assert server.containers == {container: True, f"{container}-previous": False}
+    assert server.identities[container][1] == str(second.id)
+    # The person is told exactly that, not that starting the old release "failed".
+    assert f"did not say which container is there as {container}" in second.error
+    assert "removed nothing and did not start the release before it again" in second.error
+    assert f"kept, stopped, as {container}-previous" in second.error
+    assert "reconcile the deployment" in second.error
+    assert "Starting the release before it again failed" not in second.error
+    assert "the failed cutover was not undone" in caplog.text and str(second.id) in caplog.text
+    # Reconciling is the way on.
+    server.blind = False
     response = client.delete(
         f"{team.url}/deploy?confirm_reconcile=true", headers=team.editor.headers
     )
@@ -1115,6 +1216,31 @@ def test_giving_a_server_up_waits_for_a_running_deploy_and_needs_ssh(app, client
     assert client.delete(f"{team.url}/deploy", headers=owner).status_code == 409
     assert client.delete(give_up, headers=owner).status_code == 200
     assert deploy.live_deployment(db_session, uuid.UUID(team.factory["id"])) is None
+
+
+def test_a_take_down_refused_for_a_running_deploy_says_which_refusal_it_is(app, client, team):
+    # The page offers to stop tracking the app after a take-down that failed, but not
+    # after this refusal. It cannot tell the two apart by a sentence, so the answer names
+    # its reason.
+    server = FakeServer()
+    _ssh(app, server)
+    _released(app, client, team)
+    _ssh_target(client, team)
+    owner = team.owner.headers
+    take_down = f"{team.url}/deploy"
+    client.post(f"{team.url}/releases/1/deploy", headers=team.editor.headers)
+    held = deploy.claim_next(db_session)
+    for url in (take_down, f"{take_down}?confirm_reconcile=true&abandon_remote=true"):
+        refused = client.delete(url, headers=owner)
+        assert refused.status_code == 409 and "running" in refused.get_json()["message"]
+        assert refused.get_json()["reason"] == "deploy_running"
+    from ymer.factory.runner import deploy_targets_for
+
+    deploy.execute(db_session, held, deploy_targets_for(app), app.extensions["ymer_settings"])
+    # A server that does not answer is a failure of another kind, without that reason.
+    _gone(app, server)
+    failed = client.delete(take_down, headers=owner)
+    assert failed.status_code == 409 and "reason" not in failed.get_json()
 
 
 def test_a_hosted_app_cannot_be_given_up(app, client, team):
