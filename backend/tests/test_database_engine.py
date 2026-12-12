@@ -19,6 +19,7 @@ from tests.test_databases import (  # noqa: F401
     team,
     title_id,
 )
+from ymer import databases
 from ymer.databases import ITEM_SIZE, MAX_COMPUTED, ROLLUP_FUNCTIONS, computed_size, rollup
 from ymer.formulas import LIST_ITEM, STEP
 from ymer.models import DatabaseProperty, Page, PropertyType
@@ -384,6 +385,74 @@ def test_every_compare_of_a_filter_is_counted_as_work(client, team, projects, mo
     monkeypatch.setattr("ymer.databases.MAX_READ_WORK", 3 * (STEP + len("None")) + 1)
     assert names() == []
     assert caplog.text.count("computed more than one read may (view)") == 1
+
+
+def counted(monkeypatch, name):
+    """Counts the calls of a function of ymer.databases, in ``calls[0]``."""
+    real, calls = getattr(databases, name), [0]
+
+    def counting(*args, **kwargs):
+        calls[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(databases, name, counting)
+    return calls
+
+
+def test_the_options_of_a_select_are_looked_up_once_for_a_read(client, team, projects, monkeypatch):
+    # A "top_option" rollup put the options of its target in order again for every row
+    # of its database, linked or not, and every filter of every rollup made their names
+    # again. None of that is counted as work: with 10 000 options, thirty such rollups
+    # held a read of 2 000 rows for half a minute, and nothing was logged.
+    p = projects
+    status = add_property(
+        client,
+        team,
+        team.tasks,
+        name="Status",
+        type="select",
+        config={"options": [{"name": f"o{i}"} for i in range(40)]},
+    )
+    ids = [o["id"] for o in status["config"]["options"]]
+    patch_row(client, team, team.tasks, p.t1["id"], {status["id"]: ids[7]})
+    patch_row(client, team, team.tasks, p.t2["id"], {status["id"]: ids[3]})
+    is_o3 = {"property_id": status["id"], "op": "equals", "value": "O3"}
+    mine = {"property_id": status["id"], "op": "not_equals", "value": {"this": p.p_title}}
+    tops, counts = [], []
+    for i in range(3):
+        tops.append(
+            rollup_of(
+                client, team, p.projects, f"Top {i}", p.reverse["id"], status["id"], "top_option"
+            )
+        )
+        counts.append(
+            rollup_of(
+                client,
+                team,
+                p.projects,
+                f"Count {i}",
+                p.reverse["id"],
+                p.t_title,
+                "count",
+                filters=[is_o3] * 5 + [mine] * 5,
+            )
+        )
+    for _ in range(20):
+        add_row(client, team, p.projects)
+
+    order, names = counted(monkeypatch, "_option_order"), counted(monkeypatch, "_option_names")
+    got = by_title(client, team, p.projects, p.p_title)
+    assert [got["Alpha"][top] for top in tops] == ["o3"] * 3
+    assert [got["Beta"][top] for top in tops] == [None] * 3
+    assert [got["Alpha"][count] for count in counts] == [1] * 3
+    # Once for the property: not for each of 22 rows, 3 rollups or 30 filters.
+    assert (order[0], names[0]) == (1, 1)
+
+    # A view's filters make the names once as well, however many of them there are.
+    view = view_of(client, team, team.tasks, filters=[is_o3] * 20)
+    names[0] = 0
+    assert [r["id"] for r in rows(client, team, team.tasks, view_id=view)] == [p.t2["id"]]
+    assert names[0] == 1
 
 
 def test_what_rollups_return_is_bounded_with_what_formulas_return(

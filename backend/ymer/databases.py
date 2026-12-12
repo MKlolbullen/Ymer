@@ -656,6 +656,8 @@ class Engine:
         self._visible: dict[uuid.UUID, bool] = {}
         self._users: dict[str, str] = {}
         self._members: dict[str, str] | None = None
+        self._names: dict[uuid.UUID, dict[str, str]] = {}
+        self._order: dict[uuid.UUID, dict[str, int]] = {}
         self._work = Work(MAX_READ_WORK)
         self._computed = 0
         self._warned: set[str] = set()
@@ -726,6 +728,21 @@ class Engine:
         if prop.id not in self._links:
             self._links[prop.id] = linked_rows(self.session, prop)
         return self._links[prop.id]
+
+    # A select's options, as rollups look them up. They are made once for each
+    # property: making them is not counted as work, and made again for every row, and
+    # for every rollup and filter that reads the property, thirty rollups of a select
+    # with 10 000 options held a read of 2 000 rows for half a minute.
+
+    def option_names(self, prop: DatabaseProperty) -> dict[str, str]:
+        if prop.id not in self._names:
+            self._names[prop.id] = _option_names(prop)
+        return self._names[prop.id]
+
+    def option_order(self, prop: DatabaseProperty) -> dict[str, int]:
+        if prop.id not in self._order:
+            self._order[prop.id] = _option_order(prop)
+        return self._order[prop.id]
 
     # people
 
@@ -934,7 +951,7 @@ class Engine:
             return empty  # a filter on a property that no longer exists
         values_of = self.plain_column(target)
         weights_of = self.plain_column(weight) if weight is not None else {}
-        options = [o["name"] for o in target.config.get("options", [])]
+        order = self.option_order(target) if function == "top_option" else None
 
         # Work is counted as formulas count it: a step for each row a relation leads
         # to, every compare of a filter (_condition), and a list item for each value
@@ -970,7 +987,7 @@ class Engine:
             else:
                 if self._work.left > 0:
                     out[row.id] = self._kept(
-                        prop, rollup(function, values, len(reached), pairs=pairs, options=options)
+                        prop, rollup(function, values, len(reached), pairs=pairs, order=order)
                     )
         return out
 
@@ -986,7 +1003,7 @@ class Engine:
         if not nested_within(value, FILTER_VALUE_LEVELS):
             return None  # stored before values were checked: it cannot be compared
         column = self.column(prop)
-        names = _option_names(prop)
+        names = self.option_names(prop)
         if isinstance(value, dict) and "this" in value:
             mine = self.prop(here_db, value.get("this"))
             if mine is None:
@@ -1189,11 +1206,16 @@ def rollup(
     *,
     pairs: list[tuple[Any, Any]] | None = None,
     options: list[str] | None = None,
+    order: dict[str, int] | None = None,
 ) -> Any:
     """One value of a rollup. A result too large to be a number is empty: a stored
-    number can be close to the largest there is, and two of those add up to more."""
+    number can be close to the largest there is, and two of those add up to more.
+
+    "top_option" needs the target's option names: ``options``, in the property's
+    order, or ``order`` (:func:`_option_order`), which a caller with many values to
+    compute makes once."""
     try:
-        return _rolled_up(function, values, related_count, pairs, options)
+        return _rolled_up(function, values, related_count, pairs, options, order)
     except OverflowError:  # whole numbers past the largest fraction, as PostgreSQL has them
         return None
 
@@ -1204,6 +1226,7 @@ def _rolled_up(
     related_count: int,
     pairs: list[tuple[Any, Any]] | None,
     options: list[str] | None,
+    order: dict[str, int] | None,
 ) -> Any:
     numbers = [v for v in values if isinstance(v, int | float) and not isinstance(v, bool)]
     match function:
@@ -1241,7 +1264,8 @@ def _rolled_up(
                 return None
             return _tidy(sum(v * w for v, w in usable) / total)
         case "top_option":
-            order = {name: i for i, name in enumerate(options or [])}
+            if order is None:
+                order = {name: i for i, name in enumerate(options or [])}
             # Option names are text. The target may have changed type since the rollup
             # was set up, and a date range (a dict) cannot even be looked up.
             ranked = [v for v in values if isinstance(v, str) and v in order]
@@ -1300,6 +1324,11 @@ def _ids(value: Any) -> list[str]:
 def _option_names(prop: DatabaseProperty) -> dict[str, str]:
     """Option id -> name in lower case, as filters compare the names of a select."""
     return {o["id"]: o["name"].lower() for o in prop.config.get("options", [])}
+
+
+def _option_order(prop: DatabaseProperty) -> dict[str, int]:
+    """Option name -> where it comes among the options of a select ("top_option")."""
+    return {o["name"]: i for i, o in enumerate(prop.config.get("options", []))}
 
 
 def _target_work(target: Any) -> tuple[int, int]:
@@ -1489,6 +1518,9 @@ def apply_view(
     compared with every one of them are left out and a warning is logged."""
     by_id = {str(p.id): p for p in props}
     work = Work(MAX_READ_WORK)
+    # The names of a select's options are made once for each property: a view can have
+    # twenty filters, all on one select, and a select any number of options.
+    names_of: dict[uuid.UUID, dict[str, str]] = {}
     for flt in config.get("filters") or []:
         prop = by_id.get(str(flt.get("property_id")))
         op = flt.get("op")
@@ -1497,7 +1529,9 @@ def apply_view(
         target = flt.get("value")
         if not nested_within(target, FILTER_VALUE_LEVELS):
             continue  # stored before values were checked: it cannot be compared
-        key, names, target_work = str(prop.id), _option_names(prop), _target_work(target)
+        if prop.id not in names_of:
+            names_of[prop.id] = _option_names(prop)
+        key, names, target_work = str(prop.id), names_of[prop.id], _target_work(target)
         kept = []
         for row in rows:
             value = row.values.get(key)
