@@ -41,6 +41,8 @@ export type Payment = {
 export type TeamPayment = Payment & {
   last_error: string | null;
   can_cancel: boolean;
+  /** Refunded or ended, and still holding its step back: an owner may stop waiting for it. */
+  can_waive: boolean;
   provider_ids: { customer: string | null; subscription: string | null; payment: string | null };
   payments: { amount: number; currency: string; status: "succeeded" | "refunded"; refunded_amount: number; at: string }[];
 };
@@ -140,6 +142,10 @@ export function useTeamPaymentActions(workspaceId: string, pageId: string) {
     }),
     cancel: useMutation({
       mutationFn: (id: string) => api<{ payments: TeamPayment[]; outcome: string }>(`${url}/${id}/cancel`, { method: "POST" }),
+      onSuccess,
+    }),
+    waive: useMutation({
+      mutationFn: (id: string) => api<{ payments: TeamPayment[]; outcome: string }>(`${url}/${id}/waive`, { method: "POST" }),
       onSuccess,
     }),
   };

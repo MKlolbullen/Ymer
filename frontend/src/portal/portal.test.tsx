@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { eventTitle, type CustomerEvent } from "./api";
 import { LostLinkPage } from "./LostLinkPage";
-import { Timeline } from "./PortalPage";
+import { ReleaseDownload, Timeline } from "./PortalPage";
 
 const event = (extra: Partial<CustomerEvent>): CustomerEvent => ({
   id: Math.random().toString(36),
@@ -37,6 +37,24 @@ describe("customer portal", () => {
     );
     expect(screen.getByText("Looking at it today.")).toBeTruthy();
     expect(screen.getByText(/You sent the request in/)).toBeTruthy();
+  });
+
+  it("does not ask for a payment the customer can no longer make", () => {
+    // Something to pay: the download is held, and the payment opens it.
+    const { rerender } = render(<ReleaseDownload token="t" number={2} waitsFor="payment" />);
+    expect(screen.getByText("Download after payment").getAttribute("title")).toMatch(/once the payment is made/);
+    expect(screen.queryByRole("link")).toBeNull();
+
+    // Held by a refunded or ended payment: no link yet, and nothing about paying.
+    rerender(<ReleaseDownload token="t" number={2} waitsFor="team" />);
+    const held = screen.getByText("Download on hold");
+    expect(held.getAttribute("title")).toMatch(/on hold.*team can open it/);
+    expect(held.getAttribute("title")).not.toMatch(/pay/i);
+    expect(screen.queryByText("Download after payment")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+
+    rerender(<ReleaseDownload token="t" number={2} waitsFor={null} />);
+    expect(screen.getByRole("link", { name: "Download" }).getAttribute("href")).toMatch(/\/portal\/t\/releases\/2\/download$/);
   });
 
   it("asks for a lost link by email without saying whether there are projects", async () => {

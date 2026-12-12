@@ -70,11 +70,23 @@ payment refunded in full, an overdue subscription, or a subscription that ran an
 ended holds it back again. A partial refund, or a refund of one subscription payment,
 does not.
 
+A payment refunded in full and a subscription that ended can no longer be paid, so
+nothing the customer does clears them, and a later payment with the same gate does not
+either (it may be for another amount or purpose). The gate's message says so, and an
+owner lets the payment go with **Stop waiting for it** on the payment
+(`POST .../payments/<id>/waive`). The request keeps its status and its payments; it only
+stops holding its step back. Until then the customer's portal says the download is on
+hold and that the team can open it (`delivery_waits_for_team`), instead of asking for a
+payment they cannot make.
+
 A subscription counts as paid once its first payment arrives, not when the provider first
 reports it running. If the customer accepted a release while delivery waited, the payment
-that clears the way deploys it, when the team turned automatic deploys on. A deploy that
-was queued before a refund checks the payment again when it starts and just before it
-goes live; one stopped that way is deployed again by hand once paid.
+that clears the way deploys it, when the team turned automatic deploys on. An owner who
+stops waiting for the last payment delivery waited for starts the same deploy, unless
+that release (or a newer one) was live before: then the acceptance was acted on already,
+and an app the team took down since stays down until someone deploys it by hand. A deploy
+that was queued before a refund checks the payment again when it starts and just before
+it goes live; one stopped that way is deployed again by hand once paid.
 
 ## Webhooks are applied once, in any order
 
@@ -88,6 +100,14 @@ goes live; one stopped that way is deployed again by hand once paid.
 - An event is matched to its request by Ymer's id in the provider's metadata (Stripe
   `metadata.payment_request_id`, Paddle `custom_data`), then by checkout, subscription or
   payment id. Paddle renewals carry no custom data and are matched by subscription.
+- A Stripe refund names the PaymentIntent of its charge. A one-time payment is recorded
+  under that id. A subscription's payment is recorded under its invoice, which the charge
+  names only on API versions before `2025-03-31.basil`. On later versions Ymer asks Stripe
+  which invoice the PaymentIntent paid (`GET /v1/invoice_payments`, once per delivery, and
+  only when the refund matches nothing Ymer knows). Stripe is waiting for its webhook's
+  answer meanwhile, so the lookup gives up after 5 seconds without an answer (sooner when
+  `YMER_BILLING_TIMEOUT` is lower). If Stripe cannot be asked, or does not answer in that
+  time, the refund is answered 503 and not kept, so it comes again later.
 - A subscription the provider ended stays ended, even when its first payment arrives
   later; a failed attempt of an invoice that was paid is ignored; an older Stripe refund
   total never lowers a newer one.
@@ -116,12 +136,12 @@ Events handled:
 
 ## Who can do what
 
-- Workspace owners ask for payments, stop subscriptions, and change the provider and
-  currency.
+- Workspace owners ask for payments, stop subscriptions, stop waiting for a payment that
+  can no longer be paid, and change the provider and currency.
 - Members who can see the factory see its payments.
 - The customer sees their own payments, but never provider ids or error details.
 
-Audit events: `billing.request`, `billing.cancel`, `billing.paid` and
+Audit events: `billing.request`, `billing.cancel`, `billing.waive`, `billing.paid` and
 `billing.settings`.
 
 ## Setting it up
@@ -133,6 +153,8 @@ Audit events: `billing.request`, `billing.cancel`, `billing.paid` and
    `https://<your domain>/api/billing/webhooks/stripe`. Select the events listed above,
    and copy its signing secret into `YMER_STRIPE_WEBHOOK_SECRET`. To allow
    self-service, turn on the customer portal under Settings → Billing → Customer portal.
+   A restricted key must also be allowed to read invoices: Ymer asks Stripe which
+   invoice a refunded subscription payment belongs to.
 3. **Paddle:** Developer tools → Notifications → new destination at
    `https://<your domain>/api/billing/webhooks/paddle`, with the events above. Copy its
    secret key into `YMER_PADDLE_WEBHOOK_SECRET`. Create a client-side token for
@@ -152,13 +174,21 @@ was tested with the fake provider. Before taking real money:
   real webhooks.
 - Check the Paddle.js overlay on `/pay/paddle/<id>`.
 - Check the customer portals of both providers.
+- Refund one subscription payment in Stripe test mode and check that Ymer shows it as
+  refunded.
 
 Known limits:
 
-- A refund of a Stripe *subscription* payment is matched only on API versions whose charge
-  still names its invoice. One-time payments are always matched.
+- A refund of a Stripe *subscription* payment that reaches Ymer before the payment itself
+  (its `invoice.paid` was still being retried, after an outage, say) matches nothing and
+  is not counted. A refund of a one-time payment waits for its payment.
 - Partial refunds are summed per payment. A one-time request turns `refunded` (and holds
   its step back again) only when every payment has been refunded in full; subscription
   refunds and partial refunds never restore a gate by themselves.
+- Amounts are kept in the currency's smallest unit as Stripe counts it. Icelandic krónur
+  are asked for whole (Stripe charges no fractions of ISK) and sent in hundredths.
+  Ugandan shillings are sent as whole units, as Stripe's zero-decimal list has them, but
+  Stripe's "special cases" table says UGX is sent in hundredths like ISK: try one
+  test-mode charge before asking a customer for UGX.
 - Prices are sent as one-off ("non-catalog") prices, so nothing has to be set up in either
   provider's product catalog. Coupons, trials and quantity changes are out of scope.

@@ -10,6 +10,7 @@ import json
 import threading
 import time
 import zipfile
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
@@ -19,9 +20,11 @@ from sqlalchemy import event
 
 from tests.factories import make_user, make_workspace
 from ymer import billing, mail
+from ymer.billing import base as base_mod
 from ymer.billing import paddle as paddle_mod
+from ymer.billing import service
 from ymer.billing import stripe as stripe_mod
-from ymer.billing.base import WebhookError, format_amount, parse_amount
+from ymer.billing.base import BillingError, WebhookError, format_amount, parse_amount
 from ymer.db import db_session
 from ymer.factory.runner import work_deploys_once, work_once
 from ymer.models import (
@@ -61,6 +64,9 @@ def set_settings(app, **changes):
 # --- a stand-in for the providers' HTTP APIs -----------------------------------------------------
 
 
+UNSET = object()
+
+
 class FakeApi:
     """Answers Stripe- and Paddle-shaped calls and remembers each request."""
 
@@ -68,6 +74,16 @@ class FakeApi:
         self.calls: list[SimpleNamespace] = []
         # Set to "open" or "complete"/"completed" to make closing a checkout fail.
         self.refuse_close: str | None = None
+        # Stripe: the invoice a PaymentIntent paid, as GET /v1/invoice_payments tells it.
+        self.invoice_of: dict[str, str] = {}
+        # Set to an HTTP status to make that lookup fail.
+        self.refuse_lookup: int | None = None
+        # What became of the PaymentIntent's payment on that invoice: paid, open, canceled.
+        self.invoice_payment_status = "paid"
+        # Set to any JSON to answer that lookup with it instead (a list, a string, null).
+        self.lookup_answer = UNSET
+        # Set to an unset threading.Event to keep that lookup waiting until it is set.
+        self.hold_lookup: threading.Event | None = None
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,11 +105,14 @@ class FakeApi:
                 )
                 status, answer = api.route(self.command, self.path, body)
                 data = json.dumps(answer).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass  # the caller stopped waiting for a held answer
 
             do_GET = do_POST = do_PATCH = do_DELETE = _answer
 
@@ -114,6 +133,25 @@ class FakeApi:
             return 200, {"id": path.split("/")[4], "status": self.refuse_close or "expired"}
         if path == "/v1/billing_portal/sessions":
             return 200, {"url": "https://billing.stripe.com/p/session/test"}
+        if path.startswith("/v1/invoice_payments?") and method == "GET":
+            if self.hold_lookup is not None:
+                self.hold_lookup.wait(3)
+            if self.refuse_lookup:
+                return self.refuse_lookup, {"error": {"message": "Not now."}}
+            if self.lookup_answer is not UNSET:
+                return 200, self.lookup_answer
+            intent = dict(parse_qsl(path.split("?", 1)[1])).get("payment[payment_intent]", "")
+            found = [
+                {
+                    "id": f"inpay_test_{n}",
+                    "object": "invoice_payment",
+                    "invoice": self.invoice_of[intent],
+                    "payment": {"type": "payment_intent", "payment_intent": intent},
+                    "status": self.invoice_payment_status,
+                }
+                for _ in range(intent in self.invoice_of)
+            ]
+            return 200, {"object": "list", "url": "/v1/invoice_payments", "data": found}
         if path.startswith("/v1/subscriptions/"):
             return 200, {
                 "id": path.rsplit("/", 1)[1],
@@ -244,6 +282,9 @@ def _paddle(client, kind, obj, event_id, *, secret=PADDLE_WHSEC):
         ("1 250,50", "sek", 125050),
         ("1,250.00", "usd", 125000),
         ("5000", "jpy", 5000),
+        # Whole krónur, counted in hundredths as Stripe wants them.
+        ("5", "isk", 500),
+        ("1 250,00", "isk", 125000),
     ],
 )
 def test_amounts_are_read_as_people_write_them(text, currency, minor):
@@ -257,6 +298,8 @@ def test_amounts_are_read_as_people_write_them(text, currency, minor):
         ("-5", "usd"),
         ("1.234", "usd"),
         ("12.5", "jpy"),
+        ("100.50", "isk"),
+        ("0.5", "isk"),
         ("abc", "usd"),
         ("1", "kwd"),
         ("Infinity", "usd"),
@@ -412,6 +455,25 @@ def test_a_payment_request_reaches_the_customer(client, shop, outbox):
         {"title": " ", "amount": "10"},
     ):
         assert client.post(shop.payments, json=body, headers=shop.owner.headers).status_code == 400
+
+
+def test_icelandic_kronur_are_asked_for_whole_and_sent_in_hundredths(client, shop, api):
+    # Stripe charges no fractions of ISK: asking for one would only fail at checkout.
+    resp = client.post(
+        shop.payments,
+        json={"title": "Deposit", "amount": "100.50", "currency": "ISK"},
+        headers=shop.owner.headers,
+    )
+    assert resp.status_code == 400 and "no fractions" in resp.get_json()["message"]
+    assert db_session.query(PaymentRequest).count() == 0
+
+    made = _ask(client, shop, amount="100", currency="ISK")
+    assert made["amount"] == 10000 and made["amount_text"] == "100.00 ISK"
+    client.post(f"{shop.portal}/payments/{made['id']}/checkout")
+    (call,) = [c for c in api.calls if c.path == "/v1/checkout/sessions"]
+    # Stripe: "to charge 5 ISK, provide an amount value of 500".
+    assert call.body["line_items[0][price_data][unit_amount]"] == "10000"
+    assert call.body["line_items[0][price_data][currency]"] == "isk"
 
 
 def test_stripe_one_time_payment_end_to_end(client, shop, api, outbox):
@@ -1059,3 +1121,599 @@ def test_a_refund_during_a_hosted_deploy_stops_it_going_live(app, client, shop, 
     db_session.expire_all()
     row = db_session.query(FactoryDeployment).one()
     assert row.status == "failed" and row.live_at is None and "Final invoice" in row.error
+
+
+# --- a payment that can no longer be paid: the team stops waiting for it --------------------------
+
+
+def _pay_once(client, made, n):
+    """The customer pays a one-time Stripe request; answers the metadata its charge carries."""
+    meta = {"payment_request_id": made["id"]}
+    session = {
+        "id": f"cs_{n}",
+        "mode": "payment",
+        "payment_status": "paid",
+        "payment_intent": f"pi_{n}",
+        "customer": "cus_1",
+        "amount_total": made["amount"],
+        "currency": "usd",
+        "metadata": meta,
+    }
+    assert _stripe(client, "checkout.session.completed", session, f"evt_pay{n}").status_code == 200
+    return meta
+
+
+def _refund_once(client, made, n, meta):
+    charge = {
+        "id": f"ch_{n}",
+        "payment_intent": f"pi_{n}",
+        "amount_refunded": made["amount"],
+        "metadata": meta,
+    }
+    assert _stripe(client, "charge.refunded", charge, f"evt_refund{n}").status_code == 200
+
+
+def test_the_team_stops_waiting_for_a_refunded_payment(client, shop):
+    first = _ask(client, shop, gate="delivery")
+    _refund_once(client, first, 1, _pay_once(client, first, 1))
+    # The team asks again (the right amount, say) and the customer pays that.
+    second = _ask(client, shop, title="Deposit again", gate="delivery")
+    _pay_once(client, second, 2)
+    db_session.expire_all()
+    customer_id = db_session.query(CustomerProject).one().id
+
+    # The refund holds delivery back, as the docs say, and the reason says what happened.
+    problem = service.gate_problem(db_session, customer_id, "delivery")
+    assert problem and "“Deposit” (refunded)" in problem and "Deposit again" not in problem
+    assert "An owner" in problem
+    assert client.get(shop.portal).get_json()["project"]["delivery_waits_for_payment"]
+    listed = client.get(shop.payments, headers=shop.owner.headers).get_json()["payments"]
+    by_id = {p["id"]: p for p in listed}
+    assert by_id[first["id"]]["can_waive"] and not by_id[first["id"]]["can_cancel"]
+    assert not by_id[second["id"]]["can_waive"]
+
+    # Only an owner lets it go; a paid request has nothing to let go of.
+    waive = f"{shop.payments}/{first['id']}/waive"
+    assert client.post(waive, headers=shop.editor.headers).status_code == 409
+    resp = client.post(f"{shop.payments}/{second['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 409
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "delivery")
+
+    resp = client.post(waive, headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    after = {p["id"]: p for p in resp.get_json()["payments"]}[first["id"]]
+    # It stays refunded in the books; it only holds nothing back any more.
+    assert after["status"] == "refunded" and after["gate"] == "none" and not after["can_waive"]
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "delivery") is None
+    assert not client.get(shop.portal).get_json()["project"]["delivery_waits_for_payment"]
+    (audited,) = db_session.query(AuditEvent).filter_by(action="billing.waive").all()
+    assert audited.details == {"request": first["id"], "gate": "delivery"}
+    # Nothing is left to let go of.
+    assert client.post(waive, headers=shop.owner.headers).status_code == 409
+    assert db_session.query(AuditEvent).filter_by(action="billing.waive").count() == 1
+
+
+def test_the_team_stops_waiting_for_a_subscription_that_ended(client, shop):
+    made, sub, invoice = _stripe_subscription(client, shop)
+    row = db_session.get(PaymentRequest, made["id"])
+    row.gate = "approve"
+    db_session.commit()
+    waive = f"{shop.payments}/{made['id']}/waive"
+    customer_id = row.customer_id
+
+    # Open, then running: the customer can still pay, so there is nothing to waive.
+    assert client.post(waive, headers=shop.owner.headers).status_code == 409
+    problem = service.gate_problem(db_session, customer_id, "approve")
+    assert (
+        problem == "The customer has not paid “Hosting” yet, which approving the brief waits for."
+    )
+    _stripe(client, "invoice.paid", invoice, "evt_a")
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "approve") is None
+    assert client.post(waive, headers=shop.owner.headers).status_code == 409
+
+    # It ran and then ended: it holds the brief back again, and now the team can let go.
+    _stripe(client, "customer.subscription.deleted", {**sub, "status": "canceled"}, "evt_b")
+    db_session.expire_all()
+    for step in ("approve", "delivery"):
+        problem = service.gate_problem(db_session, customer_id, step)
+        assert problem and "“Hosting” (ended)" in problem
+    assert client.post(waive, headers=shop.owner.headers).status_code == 200
+    db_session.expire_all()
+    assert service.gate_problem(db_session, customer_id, "approve") is None
+    assert service.gate_problem(db_session, customer_id, "delivery") is None
+    assert db_session.get(PaymentRequest, made["id"]).status == "canceled"
+
+
+def _built_to_deploy_on_acceptance(app, client, shop):
+    """One release, on a target that deploys when the customer accepts."""
+    set_settings(app, billing_provider="fake", factory_deploy_url="http://*.app.test")
+    _brief_ready(client, shop)
+    h = shop.editor.headers
+    client.post(f"{shop.factory}/approve", headers=h)
+    client.post(f"{shop.factory}/architecture", json={"stack": "static-web"}, headers=h)
+    client.post(f"{shop.factory}/approve-plan", headers=h)
+    client.post(f"{shop.factory}/runs", headers=h)
+    work_once(app)
+    client.post(f"{shop.factory}/releases", json={}, headers=h)
+    target = {"kind": "hosted", "name": "harbour", "auto_on_accept": True}
+    assert client.put(f"{shop.factory}/deploy/target", json=target, headers=h).status_code == 200
+
+
+def _pay_the_stand_in(client, shop, made):
+    url = client.post(f"{shop.portal}/payments/{made['id']}/checkout").get_json()["url"]
+    assert client.post(f"{url[len(BASE) :]}/pay").status_code == 302
+
+
+def _refunded_in_full(made):
+    payment = db_session.query(BillingPayment).filter_by(request_id=made["id"]).one()
+    payment.status = "refunded"
+    payment.refunded_amount = payment.amount
+    db_session.get(PaymentRequest, made["id"]).status = "refunded"
+    db_session.commit()
+
+
+def _accepted_after_a_refund(app, client, shop):
+    """A customer whose deposit (held for delivery) was paid and refunded, and who then
+    accepted a release on a target that deploys on acceptance. Answers the deposit."""
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    _refunded_in_full(made)
+    # Accepted while the refunded deposit holds delivery back: nothing deploys.
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    assert db_session.query(FactoryDeployment).count() == 0
+    return made
+
+
+def test_letting_a_payment_go_deploys_the_release_the_customer_accepted(app, client, shop):
+    made = _accepted_after_a_refund(app, client, shop)
+    waive = f"{shop.payments}/{made['id']}/waive"
+    # Refused (not an owner): nothing is let go, so nothing deploys.
+    assert client.post(waive, headers=shop.editor.headers).status_code == 409
+    assert db_session.query(FactoryDeployment).count() == 0
+
+    # Nothing else holds delivery back, so the accepted release deploys, as it would
+    # have on a payment that cleared the way.
+    resp = client.post(waive, headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    db_session.expire_all()
+    (row,) = db_session.query(FactoryDeployment).all()
+    assert row.status == "queued" and row.customer_id is not None
+    (audited,) = db_session.query(AuditEvent).filter_by(action="factory.deploy").all()
+    assert audited.details["release"] == 1 and audited.details["by"] == "payment let go"
+    # The worker finds nothing in its way.
+    work_deploys_once(app)
+    db_session.expire_all()
+    assert db_session.query(FactoryDeployment).one().status == "live"
+
+
+def test_letting_a_payment_go_deploys_nothing_while_another_holds_delivery(app, client, shop):
+    made = _accepted_after_a_refund(app, client, shop)
+    final = _ask(client, shop, title="Final invoice", amount="3000", gate="delivery")
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200
+    assert db_session.query(FactoryDeployment).count() == 0
+    # The payment that clears the way deploys it, once.
+    url = client.post(f"{shop.portal}/payments/{final['id']}/checkout").get_json()["url"]
+    client.post(f"{url[len(BASE) :]}/pay")
+    db_session.expire_all()
+    (row,) = db_session.query(FactoryDeployment).all()
+    assert row.status == "queued"
+    (audited,) = db_session.query(AuditEvent).filter_by(action="factory.deploy").all()
+    assert audited.details["by"] == "payment"
+
+
+def test_letting_a_payment_go_leaves_down_an_app_the_team_took_down(app, client, shop):
+    # Paid and accepted: the release went live, so the acceptance was acted on.
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    work_deploys_once(app)
+    db_session.expire_all()
+    assert db_session.query(FactoryDeployment).one().status == "live"
+    # The team takes the app down, and the payment is refunded later.
+    assert client.delete(f"{shop.factory}/deploy", headers=shop.editor.headers).status_code == 200
+    _refunded_in_full(made)
+
+    # Clearing up the payment does not publish the app again: taking it down was the
+    # team's choice, and the acceptance asks for nothing more.
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "waived"
+    db_session.expire_all()
+    assert [d.status for d in db_session.query(FactoryDeployment)] == ["stopped"]
+    assert db_session.query(AuditEvent).filter_by(action="factory.deploy").count() == 1
+    assert db_session.get(PaymentRequest, made["id"]).gate == "none"
+    # The team can still deploy it by hand.
+    deploy = f"{shop.factory}/releases/1/deploy"
+    assert client.post(deploy, headers=shop.editor.headers).status_code == 202
+
+
+def test_letting_a_payment_go_deploys_a_release_stopped_by_the_payment_check(app, client, shop):
+    # Paid and accepted, but refunded before the queued deploy started: the deploy
+    # checks the payment again and stops, so the release was never live.
+    _built_to_deploy_on_acceptance(app, client, shop)
+    made = _ask(client, shop, gate="delivery")
+    _pay_the_stand_in(client, shop, made)
+    assert client.post(f"{shop.portal}/releases/1/accept", json={}).status_code == 200
+    _refunded_in_full(made)
+    work_deploys_once(app)
+    db_session.expire_all()
+    assert db_session.query(FactoryDeployment).one().status == "failed"
+
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200
+    db_session.expire_all()
+    statuses = sorted(d.status for d in db_session.query(FactoryDeployment))
+    assert statuses == ["failed", "queued"]
+    work_deploys_once(app)
+    db_session.expire_all()
+    assert sorted(d.status for d in db_session.query(FactoryDeployment)) == ["failed", "live"]
+
+
+def test_a_customer_is_not_told_to_pay_what_they_can_no_longer_pay(app, client, shop):
+    _built_to_deploy_on_acceptance(app, client, shop)
+    download = f"{shop.portal}/releases/1/download"
+
+    def told():
+        project = client.get(shop.portal).get_json()["project"]
+        held = client.get(download)
+        assert held.status_code == 409
+        return (
+            project["delivery_waits_for_payment"],
+            project["delivery_waits_for_team"],
+            held.get_json()["message"],
+        )
+
+    # Something to pay: the customer is told the payment opens the download.
+    made = _ask(client, shop, gate="delivery")
+    pay = "The download opens once the payment the team asked for is made."
+    assert told() == (True, False, pay)
+
+    # Paid and refunded: the download is still held, but no payment of theirs opens it.
+    _pay_the_stand_in(client, shop, made)
+    _refunded_in_full(made)
+    waits, for_team, message = told()
+    assert waits and for_team
+    assert "payment" not in message and "on hold" in message and "team" in message
+
+    # Next to one they can still pay, paying is what they are asked for; once that is
+    # paid, only the team is left to wait for.
+    final = _ask(client, shop, title="Final invoice", amount="3000", gate="delivery")
+    assert told() == (True, False, pay)
+    _pay_the_stand_in(client, shop, final)
+    assert told()[:2] == (True, True)
+
+    # An owner lets the refunded one go: nothing is held any more.
+    resp = client.post(f"{shop.payments}/{made['id']}/waive", headers=shop.owner.headers)
+    assert resp.status_code == 200
+    project = client.get(shop.portal).get_json()["project"]
+    assert not project["delivery_waits_for_payment"] and not project["delivery_waits_for_team"]
+    assert client.get(download).status_code == 200
+
+
+def test_a_gate_names_what_the_customer_can_still_pay_and_what_they_cannot(client, shop):
+    first = _ask(client, shop, title="Deposit", gate="delivery")
+    _refund_once(client, first, 1, _pay_once(client, first, 1))
+    _ask(client, shop, title="Final invoice", gate="delivery")
+    db_session.expire_all()
+    customer_id = db_session.query(CustomerProject).one().id
+    problem = service.gate_problem(db_session, customer_id, "delivery")
+    assert problem.startswith("Delivery waits for the customer to pay “Final invoice”.")
+    assert "“Deposit” (refunded)" in problem
+    assert problem.endswith("An owner can stop waiting for it under the customer's payments.")
+
+    # Two the customer can no longer pay are "them", not "it".
+    second = _ask(client, shop, title="Design fee", gate="approve")
+    _refund_once(client, second, 2, _pay_once(client, second, 2))
+    db_session.expire_all()
+    problem = service.gate_problem(db_session, customer_id, "delivery")
+    assert "“Deposit” (refunded)" in problem and "“Design fee” (refunded)" in problem
+    assert problem.endswith("An owner can stop waiting for them under the customer's payments.")
+    # Approving the brief waits for one of them only.
+    problem = service.gate_problem(db_session, customer_id, "approve")
+    assert problem == (
+        "Approving the brief waits for “Design fee” (refunded), which the customer can no "
+        "longer pay. An owner can stop waiting for it under the customer's payments."
+    )
+
+
+def test_a_refund_named_by_two_recorded_payments_goes_to_the_older_one(client, shop):
+    # Stripe lets one PaymentIntent pay several invoices. Ymer's own checkouts never do
+    # that, but should both be on record, the refund goes to the same one every time.
+    made, _sub, _invoice = _stripe_subscription(client, shop)
+    request = db_session.get(PaymentRequest, made["id"])
+    now = service._now()
+    # The newer one is stored first and sorts first by id, so only the order asked for
+    # can put the older one ahead.
+    for payment_id, age in (("in_a_newer", 0), ("in_z_older", 1)):
+        db_session.add(
+            BillingPayment(
+                workspace_id=request.workspace_id,
+                request_id=request.id,
+                provider="stripe",
+                provider_payment_id=payment_id,
+                amount=4900,
+                currency="usd",
+                status="succeeded",
+                created_at=now - timedelta(days=age),
+            )
+        )
+        db_session.flush()
+    db_session.commit()
+    for ids in (["in_a_newer", "in_z_older"], ["in_z_older", "in_a_newer"]):
+        assert service._payment_row(db_session, "stripe", ids).provider_payment_id == "in_z_older"
+    only = service._payment_row(db_session, "stripe", ["in_a_newer"])
+    assert only.provider_payment_id == "in_a_newer"
+    assert service._payment_row(db_session, "stripe", ["", "in_none"]) is None
+
+
+def test_another_customers_payment_cannot_be_waived(client, shop):
+    made = _ask(client, shop, gate="delivery")
+    _refund_once(client, made, 1, _pay_once(client, made, 1))
+    other = _second_customer(client, shop)
+    resp = client.post(
+        f"{other.factory}/customer/payments/{made['id']}/waive", headers=shop.owner.headers
+    )
+    assert resp.status_code == 404
+    assert db_session.get(PaymentRequest, made["id"]).gate == "delivery"
+
+
+# --- Stripe refunds of subscription payments, whose charge names no invoice -----------------------
+
+
+def _paid_subscription(client, shop):
+    """A Stripe subscription whose first payment Ymer recorded, under its invoice in_9."""
+    made, _sub, invoice = _stripe_subscription(client, shop)
+    session = {
+        "id": "cs_sub",
+        "mode": "subscription",
+        "payment_status": "paid",
+        "subscription": "sub_9",
+        "invoice": "in_9",
+        "customer": "cus_9",
+        "amount_total": 4900,
+        "currency": "usd",
+        "metadata": {"payment_request_id": made["id"]},
+    }
+    assert _stripe(client, "checkout.session.completed", session, "evt_cs").status_code == 200
+    assert _stripe(client, "invoice.paid", invoice, "evt_inv").status_code == 200
+    return made
+
+
+def _lookups(api):
+    return [c for c in api.calls if c.path.startswith("/v1/invoice_payments")]
+
+
+# Since API version 2025-03-31.basil a charge names its PaymentIntent but no invoice, and
+# a subscription's charge carries none of Ymer's metadata.
+SUBSCRIPTION_CHARGE = {
+    "id": "ch_9",
+    "payment_intent": "pi_9",
+    "amount": 4900,
+    "currency": "usd",
+    "metadata": {},
+}
+
+
+def test_a_refunded_subscription_payment_is_found_through_its_invoice(client, shop, api):
+    made = _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+
+    part = {**SUBSCRIPTION_CHARGE, "amount_refunded": 1900}
+    # Stripe is asked on the word of a signed event only.
+    forged = _stripe(client, "charge.refunded", part, "evt_ref1", secret="whsec_someone_else")
+    assert forged.status_code == 400 and _lookups(api) == []
+    resp = _stripe(client, "charge.refunded", part, "evt_ref1")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
+    # Ymer asked Stripe which invoice that PaymentIntent paid.
+    (call,) = _lookups(api)
+    asked = dict(parse_qsl(call.path.split("?", 1)[1]))
+    assert call.method == "GET" and call.headers["Authorization"] == "Bearer sk_test_123"
+    assert asked["payment[type]"] == "payment_intent"
+    assert asked["payment[payment_intent]"] == "pi_9"
+    # The endpoint exists from this version on, whatever the account's default is.
+    assert call.headers["Stripe-Version"] == "2025-03-31.basil"
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.provider_payment_id == "in_9"
+    assert payment.refunded_amount == 1900 and payment.status == "succeeded"
+
+    full = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    assert _stripe(client, "charge.refunded", full, "evt_ref2").get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.refunded_amount == 4900 and payment.status == "refunded"
+    # One refunded payment does not end the subscription.
+    assert db_session.get(PaymentRequest, made["id"]).status == "active"
+    summary = client.get(f"{shop.base}/billing", headers=shop.owner.headers).get_json()
+    (usd,) = summary["totals"]
+    assert usd["received"] == 0 and usd["refunded"] == 4900
+
+    # A delivery sent again is answered before anything is asked.
+    assert _stripe(client, "charge.refunded", full, "evt_ref2").get_json()["outcome"] == (
+        "duplicate"
+    )
+    assert len(_lookups(api)) == 2
+
+
+def test_a_refund_that_names_its_payment_asks_stripe_nothing(client, shop, api):
+    _paid_subscription(client, shop)
+    # Older API versions: the charge names its invoice.
+    old = {**SUBSCRIPTION_CHARGE, "invoice": "in_9", "amount_refunded": 4900}
+    assert _stripe(client, "charge.refunded", old, "evt_ref1").get_json()["outcome"] == "applied"
+    # A one-time payment is recorded under its PaymentIntent.
+    once = _ask(client, shop)
+    _pay_once(client, once, 1)
+    charge = {"id": "ch_1", "payment_intent": "pi_1", "amount_refunded": once["amount"]}
+    assert _stripe(client, "charge.refunded", charge, "evt_ref2").get_json()["outcome"] == (
+        "applied"
+    )
+    db_session.expire_all()
+    assert {p.status for p in db_session.query(BillingPayment)} == {"refunded"}
+    assert _lookups(api) == []
+
+
+def test_a_refund_of_something_ymer_did_not_sell_is_ignored(client, shop, api):
+    _paid_subscription(client, shop)
+    # A charge that paid no invoice, and one that paid an invoice Ymer never recorded.
+    api.invoice_of["pi_else"] = "in_else"
+    for n, intent in enumerate(("pi_other", "pi_else")):
+        charge = {**SUBSCRIPTION_CHARGE, "payment_intent": intent, "amount_refunded": 4900}
+        resp = _stripe(client, "charge.refunded", charge, f"evt_ref{n}")
+        assert resp.status_code == 200 and resp.get_json()["outcome"] == "ignored"
+    assert len(_lookups(api)) == 2
+    # A charge with no PaymentIntent leaves nothing to ask about.
+    bare = {"id": "ch_old", "amount_refunded": 4900, "metadata": {}}
+    assert _stripe(client, "charge.refunded", bare, "evt_bare").get_json()["outcome"] == "ignored"
+    assert len(_lookups(api)) == 2
+    db_session.expire_all()
+    (payment,) = db_session.query(BillingPayment).all()
+    assert payment.refunded_amount == 0 and payment.status == "succeeded"
+
+
+def test_a_refund_comes_again_when_stripe_cannot_be_asked(client, shop, api):
+    _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    charge = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    # A restricted key that may not read invoices, say: the refund is not kept, so Stripe
+    # delivers it again, and it counts once the key is put right.
+    api.refuse_lookup = 403
+    assert _stripe(client, "charge.refunded", charge, "evt_ref").status_code == 503
+    db_session.expire_all()
+    assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+    assert db_session.query(BillingPayment).one().refunded_amount == 0
+
+    # Stripe is having trouble: it is asked once, not again while its own webhook waits.
+    # The next delivery is the next try.
+    api.refuse_lookup = 503
+    assert _stripe(client, "charge.refunded", charge, "evt_ref").status_code == 503
+    assert len(_lookups(api)) == 2
+    db_session.expire_all()
+    assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+
+    # An answer that is not what Stripe sends (a proxy in between, say) is no answer.
+    api.refuse_lookup = None
+    for odd in ([], "busy", None, {"object": "list"}, {"data": None}, {"data": {}}):
+        api.lookup_answer = odd
+        assert _stripe(client, "charge.refunded", charge, "evt_ref").status_code == 503, odd
+        db_session.expire_all()
+        assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+    assert db_session.query(BillingPayment).one().refunded_amount == 0
+
+    api.lookup_answer = UNSET
+    resp = _stripe(client, "charge.refunded", charge, "evt_ref")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_a_provider_answer_that_is_not_an_object_is_refused_for_every_call(api):
+    # The check sits where both providers' calls go through, not in the refund lookup.
+    for odd in ([], "busy", None, 7):
+        api.lookup_answer = odd
+        with pytest.raises(BillingError, match="Paddle sent an answer Ymer could not read"):
+            base_mod.call(
+                "Paddle",
+                "GET",
+                f"{api.url}/v1/invoice_payments?any=call",
+                headers={},
+                data=None,
+                timeout=5,
+                message=lambda detail: None,
+            )
+    api.lookup_answer = {"data": []}
+    answer = base_mod.call(
+        "Paddle",
+        "GET",
+        f"{api.url}/v1/invoice_payments?any=call",
+        headers={},
+        data=None,
+        timeout=5,
+        message=lambda detail: None,
+    )
+    assert answer == {"data": []}
+
+
+def test_a_slow_refund_lookup_does_not_keep_stripe_waiting(client, shop, api, monkeypatch):
+    _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    charge = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    # Stripe's API does not answer. The lookup gives up after its own short wait, not the
+    # 20 seconds other calls are allowed, and the refund comes again.
+    assert shop.app.extensions["ymer_settings"].billing_timeout == 20
+    monkeypatch.setattr(stripe_mod, "LOOKUP_TIMEOUT", 0.2)
+    api.hold_lookup = threading.Event()
+    resp = _stripe(client, "charge.refunded", charge, "evt_ref")
+    api.hold_lookup.set()
+    assert resp.status_code == 503 and resp.get_json()["retry"] is True
+    assert len(_lookups(api)) == 1
+    db_session.expire_all()
+    assert db_session.query(BillingEvent).filter_by(event_id="evt_ref").count() == 0
+    assert db_session.query(BillingPayment).one().refunded_amount == 0
+
+    api.hold_lookup = None
+    resp = _stripe(client, "charge.refunded", charge, "evt_ref")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_only_the_refund_lookup_has_the_short_wait(app, client, shop, api, monkeypatch):
+    waits: dict[str, float] = {}
+    real = base_mod.call
+
+    def call(provider, method, url, **kwargs):
+        waits[url.split("?")[0].rsplit("/", 1)[1]] = kwargs["timeout"]
+        return real(provider, method, url, **kwargs)
+
+    monkeypatch.setattr(base_mod, "call", call)
+    made = _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    assert client.post(f"{shop.portal}/payments/{made['id']}/manage").status_code == 200
+    part = {**SUBSCRIPTION_CHARGE, "amount_refunded": 1900}
+    assert _stripe(client, "charge.refunded", part, "evt_ref1").status_code == 200
+    assert waits == {"sessions": 20, "invoice_payments": 5}
+
+    # A server set to wait less than that everywhere waits no longer here.
+    set_settings(app, billing_timeout=2.0)
+    full = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    assert _stripe(client, "charge.refunded", full, "evt_ref2").status_code == 200
+    assert waits["invoice_payments"] == 2
+
+
+def test_a_refund_counts_only_against_an_invoice_its_payment_paid(client, shop, api):
+    _paid_subscription(client, shop)
+    api.invoice_of["pi_9"] = "in_9"
+    charge = {**SUBSCRIPTION_CHARGE, "amount_refunded": 4900}
+    # The PaymentIntent was tried on the invoice but did not pay it (the invoice was paid
+    # another way): its refund is not money back from the payment Ymer recorded.
+    for status in ("canceled", "open"):
+        api.invoice_payment_status = status
+        resp = _stripe(client, "charge.refunded", charge, f"evt_{status}")
+        assert resp.status_code == 200 and resp.get_json()["outcome"] == "ignored"
+    db_session.expire_all()
+    payment = db_session.query(BillingPayment).one()
+    assert payment.refunded_amount == 0 and payment.status == "succeeded"
+
+    api.invoice_payment_status = "paid"
+    assert _stripe(client, "charge.refunded", charge, "evt_paid").get_json()["outcome"] == "applied"
+    db_session.expire_all()
+    assert db_session.query(BillingPayment).one().status == "refunded"
+
+
+def test_a_paddle_refund_of_something_ymer_did_not_sell_asks_nobody(client, shop, api):
+    adjustment = {
+        "action": "refund",
+        "status": "approved",
+        "transaction_id": "txn_elsewhere",
+        "totals": {"total": "125000"},
+        "currency_code": "USD",
+    }
+    resp = _paddle(client, "adjustment.created", adjustment, "evt_adj")
+    assert resp.status_code == 200 and resp.get_json()["outcome"] == "ignored"
+    # An adjustment names its transaction, so there is nothing to look up.
+    assert api.calls == []

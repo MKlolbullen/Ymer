@@ -187,6 +187,10 @@ class PaddleProvider:
         )
         return end, sub.get("status") == "canceled"
 
+    def refund_aliases(self, event: ProviderEvent) -> list[str]:
+        # An adjustment names its transaction, which is what Ymer records.
+        return []
+
     # --- webhooks ----------------------------------------------------------------------
 
     def verify(self, body: bytes, header: str) -> None:

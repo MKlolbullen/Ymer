@@ -289,14 +289,21 @@ def _live(session: Session, project: FactoryProject) -> dict | None:
 
 
 def _payments(session: Session, customer: CustomerProject, taken_on: bool) -> dict:
-    """The customer's payment requests (``ymer.billing``), and whether delivery waits."""
+    """The customer's payment requests (``ymer.billing``), and whether delivery waits:
+    for a payment, or (when no payment of theirs can open it) for the team alone."""
     from ymer.billing import service
 
     if not taken_on:
-        return {"payments": [], "delivery_waits_for_payment": False}
+        return {
+            "payments": [],
+            "delivery_waits_for_payment": False,
+            "delivery_waits_for_team": False,
+        }
+    hold = service.delivery_hold(session, customer.id)
     return {
         "payments": service.customer_payments(session, customer, for_team=False),
-        "delivery_waits_for_payment": bool(service.blockers(session, customer.id, "delivery")),
+        "delivery_waits_for_payment": hold is not None,
+        "delivery_waits_for_team": hold == "team",
     }
 
 
