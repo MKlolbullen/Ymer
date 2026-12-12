@@ -542,6 +542,26 @@ test("the service exits on SIGTERM even when a document cannot be saved", async 
   }
 });
 
+test("a stop that gives up leaves nothing running, so the process ends without being told to exit", async () => {
+  // main.ts calls process.exit, which hides what a stop leaves behind. Code that embeds
+  // the server, and a test run, would wait for ever.
+  flask.putStatus = 503;
+  const child = spawn(process.execPath, [new URL("./stop-unsaved.child.ts", import.meta.url).pathname, backendUrl, SECRET, DOC], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  try {
+    await until(() => output.includes("unsaved: " + DOC), "the stop to give up", 10_000);
+    const code = await Promise.race([exited, sleep(5000).then(() => "still running")]);
+    assert.equal(code, 0, "the process must end by itself once the stop has returned");
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
 // --- Permission checks that could not be made -------------------------------------------
 
 test("a failed permission check is reported as retryable, not as a refusal", async () => {

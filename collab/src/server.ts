@@ -472,6 +472,9 @@ export function createServer(config: Config, backend = new Backend(config.backen
     if (finished) return [];
     stopped = true;
     for (const entry of unsaved.values()) if (entry.timer) clearTimeout(entry.timer);
+    // A loaded document keeps a timer of its own (for who is present). Nothing unloads
+    // these any more, and the process must be able to end without being told to exit.
+    for (const document of server.hocuspocus.documents.values()) document.destroy();
     return [...server.hocuspocus.documents.keys()].filter((name) => !EVENTS_ROOM.test(name));
   }
 
