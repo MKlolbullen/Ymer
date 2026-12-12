@@ -14,7 +14,7 @@ docker-compose.yml   Postgres 16 + pgvector, Redis 7, MinIO
 
 ## Prerequisites
 
-Docker (with Compose v2), Python 3.12+, [uv](https://docs.astral.sh/uv/) 0.13.12, Node 22.18+
+Docker (with Compose v2), Python 3.12+, [uv](https://docs.astral.sh/uv/) 0.13.12 or newer, Node 22.18+
 (the collab service runs its TypeScript directly with Node's type stripping).
 
 ## First run
@@ -152,8 +152,8 @@ other than localhost), for example through the production reverse proxy.
   - **Scripts and API clients** (`session: "token"`): `access_token` and `refresh_token` in
     the body, sent as `Authorization: Bearer`; no cookies, no CSRF header needed.
   - **Live documents**: the browser cannot read its cookies, so before each WebSocket
-    (re)connect it asks `POST /api/auth/collab-token` for a two-minute `collab` token and
-    hands that to Hocuspocus. `/internal/collab/authorize` accepts collab or access tokens.
+    (re)connect, and whenever the collab service asks for a fresh one, it asks
+    `POST /api/auth/collab-token` for a two-minute `collab` token and hands that to Hocuspocus. `/internal/collab/authorize` accepts collab or access tokens.
 - **Rate limits** (`ymer/ratelimit.py`): fixed windows counted in Redis; over the limit
   answers 429 with `Retry-After`. If Redis is down requests are allowed. Defaults
   (`YMER_RATE_LIMIT_*`): 600 API requests per user (or address) per minute, 20 sign-in
@@ -212,10 +212,27 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   (`POST /internal/collab/authorize`) whether that user can open the page; viewers and
   commenters get a read-only connection, so their edits are dropped server-side. Flask
   stays the only place that decides permissions and the only writer of the schema.
+  Access is checked again while a document is open: about once a minute
+  (`YMER_COLLAB_REAUTH_MS`), each connection at its own moment, the service asks for a
+  fresh collab token and has Flask check it. A refused user is disconnected, a user who
+  lost write access is reconnected read-only, and a connection whose check could not be
+  made (no answer within `YMER_COLLAB_REAUTH_TIMEOUT_MS`, 20 s, or an error from Flask) is
+  disconnected and has to connect again. The one exception: while Flask itself does not
+  answer, connections are kept and asked again later, so an API outage does not end live
+  editing. When Flask cannot be asked on connect, the client gets the reason
+  `backend-unavailable` instead of `permission-denied` and tries again.
 - **Storage**: Hocuspocus loads and saves the merged Yjs state through Flask
   (`GET/PUT /internal/collab/documents/<page_id>`), debounced (2 s, at most 10 s). These
   routes are outside `/api`, need `X-Ymer-Collab-Secret` = `YMER_COLLAB_SECRET`, and should
-  not be routed from the internet by the production reverse proxy.
+  not be routed from the internet by the production reverse proxy. A save that fails is
+  repeated (`YMER_COLLAB_SAVE_RETRY_MS` 1 s, doubling up to
+  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s) and the document stays in memory until one
+  succeeds; clients are told with the stateless messages `save-failed` and
+  `save-recovered`. A save Flask refuses (400, 401, 413) is logged once and repeated every
+  ten times the longest pause (5 minutes), when the document changes and at a stop. A 404
+  (page deleted) ends the retries. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
+  (8 s) unless only refused documents are left. Waits must be numbers of milliseconds
+  between a per-setting minimum and 2147483647; anything else stops the start.
 - **Versions**: a save takes an automatic snapshot when the newest is older than
   `YMER_VERSION_INTERVAL` (10 min). "Save version" sends the editor's live state.
   Restoring replays an old version's content as a new edit, after snapshotting the
@@ -223,8 +240,9 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
 - **Comments**: threads (a first comment plus replies) can be anchored to a text range.
   The anchor is two Yjs relative positions stored on the comment, so it follows edits and
   commenters can anchor without write access. Clients tell each other to refetch with
-  Hocuspocus stateless messages (`comments-changed`, `versions-changed`); the collab
-  service relays only those.
+  Hocuspocus stateless messages (`comments-changed`, `versions-changed`, `files-changed`);
+  the collab service relays only those from clients, and sends `save-failed` and
+  `save-recovered` itself.
 - **Files**: `POST .../pages/<id>/files` (multipart, editors, `YMER_MAX_UPLOAD_BYTES`,
   25 MB) stores bytes in S3. Documents reference files by id; each viewer gets a 5-minute
   presigned URL after a permission check. Only safe image types and PDF are served inline;
@@ -1386,8 +1404,8 @@ builds everything in parallel:
 |---|---|
 | Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64; staging images are promoted to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) after signing |
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
-| Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download) |
-| Windows Setup.exe | `packaging/windows/ymer.iss` with Inno Setup, then a silent install to check the files and shortcuts |
+| Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download), a backup and restore, the Caddy and Alertmanager configs a public install writes, a switched-off worker, and exit code 3 when only Caddy cannot start |
+| Windows Setup.exe | `packaging/windows/test-ymerctl.ps1` runs `ymerctl.ps1` against a stub docker under Windows PowerShell 5.1 and PowerShell 7, then `packaging/windows/ymer.iss` with Inno Setup and a silent install to check the files and shortcuts |
 | Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal). Every package is then installed and started: the `.deb`, `.AppImage` and `.rpm` in clean containers (`packaging/desktop-smoke.sh`), the setup `.exe` and `.msi` on Windows, the `.dmg` on macOS |
 | Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2`, then installed and started on an emulator (`packaging/android-smoke.sh`) |
 | iOS app (opt-in) | `desktop/` with `tauri ios build` on macOS: an `.ipa` and a zipped Simulator `.app` |
@@ -1438,7 +1456,7 @@ Also true for every tagged release:
 - The three `ymer-*` packages on ghcr.io are public, so the bundle pulls them without signing in. If you ever
   recreate them, set their visibility to public again under your GitHub profile's **Packages** tab.
 
-**Release housekeeping (owner only; state of the Releases page on 2026-12-11).** These are clicks on GitHub,
+**Release housekeeping (owner only; state of the Releases page on 2026-12-12).** These are clicks on GitHub,
 or `gh` commands, not code changes, and nothing in the repository does them for you. Delete this part of the
 file once they are done. Two facts explain the steps. `install-ymer.sh` only reads published releases and
 ignores drafts: the copy on `main` (the one [INSTALLATION.MD](INSTALLATION.MD) downloads) installs the release
@@ -1468,36 +1486,16 @@ another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
 3. Delete the old drafts; do not publish them: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files) and
    `v.0.1.0-beta.2` (titled "Ymer-beta.v1.0"; no files, no such tag). Published, 0.1.0 would become **Latest**
    if that box stays ticked, and the installer on `main` today takes the first published release in GitHub's
-   list that has a server `.deb`, which need not be the newest (the fix under `[Unreleased]` makes it take the
-   newest version).
+   list that has a server `.deb`, which need not be the newest (from 1.0.4 it prefers the newest final release,
+   so a published 0.1.0 would still win over 1.0.0-rc.3).
 4. Keep `v1.0.0-rc.3` (29 files, a pre-release) as it is.
-5. `v1.0.3` is a complete draft (29 files), and its images are already on ghcr.io as `:1.0.3` and `:latest`
-   (images are promoted before the draft is made). While it is a draft, the `install-ymer.sh` attached to it
-   stops, because no published release has `ymer_1.0.3_all.deb`. Its notes are wrong: the workflow wrote them as
-   it was at the tag. They tell macOS users to right-click the app and choose **Open**, which no longer works on
-   macOS 15 and later, and the rest is a list GitHub generated ("What's Changed", counted from `v.1.0`, so it
-   repeats what rc.1 and rc.3 already had). Running the workflow on `v1.0.3` again does not repair this: a run
-   on a tag uses the workflow file of that tag, and it would add a second "Installing" section with the old
-   text. So choose one:
-   - **Publish 1.0.3.** First edit the draft's notes on the Releases page, in this order, so that they read
-     like the notes the workflow writes now (what changed first, "Installing" last):
-     1. Delete everything from `## What's Changed` to the end.
-     2. At the very top, above `## Installing`, paste the three bullets of the `## [1.0.3]` section of
-        `CHANGELOG.md` (without that heading), then an empty line.
-     3. Replace the four lines under `## Installing` with the lines below.
-
-     Then publish with **Set as the latest release** ticked. From then on the installer on `main` installs
-     1.0.3 instead of 1.0.0-rc.3. 1.0.3 does not have the fixes listed under `[Unreleased]` in `CHANGELOG.md`.
-   - **Skip 1.0.3.** Release the next version instead, with those fixes merged; the workflow now writes its
-     notes correctly. Publish that one and delete the 1.0.3 draft (the tag and the images stay).
-
-   ```markdown
-   - **Windows:** the installers are not code-signed. Windows SmartScreen warns on first launch: choose **More info**, then **Run anyway**.
-   - **Android:** the packages use a one-off test key. They cannot update an installation signed by another key; back up or sync its data before replacing it. The `.aab` is not for Google Play.
-   - **macOS:** the desktop client is not notarized, so macOS will not open it at first. Open it once and choose **Done**, then go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway** (macOS 14 and earlier: right-click the app and choose **Open**). Or run `xattr -dr com.apple.quarantine "/Applications/Ymer Desktop.app"` in Terminal.
-   - Check any download with `sha256sum --check --ignore-missing SHA256SUMS` (macOS: `shasum -a 256 --check --ignore-missing SHA256SUMS`) and `gh attestation verify <file> --repo MKlolbullen/Ymer`.
-   ```
-
+5. There is no 1.0.3 release. The tag `v1.0.3` exists (on commit `71fcf1e`) and its images are on ghcr.io as
+   `:1.0.3`, but its draft release was deleted and never published, and that build cannot serve HTTPS with a
+   domain. Release tags never move, so do not try to release 1.0.3 again: draft mode refuses a tag that is on
+   another commit. The next release is the version in `VERSION` (1.0.4). Cut it as described under
+   [Releasing](#releasing): run the Release workflow on `main` with mode `draft`, wait for the draft with every
+   installer, read its notes, then publish it with **Set as the latest release** ticked. From then on the
+   installer on `main` installs it instead of 1.0.0-rc.3.
 6. Check afterwards:
 
    ```sh
@@ -1506,7 +1504,7 @@ another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
 
    Before a final version is published this must answer `Not Found` (HTTP 404): there is no **Latest**, and
    the newest release on the page is the pre-release 1.0.0-rc.3. After you publish one it must name that
-   version and its files, for example `["v1.0.3",29]`. Any other tag means an old release still counts as
+   version and its files, for example `["v1.0.4",29]`. Any other tag means an old release still counts as
    final: go back to step 2.
 
 ### Building the server packages locally

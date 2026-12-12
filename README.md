@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.3"><img alt="Release v1.0.3" src="https://img.shields.io/badge/release-v1.0.3-6366f1?style=flat"></a>
+  <a href="https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.4"><img alt="Release v1.0.4" src="https://img.shields.io/badge/release-v1.0.4-6366f1?style=flat"></a>
   <img alt="Backend: Flask 3 and PostgreSQL 16" src="https://img.shields.io/badge/backend-Flask%203%20%C2%B7%20Postgres%2016-112237?style=flat">
   <img alt="Frontend: React 18 and Tailwind 4" src="https://img.shields.io/badge/frontend-React%2018%20%C2%B7%20Tailwind%204-112237?style=flat">
   <img alt="Realtime: Yjs and Hocuspocus" src="https://img.shields.io/badge/realtime-Yjs%20%C2%B7%20Hocuspocus-183d40?style=flat">
@@ -415,10 +415,10 @@ Ymer runs both as an installable PWA and as native **Android** and **iOS** apps 
 ## Install a release
 
 <p align="center">
-  <img src="docs/assets/platforms-overview.png" alt="Run Ymer Everywhere: Self-hosted server bundles (.deb, Windows Setup .exe, Docker Compose tar.gz), Windows desktop (.exe, .msi), Linux and macOS desktop (.AppImage, .deb, .rpm, universal .dmg), and Android (.apk, .aab) plus installable PWA for v1.0.3" width="900">
+  <img src="docs/assets/platforms-overview.png" alt="Run Ymer Everywhere: Self-hosted server bundles (.deb, Windows Setup .exe, Docker Compose tar.gz), Windows desktop (.exe, .msi), Linux and macOS desktop (.AppImage, .deb, .rpm, universal .dmg), and Android (.apk, .aab) plus installable PWA for v1.0.4" width="900">
 </p>
 
-Prebuilt server bundles and native client installers are published on the [GitHub Releases page](https://github.com/MKlolbullen/Ymer/releases) (latest release: [`v1.0.3`](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.3)). All server packages run the same multi-arch GHCR Docker images (`ghcr.io/mklolbullen/ymer-api`, `-collab`, `-web` for `amd64` and `arm64`) alongside PostgreSQL 16, Redis 7 and MinIO on port `8080`. The first start downloads roughly 1 GB of images.
+Prebuilt server bundles and native client installers are published on the [GitHub Releases page](https://github.com/MKlolbullen/Ymer/releases) (latest release: [`v1.0.4`](https://github.com/MKlolbullen/Ymer/releases/tag/v1.0.4)). All server packages run the same multi-arch GHCR Docker images (`ghcr.io/mklolbullen/ymer-api`, `-collab`, `-web` for `amd64` and `arm64`) alongside PostgreSQL 16, Redis 7 and MinIO on port `8080`. The first start downloads roughly 1 GB of images.
 
 | Platform | Asset | How to run |
 |---|---|---|
@@ -460,8 +460,6 @@ curl http://localhost:5000/api/health/ready
 make test
 make lint
 ```
-
-> On some Docker Compose versions, `make infra-up` may report an error once the one-shot `minio-init` container exits even when all services are healthy. Confirm with `docker compose ps` and continue with `make migrate`.
 
 ## Architecture
 
@@ -513,7 +511,7 @@ scripts/     Release and version helpers (scripts/version.py syncs all packages 
 | **F1–F5. Software Factory** | Briefs and Q&A, 11 stack packs, sandboxed builds, review and numbered releases, change requests and token budgets | Done |
 | **C & S. Checks and Modal** | Lint/build/test/container/design CI checks, auto-fix loops, Checks database and hosted Modal sandboxes | Done |
 | **H, T & M. Hardening, Templates, Offline** | `httpOnly` cookies, CSRF, rate limits, Activity log, starter sets, Notion/Markdown import and offline PWA sync | Done |
-| **R & N. Releases and Native Apps** | Unified versioning, GHCR images, server `.deb`/Windows/Compose bundles, Tauri desktop and native Android/iOS apps (`v1.0.3`) | Done |
+| **R & N. Releases and Native Apps** | Unified versioning, GHCR images, server `.deb`/Windows/Compose bundles, Tauri desktop and native Android/iOS apps (`v1.0.4`) | Done |
 | **Deploy & Design packs** | One-step hosted and SSH Docker deployment with renewable worker leases, SSH generation verification and container rollback; design system tokens and Design CI check gate | Done |
 | **A. Agent runtime, skills and MCP** | Unified build driver runtime (including OpenAI Responses/Codex driver), per-role models, AI usage ledger, 6 versioned skills, Claude Code & Codex plugin, admin-approved MCP connectors with write reconciliation and read-only Ymer MCP server | Done |
 | **YM-02 & YM-07. Durable parallel builds** | DAG parallel task execution, exponential-backoff retries, sandbox limits, replayable redacted logs, independent test-evaluator and code-reviewer roles, and `factory-bench` | Done |

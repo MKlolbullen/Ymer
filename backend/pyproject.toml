@@ -1,6 +1,6 @@
 [project]
 name = "ymer"
-version = "1.0.3"
+version = "1.0.4"
 description = "Ymer backend: Flask API for the multi-user creator platform"
 requires-python = ">=3.12"
 dependencies = [

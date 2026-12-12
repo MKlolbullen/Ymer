@@ -134,10 +134,10 @@ Do not retag an existing published version. Prepare the next unused version
 with scripts/version.py, merge, audit, then create the matching tag.
 
 
-## Status update (2026-12-11)
+## Status update (2026-12-12)
 
-- `VERSION` is 1.0.3. Tag `v1.0.0-rc.3` was built and published with every installer;
-  `v1.0.3` was built and is a complete draft. There is no 1.0.0-rc.2 build (its tag
+- `VERSION` is 1.0.4. Tag `v1.0.0-rc.3` was built and published with every installer;
+  `v1.0.3` was built, but its draft was deleted and never published, so 1.0.4 is the next release. There is no 1.0.0-rc.2 build (its tag
   is on a commit whose `VERSION` was 1.0.0-rc.1).
 - The three historical secret-scan findings were inspected, are not secrets, and are
   listed one exact commit and line each in `scripts/security/secret-baseline.txt`

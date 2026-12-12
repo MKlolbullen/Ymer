@@ -93,7 +93,7 @@ From the bundle directory on Linux:
 | Start again or apply configuration changes | `./ymerctl start` or `./ymerctl restart` (exit code 3: Ymer is up, but a side service named in the output is not) |
 | Pass a command through to the bundle’s Docker Compose project | `./ymerctl compose ps --all` |
 
-On Windows, substitute `powershell -NoProfile -ExecutionPolicy Bypass -File .\ymerctl.ps1` for `./ymerctl`. On the Debian package, use `sudo ymerctl` for inspection and `systemctl` for the service lifecycle.
+On Windows, substitute `powershell -NoProfile -ExecutionPolicy Bypass -File .\ymerctl.ps1` for `./ymerctl`. `ymerctl.ps1` has no `backup`, `backups`, `restore`, `check` or `https`; it says so and exits with code 2. On the Debian package, use `sudo ymerctl` for inspection and `systemctl` for the service lifecycle.
 
 ### Settings, data, and upgrades
 
@@ -183,7 +183,7 @@ Use a fresh VM and the portable server bundle from a release containing `flask -
 
 Use a Linux shell, either on Linux itself or inside a WSL 2 distribution. For WSL, enable your distribution under **Docker Desktop → Settings → Resources → WSL Integration** and clone into your Linux home directory. Install the development prerequisites **inside that distribution**.
 
-You need Git, Bash, Python **3.12+**, uv **0.13.12**, Node.js **22.18+**, npm, curl, and a running Docker engine with Compose. GNU Make is also needed if you select Docker for Factory builds. From your Linux shell:
+You need Git, Bash, Python **3.12+**, uv **0.13.12 or newer**, Node.js **22.18+**, npm, curl, and a running Docker engine with Compose. GNU Make is also needed if you select Docker for Factory builds. From your Linux shell:
 
 ```bash
 git clone https://github.com/MKlolbullen/Ymer.git

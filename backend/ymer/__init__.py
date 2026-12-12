@@ -3,4 +3,4 @@
 from ymer.app import create_app
 
 __all__ = ["create_app"]
-__version__ = "1.0.3"
+__version__ = "1.0.4"

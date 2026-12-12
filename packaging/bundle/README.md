@@ -54,7 +54,7 @@ automatic certificate. `ymerctl backup` / `ymerctl restore <file>` back up and r
 the database and files, and `YMER_MONITORING=true` adds Prometheus, alerts and Grafana.
 `ymerctl check` says what is still missing. Full guide:
 [docs/production.md](https://github.com/MKlolbullen/Ymer/blob/main/docs/production.md).
-These commands are in the Linux `ymerctl`; on Windows use WSL for them.
+These commands are only in the Linux `ymerctl`; `ymerctl.ps1` on Windows does not have them.
 
 ## Update
 
