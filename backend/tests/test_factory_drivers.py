@@ -989,6 +989,40 @@ def test_what_a_model_writes_as_a_tasks_summary_is_redacted_where_it_is_kept(
         assert login not in text and token not in text
 
 
+def test_a_tasks_summary_with_nul_bytes_is_kept_and_masked(
+    app, client, team, catalog, server, monkeypatch
+):
+    # A model that repeats a secret printed as UTF-16 puts NUL bytes in its summary.
+    # PostgreSQL cannot store them, so the build crashed; and the secret, split by
+    # them, was not recognised. They are taken out first, as in a log line.
+    login = "codex-login-0123456789"
+    monkeypatch.setenv("CODEX_LOGIN", login)
+    items = [{**i, "api_key_env": "CODEX_LOGIN"} if i["id"] == "codex" else i for i in catalog]
+    app.extensions["ymer_settings"] = settings_for(app).model_copy(
+        update={"ai_models": json.dumps(items)}
+    )
+    _planned(client, team)
+    plain = server.decide
+    said = "Printed " + "\x00".join(login) + "\x00 to the console."
+
+    def telling(heard, last_tool, task):
+        calls = plain(heard, last_tool, task)
+        return [
+            (name, {**args, "summary": said} if name == "finish_task" else args)
+            for name, args in calls
+        ]
+
+    server.decide = telling
+    result = _build(app, client, team, {"build": "codex"})
+    assert result["run"]["status"] == "passed", result["run"]["error"]
+    summaries = db_session.scalars(
+        select(FactoryTaskAttempt.summary).where(
+            FactoryTaskAttempt.run_id == uuid.UUID(result["run"]["id"])
+        )
+    ).all()
+    assert summaries and set(summaries) == {f"Printed {MASK} to the console."}
+
+
 def test_a_tasks_summary_about_bearer_authentication_is_kept_as_written(
     app, client, team, catalog, server
 ):

@@ -84,6 +84,7 @@ from ymer.models import (
     RunStatus,
 )
 from ymer.proposals import propose_factory_document
+from ymer.text import storable_text
 
 log = logging.getLogger(__name__)
 
@@ -763,7 +764,9 @@ def work_on_task(
             # notes, and is the run's error when the task is blocked: secrets are masked
             # in it here, once, as they are in the build log. It is prose, so a word after
             # "Bearer" or "token=" that is not a key stays ("Bearer authentication").
-            summary = redact(finished["summary"].strip(), prose=True) or ""
+            # NUL bytes go first, as in a log line: PostgreSQL cannot store them, and a
+            # secret printed as UTF-16 is masked only once they are gone.
+            summary = redact(storable_text(finished["summary"]).strip(), prose=True) or ""
             return TaskEnd(outcome, summary[:1000])
         agent.add_results(results)
     return TaskEnd(
