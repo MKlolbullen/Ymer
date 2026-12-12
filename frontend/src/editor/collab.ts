@@ -50,6 +50,11 @@ export function tokenSource() {
 const RETRY_MS = 1000;
 const RETRY_MAX_MS = 15_000;
 
+/** The wait before sending a token again on an open socket: 1 s, 2 s, 4 s ... at most 15 s. */
+export function retryDelay(attempts: number): number {
+  return Math.min(RETRY_MS * 2 ** attempts, RETRY_MAX_MS);
+}
+
 /** Pages open in this tab; the background sync leaves these to their own session. */
 export const openPages = new Set<string>();
 
@@ -113,7 +118,7 @@ export function useCollabSession(pageId: string, onNotice: (notice: Notice) => v
     /** Send a fresh token on the open socket. `resync`: the server forgot us, so start over. */
     const tryAgain = (resync: boolean) => {
       clearTimeout(retry);
-      const delay = Math.min(RETRY_MS * 2 ** attempts, RETRY_MAX_MS);
+      const delay = retryDelay(attempts);
       attempts += 1;
       retry = setTimeout(() => {
         // A new socket authenticates by itself when it opens.
