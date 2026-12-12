@@ -484,7 +484,13 @@ class Scheduler:
             # The workbench locks its own database work; commands run unlocked.
             return self.toolbox.call(call)
         with self.lock:  # skills and connectors log and check the lease on the session
-            return self.toolbox.call(call)
+            if self.cancel.is_set():
+                raise TaskCancelled
+            try:
+                return self.toolbox.call(call)
+            except ReconcileRequired:
+                self.cancel.set()
+                raise
 
     # --- finishing an attempt ---------------------------------------------------------
 

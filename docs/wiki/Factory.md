@@ -36,3 +36,12 @@ A worker must persist cutover intent and hold its current deployment claim befor
 ### Deployment leases and generation checks
 
 New deployments use database-clock worker leases and monotonically fenced claim tokens. The heartbeat renews during long builds; SSH cutover retains the transaction lock instead. Every new SSH container has a full deployment UUID label, and the worker verifies its image, generation and running state before publishing. The connection check reports matched, stopped, missing, predecessor-only, absent, drift or unknown. A legacy unlabeled container is accepted only when its recorded image matches. A mismatch blocks deployment for explicit reconciliation; there is no automatic adoption or application-data restoration. Stop old workers before applying migration 0030.
+
+### Connector recovery and privacy
+
+If a write returns an error or its response is unreadable, a change may already
+have occurred. The Build panel asks an editor to reconcile that operation against
+the external service before a new build can start. Do not retry blindly.
+Connector call events contain only identity, effect, authorization and outcome;
+payloads are not included. Replay records for successful writes are bounded and
+redacted, and deduplication is scoped to the retry chain.

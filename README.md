@@ -534,3 +534,8 @@ See the [sequenced implementation plan](docs/engineering/implementation-roadmap.
 
 
 Deployment reliability includes renewable worker leases and SSH generation verification on the development branch; see [Factory documentation](docs/wiki/Factory.md). Remote drift is not automatically adopted and container rollback does not restore application data.
+
+Connector operations are journaled before dispatch. Ambiguous writes require
+editor reconciliation before a new build; connector call events omit argument
+and response payloads. See [Durable runs](docs/engineering/durable-runs.md) and
+[Factory documentation](docs/wiki/Factory.md).

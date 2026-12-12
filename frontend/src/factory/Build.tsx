@@ -290,7 +290,7 @@ function RunCard({ run }: { run: FactoryRun }) {
 }
 
 /** Outside changes an attempt sent without hearing back: a person checks, then the build can go on. */
-function UnresolvedChanges({
+export function UnresolvedChanges({
   changes,
   canEdit,
   onResolve,
@@ -306,13 +306,20 @@ function UnresolvedChanges({
     <div role="alert" className="mb-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
       <p className="mb-2 font-medium">Check {changes.length === 1 ? "this outside change" : "these outside changes"} before building again</p>
       <p className="mb-2 text-xs">
-        The build asked a connector to change something and stopped before it heard back, so Ymer does not know whether
-        it happened. Look in the service, then say what you found. A change marked made is never sent again.
+        A connector change has an uncertain outcome. Even an error can follow a partial write.
+        Check the service before deciding. Confirmed changes are not replayed within the same retry chain;
+        a new build is a separate operation.
       </p>
       <ul className="space-y-1">
         {changes.map((c) => (
           <li key={c.id} className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-xs">{c.connector}: {c.tool}</span>
+            <span className="text-xs text-zinc-600 dark:text-zinc-400">
+              Build {c.run_id ? c.run_id.slice(0, 8) : "unknown"} · {c.task_key === null ? "Task unknown" : `Task #${c.task_key}`}
+              {c.created_at && (
+                <> · <time dateTime={c.created_at} title={formatDateTime(c.created_at)}>{timeAgo(c.created_at)}</time></>
+              )}
+            </span>
             {canEdit && (
               <>
                 <button type="button" className={secondary} disabled={busy} onClick={() => onResolve(c.id, true)}>It was made</button>
@@ -336,7 +343,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
   const selectedRun = params.get("run");
   const setSelectedRun = (id: string | null) => setParams((old) => { const next = new URLSearchParams(old); if (id) next.set("run", id); else next.delete("run"); return next; }, { replace: true });
   const runId = selectedRun ?? latest?.id ?? null;
-  const { run: live, events, plan, unresolved, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
+  const { run: live, events, plan, disconnected, retry } = useRunLog(page.workspace_id, page.id, runId);
   const run = latest?.id === live?.id ? live ?? latest : latest;
   const inspected = live ?? (runId === latest?.id ? latest : history.data?.find((item) => item.id === runId));
   const active = runActive(run);
@@ -442,7 +449,7 @@ export function Build({ page, factory: f }: { page: Page; factory: Factory }) {
                 </p>
               )}
               <UnresolvedChanges
-                changes={unresolved}
+                changes={f.build.unresolved_changes ?? []}
                 canEdit={f.can_edit}
                 busy={resolveSideEffect.isPending}
                 onResolve={(id, made) => resolveSideEffect.mutate({ id, made })}

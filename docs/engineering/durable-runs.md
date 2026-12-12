@@ -45,14 +45,19 @@ database and their files are saved, a retry starts from there instead of from sc
 and logs a "Resuming an earlier build" line. `input_digest` records what the run was
 started from (tasks, plan, model).
 
-**Outside changes happen once.** A connector tool that is not read-only can change
+**Outside changes are journaled before dispatch.** A connector tool that is not read-only can change
 something outside Ymer, so it goes through a ledger (`factory_side_effects`, unique per
 build chain and call). Before the call a `pending` row is committed; after it the row is
 `done` with the answer. A retry that makes the same call gets the recorded answer back
-instead of calling again. A row still `pending` means a worker died between asking and
-hearing back: the build stops with end reason `reconcile`, the Build page asks a person
-to check the service and press **It was made** or **It was not made**
-(`POST /side-effects/<id>`, audited), and the next build goes on from there.
+instead of calling again. A transport error, malformed response or MCP tool error
+does not prove that no mutation occurred. Such writes remain `pending`; legacy
+`failed` rows also require reconciliation. A retry checks its entire chain before
+starting the agent and ends with reason `reconcile` if any changes remain uncertain.
+New manual builds and CI auto-fix builds are blocked by unresolved changes anywhere
+in the factory; auto-fix leaves its fix task open. An editor checks the service and chooses
+**It was made** or **It was not made** (`POST /side-effects/<id>`, audited).
+The deduplication identity is scoped to the retry chain, not every future build.
+This is not a guarantee of remote exactly-once execution.
 
 **Cancellation and budgets (YM-02-04).** Pressing Stop asks for confirmation, then
 moves the run to `stopping`. The worker's heartbeat sees that within 5 seconds, sets a

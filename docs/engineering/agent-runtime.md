@@ -93,8 +93,11 @@ export YMER_MCP_SERVERS='[
   echo a header value or instructions there.
 - Tool lists are read up to 200 tools or 10 pages. A longer catalog is flagged in the
   connector check and the build log, since an approved tool past that point is missing.
-- Calls run in the worker, not the sandbox. Each is logged with its input (first 1,000
-  characters), the rule that allowed it and its outcome.
+- Calls run in the worker, not the sandbox. Their events record tool identity, read/write
+  effect, authorization rule and outcome, without argument values or response bodies.
+  A write with an uncertain result stops the build for human reconciliation. Successful
+  write responses still have a bounded, redacted replay record; it is not a general
+  connector event log. Older retained events are not retroactively scrubbed.
 - What a connector returns reaches the model inside `<connector_output>`, with any
   closing tag in it escaped, and a note that it is data from an outside service.
 - A connector's tool names, descriptions and input schemas also come from the server and

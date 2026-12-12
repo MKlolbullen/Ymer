@@ -10,14 +10,16 @@ sure the service sees it once:
    first run's id), the task, the connector, the tool and the call's input (sha256), with
    status ``pending``. The key is unique, so two workers cannot both send it.
 2. After the call, the row becomes ``done`` (with what the service answered, clipped and
-   redacted) or ``failed`` (the service answered with an error, so nothing happened).
+   redacted). Errors leave the record pending: a service may have changed state
+   before returning an error.
 3. A retry that asks for a change already ``done`` gets the recorded answer back without
-   calling the service. One still ``pending`` means the earlier attempt died between
-   sending and hearing back: nobody knows whether the change happened. The call is not
+   calling the service. A pending record or legacy failed record means the outcome
+   is unknown, not that no change happened. The call is not
    sent again; the run fails with end reason ``reconcile`` and the build page asks a
    person to check the service and mark the change as made or not made
    (``POST /side-effects/<id>``). Then the build can be started again: a change marked
-   made is answered from the ledger, one marked not made is sent.
+   made is answered from the ledger within the same retry chain, one marked not made
+   may be sent. A new build has a new identity; this is not global exactly-once delivery.
 
 Read-only tools are never recorded: repeating a read changes nothing.
 """
@@ -36,15 +38,17 @@ from ymer.factory.redact import redact
 from ymer.models import FactoryRun, FactorySideEffect, SideEffectStatus
 
 RESULT_CHARS = 20_000
+# Older workers treated a remote tool error as proof of no mutation. That was unsafe.
+UNRESOLVED_STATUSES = (SideEffectStatus.PENDING.value, SideEffectStatus.FAILED.value)
 
 
 class ReconcileRequired(Exception):
-    """An outside change from an earlier attempt may or may not have happened."""
+    """An outside change may or may not have happened."""
 
     def __init__(self, effect: FactorySideEffect) -> None:
         super().__init__(
-            f"An earlier attempt of this build asked {effect.connector} to run {effect.tool} "
-            "and stopped before it heard back, so Ymer does not know whether that change "
+            f"A build asked {effect.connector} to run {effect.tool} "
+            "but its outcome is uncertain, so Ymer does not know whether that change "
             "was made. Check the service, mark the change as made or not made on the build "
             "page, then start the build again."
         )
@@ -69,6 +73,19 @@ def root_run_id(run: FactoryRun) -> uuid.UUID:
     return uuid.UUID(root) if root else run.id
 
 
+def unresolved(
+    session: Session, factory_id: uuid.UUID, *, root: uuid.UUID | None = None
+) -> FactorySideEffect | None:
+    """Find an uncertain change in a factory, optionally limited to one retry chain."""
+    query = select(FactorySideEffect).where(
+        FactorySideEffect.factory_id == factory_id,
+        FactorySideEffect.status.in_(UNRESOLVED_STATUSES),
+    )
+    if root is not None:
+        query = query.where(FactorySideEffect.root_run_id == root)
+    return session.scalars(query.order_by(FactorySideEffect.created_at).limit(1)).first()
+
+
 def begin(
     session: Session,
     run: FactoryRun,
@@ -91,11 +108,12 @@ def begin(
     if found is not None:
         if found.status in (SideEffectStatus.DONE.value, SideEffectStatus.CONFIRMED.value):
             return Prior(found, found.result or "The change was made by an earlier attempt.")
-        if found.status == SideEffectStatus.PENDING.value:
+        if found.status != SideEffectStatus.NOT_DONE.value:
             raise ReconcileRequired(found)
-        # failed or not_done: nothing happened, so it may be sent (again).
+        # Only an explicit operator determination permits resending.
         found.status = SideEffectStatus.PENDING.value
         found.run_id, found.finished_at = run.id, None
+        found.result, found.resolved_by_id = None, None
         session.commit()
         return Prior(found, None)
     effect = FactorySideEffect(
@@ -120,7 +138,11 @@ def begin(
 
 
 def finish(session: Session, effect: FactorySideEffect, *, ok: bool, result: str) -> None:
-    effect.status = SideEffectStatus.DONE.value if ok else SideEffectStatus.FAILED.value
+    # MCP isError does not establish that the external service rolled back.
+    # Preserve the already committed intent; no error payload is needed for replay.
+    if not ok:
+        return
+    effect.status = SideEffectStatus.DONE.value
     effect.result = (redact(result) or "")[:RESULT_CHARS]
     effect.finished_at = datetime.now(UTC)
     session.commit()
@@ -131,8 +153,7 @@ def resolve(effect: FactorySideEffect, *, made: bool, user_id: uuid.UUID) -> Non
     effect.status = (SideEffectStatus.CONFIRMED if made else SideEffectStatus.NOT_DONE).value
     effect.resolved_by_id = user_id
     effect.finished_at = datetime.now(UTC)
-    if made and not effect.result:
-        effect.result = "A person confirmed this change was made."
+    effect.result = "A person confirmed this change was made." if made else None
 
 
 def effect_json(effect: FactorySideEffect) -> dict:
@@ -142,7 +163,7 @@ def effect_json(effect: FactorySideEffect) -> dict:
         "task_key": effect.task_key,
         "connector": effect.connector,
         "tool": effect.tool,
-        "status": effect.status,
+        "status": "pending" if effect.status in UNRESOLVED_STATUSES else effect.status,
         "created_at": effect.created_at.isoformat() if effect.created_at else None,
         "finished_at": effect.finished_at.isoformat() if effect.finished_at else None,
     }

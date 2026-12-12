@@ -126,6 +126,10 @@ class FakeMcp:
             else:
                 text = "created"
             result = {"content": [{"type": "text", "text": text}], "isError": False}
+            if name == "create_issue" and path == "/write-error":
+                result = {"content": [{"type": "text", "text": "partial write"}], "isError": True}
+            elif name == "create_issue" and path == "/write-bad-content":
+                result = {"content": 1}
         else:
             body = {
                 "jsonrpc": "2.0",

@@ -62,7 +62,7 @@ const factory = (extra: Partial<Factory> = {}): Factory => ({
   architecture_generated_at: null,
   plan_approved_at: null,
   plan_approved_by: null,
-  build: { latest_run: null, file_count: 0, sandbox: "fake" },
+  build: { latest_run: null, unresolved_changes: [], file_count: 0, sandbox: "fake" },
   delivery: {
     latest_release: null,
     release_count: 0,
@@ -210,7 +210,7 @@ describe("review", () => {
     const changed = { added: ["a.py"], changed: [], removed: [] };
     const none = { added: [], changed: [], removed: [] };
     const f = (run: Factory["build"]["latest_run"], unreleased: Factory["delivery"]["unreleased"]) =>
-      factory({ stage: "built", build: { latest_run: run, file_count: 1, sandbox: "fake" }, delivery: delivery(unreleased) });
+      factory({ stage: "built", build: { latest_run: run, unresolved_changes: [], file_count: 1, sandbox: "fake" }, delivery: delivery(unreleased) });
     expect(readyForReview(f(passed, changed))).toBe(true);
     expect(readyForReview(f(passed, none))).toBe(false);
     expect(readyForReview(f({ status: "failed" } as Factory["build"]["latest_run"], changed))).toBe(false);
