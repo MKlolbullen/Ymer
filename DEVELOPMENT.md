@@ -217,22 +217,25 @@ browser ──REST /api──────────▶ Flask ──▶ Postgre
   fresh collab token and has Flask check it. A refused user is disconnected, a user who
   lost write access is reconnected read-only, and a connection whose check could not be
   made (no answer within `YMER_COLLAB_REAUTH_TIMEOUT_MS`, 20 s, or an error from Flask) is
-  disconnected and has to connect again. The one exception: while Flask itself does not
-  answer, connections are kept and asked again later, so an API outage does not end live
-  editing. When Flask cannot be asked on connect, the client gets the reason
+  disconnected and has to connect again. An empty token counts as no answer: apps up to
+  1.0.3 send one when they could not fetch a token. The one exception: while Flask itself
+  does not answer, connections are kept and asked again later, so an API outage does not
+  end live editing. When Flask cannot be asked on connect, the client gets the reason
   `backend-unavailable` instead of `permission-denied` and tries again.
 - **Storage**: Hocuspocus loads and saves the merged Yjs state through Flask
   (`GET/PUT /internal/collab/documents/<page_id>`), debounced (2 s, at most 10 s). These
   routes are outside `/api`, need `X-Ymer-Collab-Secret` = `YMER_COLLAB_SECRET`, and should
   not be routed from the internet by the production reverse proxy. A save that fails is
   repeated (`YMER_COLLAB_SAVE_RETRY_MS` 1 s, doubling up to
-  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s) and the document stays in memory until one
-  succeeds; clients are told with the stateless messages `save-failed` and
-  `save-recovered`. A save Flask refuses (400, 401, 413) is logged once and repeated every
-  ten times the longest pause (5 minutes), when the document changes and at a stop. A 404
-  (page deleted) ends the retries. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS`
-  (8 s) unless only refused documents are left. Waits must be numbers of milliseconds
-  between a per-setting minimum and 2147483647; anything else stops the start.
+  `YMER_COLLAB_SAVE_RETRY_MAX_MS` 30 s, each pause up to a fifth shorter at random so that
+  documents which failed together are not sent together again) and the document stays in
+  memory until one succeeds; clients are told with the stateless messages `save-failed` and
+  `save-recovered`. Each failed attempt is one line in the log. A save Flask refuses (400,
+  401, 413) is logged once and repeated every ten times the longest pause (5 minutes), when
+  the document changes and at a stop. A 404 (page deleted) ends the retries, and clients
+  get `save-recovered` then too. A stop retries for `YMER_COLLAB_SHUTDOWN_GRACE_MS` (8 s)
+  unless only refused documents are left. Waits must be numbers of milliseconds between a
+  per-setting minimum and 2147483647; anything else stops the start.
 - **Versions**: a save takes an automatic snapshot when the newest is older than
   `YMER_VERSION_INTERVAL` (10 min). "Save version" sends the editor's live state.
   Restoring replays an old version's content as a new edit, after snapshotting the
@@ -276,9 +279,11 @@ database, editors change its rows, properties and views.
     `reverse_of`; it reads and writes the same links from the other side. Deleting either
     half deletes both. Relation values are written as row ids and read as `[{id, title}]`;
     `title` is null when the reader cannot see the related database.
-  - Rollups (`count`, `count_values`, `count_unique`, `sum`, `average`, `min`, `max`,
-    `percent_checked`, `show_original`) are computed on read over one relation. A rollup
-    over a database the reader cannot see is empty. Rollups of rollups are refused.
+  - Rollups (`count`, `count_values`, `count_unique`, `sum`, `average`, `median`,
+    `weighted_average`, `min`, `max`, `percent_checked`, `top_option`, `show_original`) are
+    computed on read over one relation, or over two in a row (`through_property_id`). A
+    rollup over a database the reader cannot see is empty. A rollup can read another rollup
+    or a formula; long chains are computed a stretch at a time and share the read's limits.
   - `database_views`: table or board, with `config` = `{sorts, filters, group_by, hidden,
     widths}`. `GET .../rows?view_id=` applies the filters (all must match) and sorts; empty
     values sort last. Filtering and sorting run in Python over the loaded rows so computed
@@ -965,7 +970,10 @@ hosted apps). Tables `factory_deploy_targets` and `factory_deployments` (migrati
   address).
 - **Taking down** (`DELETE /deploy`) removes the container (hosted or on the server, and
   `-previous` there), cancels a queued deploy, and keeps the data volume. While a deploy
-  is running it answers 409: both would act on the same container. A page or workspace
+  is running it answers 409 with `reason: "deploy_running"` in the body: both would act
+  on the same container. By that reason the page tells this refusal from an SSH server
+  that did not answer; any other failed take-down makes it offer to stop tracking the app
+  (once no deploy is running). A page or workspace
   with a deployed (or deploying) app with a container cannot be deleted until it is
   taken down, since Ymer would forget how to reach it. Deploying an earlier release is the rollback.
 - **TLS**: `GET /api/factory-preview-host?domain=` also answers 200 for names with a live
@@ -1404,7 +1412,7 @@ builds everything in parallel:
 |---|---|
 | Images | `packaging/docker/{api,collab,web}.Dockerfile` for amd64 and arm64; staging images are promoted to `ghcr.io/<owner>/ymer-*:<version>` (and `:latest` for final releases) after signing |
 | Server bundle and .deb | `packaging/build.sh bundle` and `packaging/build.sh deb` |
-| Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download), a backup and restore, the Caddy and Alertmanager configs a public install writes, a switched-off worker, and exit code 3 when only Caddy cannot start |
+| Smoke test | the three images built locally, the bundle started with `ymerctl start`, then `packaging/smoke.py` (sign-up, workspace, page, file upload and download), a backup and restore, the Caddy and Alertmanager configs a public install writes, the alert rules' tests, a worker that stays up with its feature switched off, exit code 3 when only Caddy cannot start, Caddy stopped once HTTPS is switched off again, and the `.deb` installed over the bundle, upgraded, stopped and removed |
 | Windows Setup.exe | `packaging/windows/test-ymerctl.ps1` runs `ymerctl.ps1` against a stub docker under Windows PowerShell 5.1 and PowerShell 7, then `packaging/windows/ymer.iss` with Inno Setup and a silent install to check the files and shortcuts |
 | Desktop client | `desktop/` with Tauri on Linux, Windows and macOS (universal). Every package is then installed and started: the `.deb`, `.AppImage` and `.rpm` in clean containers (`packaging/desktop-smoke.sh`), the setup `.exe` and `.msi` on Windows, the `.dmg` on macOS |
 | Android app | `desktop/` with `tauri android build`: a universal `.apk` and an `.aab`, checked with `apksigner` and `aapt2`, then installed and started on an emulator (`packaging/android-smoke.sh`) |
@@ -1485,9 +1493,8 @@ another one. Today **Latest** is `Ymer-prod.v1.0.1`, which has no files.
      both.
 3. Delete the old drafts; do not publish them: `v0.1.0` (19 files), `v0.1.0-beta.3` (18 files) and
    `v.0.1.0-beta.2` (titled "Ymer-beta.v1.0"; no files, no such tag). Published, 0.1.0 would become **Latest**
-   if that box stays ticked, and the installer on `main` today takes the first published release in GitHub's
-   list that has a server `.deb`, which need not be the newest (from 1.0.4 it prefers the newest final release,
-   so a published 0.1.0 would still win over 1.0.0-rc.3).
+   if that box stays ticked, and the installer on `main` prefers the newest final release over any
+   pre-release, so a published 0.1.0 would win over 1.0.0-rc.3.
 4. Keep `v1.0.0-rc.3` (29 files, a pre-release) as it is.
 5. There is no 1.0.3 release. The tag `v1.0.3` exists (on commit `71fcf1e`) and its images are on ghcr.io as
    `:1.0.3`, but its draft release was deleted and never published, and that build cannot serve HTTPS with a
@@ -1545,7 +1552,18 @@ else (`blob:`, `data:`, `file:`) is refused.
   passes every request on. So a page in the window, including an app preview framed in it, may be able to open
   the browser on an address of its choosing without a click, once a second.
 - What the app prints about a link is only the server it points to: a file link carries its signature in the
-  query, and a public share or customer portal link its token in the path.
+  query, and a public share or customer portal link its token in the path. A launcher's own error text names
+  the command it ran, link included, so it is not printed either. The app says which launcher failed and how in
+  its own words, as in `xdg-open failed (exit status: 3)` (it found no browser), or only `the launcher failed`
+  when it does not recognize the text.
+- On Linux the browser is started through `xdg-open`, or through `gio open`, `gnome-open` or `kde-open` when
+  `xdg-open` is missing or fails within a quarter of a second. A launcher that fails later is not replaced,
+  since the link may be open by then; the AppImage prints `xdg-open took the link but ended with a failure:
+  exit status: 3`, the installed app nothing. The `.deb` and `.rpm` depend on `xdg-utils`
+  (`bundle.linux` in `tauri.conf.json`), and `packaging/desktop-smoke.sh` fails when an installed package brought
+  no `xdg-open`. The AppImage cannot ask for anything: it needs one of those programs on the machine. With none,
+  a click does nothing in the window and the app prints `Could not open a link to <server> in the browser: No
+  such file or directory`.
 - The AppImage's start script points GTK, GIO, `PATH`, `LD_LIBRARY_PATH` and more at the image. The browser is
   started with the environment and folder Ymer itself was started with, not with those.
 - `desktop/scripts/new-window-smoke.sh <ymer-desktop or .AppImage>` checks this on Linux: it starts the app on a
@@ -1582,7 +1600,7 @@ How it fits together:
   saved in the app's private data folder, and answered from there with `X-Ymer-Offline: 1` when the server can't
   be reached. Signing in or out, and changing the server, drop them. Everything else answers 503 while offline,
   which the web app already treats as "server down".
-- Images and attachments load through the relay too. The server signs file links for its public address
+- Images load through the relay too. The server signs file links for its public address
   (`YMER_PUBLIC_URL`), and the web view may not load plain http from there itself, so in the app build
   `appFileUrl` (`frontend/src/lib/app.ts`) turns a link to `/ymer-files/` on the chosen server into the same path
   and query on the relay, which asks the server for it under the server's own `Host`, as the signature requires.
@@ -1590,6 +1608,16 @@ How it fits together:
   another address (its IP address, say), file links point at an origin the relay does not forward to and are left
   alone: over https they load directly, over plain http Android refuses them and iOS loads them only from a local
   name.
+- Opening an attachment or a database file cell does not work in the phone apps yet. The link itself is fine (it
+  gets the same relay path as an image), but both ask for a new tab (`target="_blank"` in
+  `frontend/src/editor/FileViews.tsx`, `window.open` in `frontend/src/database/cells.tsx`) and a phone web view
+  has none: Tauri's new-window handler is for the desktop only. This is read from the source of wry 0.58 and
+  from Android's documentation; nobody has tapped one on a device. On iOS the request is dropped and nothing
+  happens. On Android the link loads in the app's own view: an image takes the place of the app until Back, and
+  anything the web view cannot show (a PDF, and every file the server sends as a download) does nothing, because
+  the web view has no download handler. To fix it, the app has to show the file inside the page or hand it to
+  the system (the share sheet, or the browser with the server's own signed link), and that has to be tried on
+  both phones.
 - Other apps on the phone can reach the port too, so every request must carry the `ymer_app` cookie, which the web
   view gets from the first page the app opens (`/__ymer/start?t=<random token per launch>`).
 - `/__ymer/` is the server picker. It checks `GET /api/health` before saving the address. Changing the server

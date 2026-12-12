@@ -11,8 +11,7 @@
  *   the copy is a real starting point (an empty copy of a page never seen online must
  *   not be edited, or a mind map would grow a second root on merge).
  * - `pending`: pages with local edits the server has not confirmed yet. They are pushed
- *   in the background on start-up and when the browser comes back online, and signing
- *   out warns about them.
+ *   in the background (offline/sync.ts says when), and signing out warns about them.
  *
  * Signing out deletes all of it, along with the service worker's API cache.
  */
@@ -98,8 +97,18 @@ export function markKnown(userId: string, pageId: string): void {
   update(userId, (l) => ({ ...l, known: add(l.known, pageId) }));
 }
 
+/** How often each page was marked pending in this tab, so a sync can tell it missed an edit. */
+const marks = new Map<string, number>();
+
 export function markPending(userId: string, pageId: string): void {
+  const key = docName(userId, pageId);
+  marks.set(key, (marks.get(key) ?? 0) + 1);
   update(userId, (l) => ({ ...l, known: add(l.known, pageId), pending: add(l.pending, pageId) }));
+}
+
+/** Changes whenever the page is marked pending again. */
+export function pendingMark(userId: string, pageId: string): number {
+  return marks.get(docName(userId, pageId)) ?? 0;
 }
 
 export function clearPending(userId: string, pageId: string): void {

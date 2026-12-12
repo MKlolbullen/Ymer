@@ -34,6 +34,7 @@ from ymer.ai.providers import (
     OpenAICompatibleProvider,
     capped,
     claude_error,
+    response_failure,
     response_text,
 )
 from ymer.factory.runtime import schema
@@ -179,12 +180,15 @@ def _legacy_spec(
     return SessionSpec(system=system, context=context, first=first, tools=tools)
 
 
-def _refused(usage: Usage | None) -> AiRefused:
-    """A refusal, carrying what the refused call used when the provider said, so the
-    usage ledger and the budgets still count it (ymer.factory.usage.metered_step)."""
-    exc = AiRefused("The model declined to continue this build.")
+def _used(exc: AiError, usage: Usage | None) -> AiError:
+    """``exc``, carrying what the call that ended on it used when the provider said, so
+    the usage ledger and the budgets still count it (ymer.factory.usage.metered_step)."""
     exc.usage = usage  # type: ignore[attr-defined]
     return exc
+
+
+def _refused(usage: Usage | None) -> AiError:
+    return _used(AiRefused("The model declined to continue this build."), usage)
 
 
 # --- Claude ------------------------------------------------------------------------------
@@ -530,7 +534,9 @@ class ResponsesAgent:
             raise AiError("The AI provider sent an answer Ymer could not read.")
         status = data.get("status") or "completed"
         if status == "failed":
-            raise AiError("The AI provider could not finish the answer.")
+            # The provider's own fault or its rate limit ends the step as AiTransient (the
+            # build waits and is retried), as the same thing said with an HTTP status does.
+            raise _used(response_failure(data), read_response_usage(data.get("usage")))
         details = data.get("incomplete_details")
         reason = details.get("reason") if isinstance(details, dict) else None
         text, refused = response_text(data)

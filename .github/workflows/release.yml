@@ -546,6 +546,7 @@ jobs:
         run: |
           m="$PWD/packaging/bundle/monitoring"
           docker run --rm -v "$m:/m:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check rules /m/alerts.yml
+          docker run --rm -v "$m:/m:ro" -v "$PWD/packaging:/t:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 test rules /t/alerts_test.yml
           sed 's#/etc/prometheus/alerts.yml#/m/alerts.yml#' "$m/prometheus.yml" > prometheus-ci.yml
           docker run --rm -v "$m:/m:ro" -v "$PWD/prometheus-ci.yml:/p.yml:ro" --entrypoint promtool prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 check config --syntax-only /p.yml
           python3 -c "import json; json.load(open('$m/grafana/dashboards/ymer.json'))"
@@ -582,15 +583,16 @@ jobs:
           ./ymerctl check > check.txt || true
           grep 'ok .*alerts have somewhere to go' check.txt
           ./ymerctl compose down -v
-      - name: Leave out a switched-off worker and report a side service that cannot start
+      - name: Keep a switched-off worker running, report a side service that cannot start, stop a switched-off one
         run: |
           cd "run/ymer-server-$VERSION"
-          # This worker exits at once by design; started, Docker would restart it forever.
+          # With builds off the Factory worker still deploys, serves previews and sends
+          # queued email, so it must be started and stay up (restart watches it).
           echo 'YMER_FACTORY_SANDBOX=off' >> ymer.env
           ./ymerctl restart
-          ./ymerctl compose ps -a --format '{{.Service}}' > services.txt
+          ./ymerctl compose ps --status running --format '{{.Service}}' > services.txt
           grep -qx ai-worker services.txt
-          if grep -qx factory-worker services.txt; then exit 1; fi
+          grep -qx factory-worker services.txt
           # Caddy refuses a config without the Let's Encrypt contact and is restarted in a
           # loop. Start must say so with exit code 3 (Ymer itself is up; the .deb's unit
           # counts 3 as started, so that systemctl stop still works).
@@ -600,9 +602,46 @@ jobs:
           cat start.err
           [ "$rc" = 3 ]
           grep -q 'did not stay up: caddy ' start.err
-          ./ymerctl compose rm -sf caddy
+          # HTTPS switched off again: Compose leaves the services of a profile that is off
+          # alone, but stop must stop Caddy all the same, and the next start removes it.
           sed -i -e '/^YMER_DOMAIN=ymer.example.com$/d' -e '/^YMER_FACTORY_SANDBOX=off$/d' ymer.env
+          caddy_state() { ./ymerctl compose --profile tls ps -a --format '{{.State}}' caddy; }
+          ./ymerctl stop
+          [ "$(caddy_state)" = exited ]
+          ./ymerctl start
+          [ -z "$(caddy_state)" ]
       - run: ./run/ymer-server-"$VERSION"/ymerctl stop
+      - name: Install the .deb over the stopped bundle, upgrade it, stop it and remove it
+        run: |
+          # The package starts Ymer as soon as it is installed, so its settings come first:
+          # the stopped bundle's, which makes this the same installation (the same Compose
+          # project and data) moving to the package. The unit does not have this job's
+          # environment, so the image prefix goes into the settings.
+          sudo install -d -m 755 /etc/ymer
+          sudo install -m 600 "run/ymer-server-$VERSION/ymer.env" /etc/ymer/ymer.env
+          echo "YMER_IMAGE_PREFIX=$YMER_IMAGE_PREFIX" | sudo tee -a /etc/ymer/ymer.env > /dev/null
+          # dpkg, not apt: the runner's Docker need not come from the packages the .deb names.
+          sudo dpkg -i --force-depends "dist/ymer_${VERSION}_all.deb"
+          systemctl is-active ymer
+          [ "$(systemctl show -p ExecMainStatus --value ymer)" = 0 ]
+          python3 packaging/smoke.py http://localhost:8080
+          # Installing over an installed package is an upgrade: it backs up before the new
+          # version starts, and the mark of a source build does not outlive it.
+          sudo touch /opt/ymer/SOURCE_BUILD
+          sudo dpkg -i --force-depends "dist/ymer_${VERSION}_all.deb" | tee deb-upgrade.log
+          grep -q 'Backup written: /var/backups/ymer/' deb-upgrade.log
+          [ ! -e /opt/ymer/SOURCE_BUILD ]
+          systemctl is-active ymer
+          python3 packaging/smoke.py http://localhost:8080
+          # Stopping the unit stops the containers, and so does removing the package.
+          containers() { docker ps -q --filter label=com.docker.compose.project=ymer; }
+          sudo systemctl stop ymer
+          [ -z "$(containers)" ]
+          sudo systemctl start ymer
+          [ -n "$(containers)" ]
+          sudo dpkg --remove ymer
+          [ -z "$(containers)" ]
+          sudo dpkg --purge ymer
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
@@ -631,6 +670,7 @@ jobs:
               "$bundle/ymerctl" compose logs --no-color
             fi
           done
+          sudo journalctl -u ymer --no-pager -n 300 || true
 
   windows-setup:
     name: Windows Setup.exe
@@ -942,9 +982,18 @@ jobs:
       # Caches Gradle and its downloaded plugins between runs. By default the action
       # only saves on the default branch, and tag runs never run there, so every
       # release downloaded Gradle and its dependencies cold (and met Maven Central's
-      # 429s). Tag and manual runs save too (a rerun of a tag finds its own cache);
-      # a manual "build" run on main saves the cache that every later tag restores.
-      # Pull requests only read it.
+      # 429s). Tag and manual runs save too; pull requests only read. That helps
+      # less than it sounds:
+      #   - A cache saved by a tag run is only for reruns of that tag. No other tag
+      #     can read it.
+      #   - A tag run can also read a cache saved on main, and the only run that
+      #     saves one there is this workflow started by hand on main: in "build"
+      #     mode, or as an internal build, which only a private repository may run.
+      #     GitHub deletes a cache that no run has read for 7 days, so such a run
+      #     helps the tags of the next week, longer while pull request runs of this
+      #     workflow keep reading it.
+      # A release after a quiet week still downloads everything cold. What protects
+      # it then is the three tries in the Build step.
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}

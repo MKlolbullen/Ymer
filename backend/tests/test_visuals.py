@@ -1,12 +1,17 @@
 """Phase 3: mind maps and drawings as live pages, and charts over database rows."""
 
+import time
+import uuid
+
 import pycrdt
 import pytest
 
 from tests.conftest import TEST_COLLAB_SECRET
 from tests.factories import make_page, make_user, make_workspace
+from ymer.charts import ChartConfig, chart_data
 from ymer.content import summarize
-from ymer.models import Page, PageLink, PageType, Role
+from ymer.databases import LoadedRow
+from ymer.models import DatabaseProperty, Page, PageLink, PageType, PropertyType, Role
 
 pytestmark = pytest.mark.db
 
@@ -247,6 +252,115 @@ def test_chart_counts_multi_select_rows_in_each_option(client, sales):
     data = chart(client, sales, x=sales.tags["id"]).get_json()["chart"]
     assert data["labels"] == ["A", "B", "No value"]
     assert data["series"][0]["data"] == [2, 2, 2]
+
+
+class Options(list):
+    """The options of a select, counting how often they are read through."""
+
+    reads = 0
+
+    def __iter__(self):
+        self.reads += 1
+        return super().__iter__()
+
+
+def test_chart_looks_the_options_of_a_select_up_once():
+    # They were put in an index again for every row that had a value, for the x axis
+    # and for the series: with 10 000 options a chart of 3 000 rows took a minute.
+    stages = Options({"id": f"s{i}", "name": f"Stage {i}", "color": "gray"} for i in range(4))
+    tags = Options({"id": f"t{i}", "name": f"Tag {i}"} for i in range(3))
+    stage = DatabaseProperty(
+        id=uuid.uuid4(), name="Stage", type=PropertyType.SELECT, config={"options": stages}
+    )
+    tag = DatabaseProperty(
+        id=uuid.uuid4(), name="Tags", type=PropertyType.MULTI_SELECT, config={"options": tags}
+    )
+    rows = [
+        LoadedRow(
+            row=None,
+            values={str(stage.id): f"s{i % 4}", str(tag.id): ["t0", f"t{i % 3}"][: i % 3 + 1]},
+        )
+        for i in range(60)
+    ]
+    data = chart_data([stage, tag], rows, ChartConfig(x=stage.id, split_by=tag.id))
+    assert data["labels"] == ["Stage 0", "Stage 1", "Stage 2", "Stage 3"]
+    assert data["colors"] == ["gray"] * 4
+    assert [(s["name"], s["data"]) for s in data["series"]] == [
+        ("Tag 0", [15] * 4),
+        ("Tag 1", [5] * 4),
+        ("Tag 2", [5] * 4),
+    ]
+    assert (stages.reads, tags.reads) == (1, 1)
+
+
+def test_chart_of_many_rows_takes_as_long_as_reading_them():
+    # Two things took the square of the rows. Each row made a new list of its group's
+    # numbers, copying all the earlier ones: summing 80 000 rows in one group took nine
+    # seconds, where counting them took two. And sorting the groups by value asked every
+    # series about every group: 4 000 rows that each were a group and a series took two
+    # seconds, and four times that for twice the rows.
+    amount = DatabaseProperty(id=uuid.uuid4(), name="Amount", type=PropertyType.NUMBER, config={})
+    name = DatabaseProperty(id=uuid.uuid4(), name="Name", type=PropertyType.TEXT, config={})
+    rows = [
+        LoadedRow(row=None, values={str(amount.id): i, str(name.id): f"n{i}"})
+        for i in range(80_000)
+    ]
+    started = time.process_time()
+    data = chart_data([amount, name], rows, ChartConfig(aggregate="sum", measure=amount.id))
+    took = time.process_time() - started
+    assert took < 2, took  # of this process's own time: a tenth of a second now, eight before
+    assert data["series"][0]["data"] == [sum(range(80_000))]
+
+    by_value = ChartConfig(
+        x=name.id,
+        split_by=amount.id,
+        aggregate="sum",
+        measure=amount.id,
+        sort="value_desc",
+        limit=3,
+    )
+    started = time.process_time()
+    data = chart_data([amount, name], rows[:8_000], by_value)
+    took = time.process_time() - started
+    assert took < 2, took  # a tenth of a second now, nine before
+    assert data["labels"] == ["n7999", "n7998", "n7997"]
+    assert [s["data"] for s in data["series"][-3:]] == [
+        [None, None, 7997],
+        [None, 7998, None],
+        [7999, None, None],
+    ]
+    assert len(data["series"]) == 8_000
+
+
+def test_chart_sorted_by_value_adds_up_totals_past_the_largest_number_exactly():
+    # Totals are sent whole when they are whole, and two numbers near the largest add
+    # up to a whole number past it. Then adding a fraction failed, and the fallback
+    # added the series up as fractions: infinity from the second series on, so a group
+    # whose later series bring the total back down sorted as the largest of all.
+    huge = int(1.5e308)
+    amount = DatabaseProperty(id=uuid.uuid4(), name="Amount", type=PropertyType.NUMBER, config={})
+    group = DatabaseProperty(id=uuid.uuid4(), name="Group", type=PropertyType.TEXT, config={})
+    part = DatabaseProperty(id=uuid.uuid4(), name="Part", type=PropertyType.TEXT, config={})
+    cells = {
+        "cancels": [huge, huge, 0.5, -huge, -huge],  # adds up to 0.5
+        "small": [3],
+        "large": [huge],
+        "too large": [huge, huge, 0.5],  # still past the largest number
+        "too small": [-huge, -huge, 0.5],
+    }
+    rows = [
+        LoadedRow(
+            row=None,
+            values={str(amount.id): v, str(group.id): g, str(part.id): f"s{i}"},
+        )
+        for g, values in cells.items()
+        for i, v in enumerate(values)
+    ]
+    config = ChartConfig(
+        x=group.id, split_by=part.id, aggregate="sum", measure=amount.id, sort="value_desc"
+    )
+    data = chart_data([amount, group, part], rows, config)
+    assert data["labels"] == ["too large", "large", "small", "cancels", "too small"]
 
 
 def test_chart_applies_a_views_filters(client, sales):

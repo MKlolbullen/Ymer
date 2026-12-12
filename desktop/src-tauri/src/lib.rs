@@ -57,10 +57,50 @@ mod desktop {
         url.origin().ascii_serialization()
     }
 
-    /// The launcher's error names the command it ran, with the whole link in it.
+    /// The system's own words ("No such file or directory" when no launcher is
+    /// installed) are repeated as they are. A launcher that ran and failed is
+    /// another matter: see launcher_failure.
     fn failure_for_log(url: &Url, error: &std::io::Error) -> String {
-        let error = error.to_string().replace(url.as_str(), "(the link)");
-        format!("Could not open a link to {} in the browser: {error}", for_log(url))
+        let why = match error.raw_os_error() {
+            Some(_) => error.to_string(),
+            None => launcher_failure(url, &error.to_string()),
+        };
+        format!("Could not open a link to {} in the browser: {why}", for_log(url))
+    }
+
+    /// When a launcher ran and failed, the `open` crate's error is a text such as
+    /// `Launcher "xdg-open" "<the link>" failed with ExitStatus(unix_wait_status(768))`.
+    /// The link is written there as Rust prints a command, with some characters
+    /// escaped, so it cannot be found in that text and cut out. Nothing of the text
+    /// is repeated as it is. Two things in it are recognized and said again in our
+    /// own words, and neither can hold a part of the link: the launcher, when it
+    /// is one the crate starts, and the number of the status ("exit status: 3":
+    /// xdg-open found no browser).
+    fn launcher_failure(url: &Url, text: &str) -> String {
+        let (command, status) = text.rsplit_once(" failed with ").unwrap_or((text, ""));
+        let launcher = open::commands(url.as_str())
+            .iter()
+            .map(|launcher| launcher.get_program().to_owned())
+            .find(|program| command.starts_with(&format!("Launcher {program:?} ")));
+        let launcher = launcher.as_ref().map_or("the launcher".into(), |program| program.to_string_lossy());
+        match status_in_words(status) {
+            Some(status) => format!("{launcher} failed ({status})"),
+            None => format!("{launcher} failed"),
+        }
+    }
+
+    /// `ExitStatus(unix_wait_status(768))`, which is how a status is printed in the
+    /// error text, as "exit status: 3". Windows has no launcher to report on:
+    /// there the link goes to the system directly and a failure has an OS code.
+    #[cfg(unix)]
+    fn status_in_words(printed: &str) -> Option<String> {
+        use std::os::unix::process::ExitStatusExt;
+        let wait_status = printed.strip_prefix("ExitStatus(unix_wait_status(")?.strip_suffix("))")?.parse().ok()?;
+        Some(std::process::ExitStatus::from_raw(wait_status).to_string())
+    }
+    #[cfg(not(unix))]
+    fn status_in_words(_printed: &str) -> Option<String> {
+        None
     }
 
     /// One link a second. Not every web view wants a click before window.open
@@ -98,7 +138,11 @@ mod desktop {
         use std::io;
         use std::os::unix::process::CommandExt;
         use std::path::Path;
-        use std::process::Stdio;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        /// How long a launcher is watched for a failure, as in open::that_detached.
+        const WATCHED_FOR: Duration = Duration::from_millis(250);
 
         /// What to change in the app's environment for a program outside the image:
         /// (name, new value), where no value means the variable is removed.
@@ -138,8 +182,7 @@ mod desktop {
             let changes = host_environment(appdir, vars);
             // The AppImage runtime keeps the folder the user started Ymer in.
             let started_in = std::env::var_os("OWD").filter(|dir| Path::new(dir).is_dir());
-            let mut not_started = None;
-            for mut launcher in open::commands(url) {
+            let launchers = open::commands(url).into_iter().map(|mut launcher| {
                 for (name, value) in &changes {
                     match value {
                         Some(value) => launcher.env(name, value),
@@ -150,27 +193,155 @@ mod desktop {
                 // must not close the browser.
                 launcher.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
                 launcher.current_dir(started_in.as_deref().unwrap_or("/".as_ref()));
-                match launcher.spawn() {
-                    Ok(mut child) => {
+                launcher
+            });
+            try_launchers(launchers, WATCHED_FOR, |line| eprintln!("{line}"))
+        }
+
+        /// Starts the launchers in turn until one takes the link, as
+        /// open::that_detached does for the installed app. A launcher that is not
+        /// installed, or that ends with a failure while it is watched, hands over to
+        /// the next: a broken xdg-open must not hide a working `gio open`. One that
+        /// is still running after that has the link. `say` gets a line for the app's
+        /// output about each launcher that ended with a failure; without the link,
+        /// see for_log.
+        fn try_launchers(
+            launchers: impl IntoIterator<Item = Command>,
+            watched_for: Duration,
+            mut say: impl FnMut(String),
+        ) -> io::Result<()> {
+            let mut not_started = None;
+            let mut failed = false;
+            for mut launcher in launchers {
+                let mut child = match launcher.spawn() {
+                    Ok(child) => child,
+                    Err(e) => {
+                        not_started = Some(e);
+                        continue;
+                    }
+                };
+                let started = Instant::now();
+                let ended = loop {
+                    match child.try_wait()? {
+                        Some(status) => break Some(status),
+                        None if started.elapsed() >= watched_for => break None,
+                        None => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                };
+                match ended {
+                    Some(status) if status.success() => return Ok(()),
+                    Some(status) => {
+                        say(format!("{} could not open the link: {status}", launcher.get_program().to_string_lossy()));
+                        failed = true;
+                    }
+                    None => {
                         // The launcher may live as long as the browser; this thread
-                        // only waits so that it leaves no zombie.
-                        let status = child.wait()?;
-                        if !status.success() {
-                            // Without the link: see for_log.
-                            eprintln!("{} could not open the link: {status}", launcher.get_program().to_string_lossy());
+                        // waits so that it leaves no zombie. A failure this late is
+                        // not handed over (the link may be open, and nobody wants it
+                        // twice), but it is said: on a slow machine it can be a
+                        // launcher that took its time to find no browser, and the
+                        // click would otherwise have done nothing without a word.
+                        if let Ok(status) = child.wait() {
+                            if !status.success() {
+                                let program = launcher.get_program().to_string_lossy();
+                                say(format!("{program} took the link but ended with a failure: {status}"));
+                            }
                         }
                         return Ok(());
                     }
-                    // Not installed: try the next launcher.
-                    Err(e) => not_started = Some(e),
                 }
             }
-            Err(not_started.unwrap_or_else(|| io::Error::other("no launcher to try")))
+            // A launcher that ran and failed says more than a later one that is missing.
+            Err(not_started.filter(|_| !failed).unwrap_or_else(|| io::Error::other("no launcher opened the link")))
         }
 
         #[cfg(test)]
         mod tests {
+            use std::path::PathBuf;
+            use std::process::Command;
+            use std::time::Duration;
+
             use super::host_environment;
+
+            /// Longer than a stand-in launcher takes to fail, also on a busy machine.
+            const WATCHED: Duration = Duration::from_secs(20);
+
+            /// A stand-in launcher: a shell script instead of xdg-open.
+            fn sh(script: &str) -> Command {
+                let mut launcher = Command::new("sh");
+                launcher.arg("-c").arg(script);
+                launcher
+            }
+            fn not_installed() -> Command {
+                Command::new("/nonexistent/ymer-test-launcher")
+            }
+            /// Runs the launchers; what came back, and the lines for the app's output.
+            fn try_launchers(
+                launchers: impl IntoIterator<Item = Command>,
+                watched_for: Duration,
+            ) -> (std::io::Result<()>, Vec<String>) {
+                let mut said = Vec::new();
+                let result = super::try_launchers(launchers, watched_for, |line| said.push(line));
+                (result, said)
+            }
+            /// A file a stand-in launcher writes when it is run.
+            fn marker(test: &str) -> PathBuf {
+                let path = std::env::temp_dir().join(format!("ymer-desktop-test-{}-{test}", std::process::id()));
+                let _ = std::fs::remove_file(&path);
+                path
+            }
+
+            /// xdg-open installed but failing (exit 3: it found no browser) must not
+            /// hide a working `gio open`.
+            #[test]
+            fn a_launcher_that_fails_hands_over_to_the_next() {
+                let opened = marker("hands-over");
+                let launchers =
+                    [not_installed(), sh("exit 3"), sh(&format!(": > '{}'", opened.display())), sh("exit 4")];
+                let (result, said) = try_launchers(launchers, WATCHED);
+                let ran = opened.exists();
+                let _ = std::fs::remove_file(&opened);
+                assert!(result.is_ok(), "{result:?}");
+                assert!(ran, "the launcher after the failing one was not tried");
+                assert_eq!(said, ["sh could not open the link: exit status: 3"]);
+            }
+
+            /// A launcher may live as long as the browser it started. One that is
+            /// still running after the watch has the link: no second tab, whatever
+            /// it returns in the end. A failure in the end is said all the same, or
+            /// a launcher that was slow to fail would leave nothing to read.
+            #[test]
+            fn a_launcher_that_keeps_running_has_the_link() {
+                let opened = marker("keeps-running");
+                let launchers = [sh("sleep 1; exit 3"), sh(&format!(": > '{}'", opened.display()))];
+                let (result, said) = try_launchers(launchers, Duration::from_millis(100));
+                let ran = opened.exists();
+                let _ = std::fs::remove_file(&opened);
+                assert!(result.is_ok(), "{result:?}");
+                assert!(!ran, "the link was handed to a second launcher");
+                assert_eq!(said, ["sh took the link but ended with a failure: exit status: 3"]);
+            }
+
+            /// The usual end of a launcher that waited for the browser.
+            #[test]
+            fn a_launcher_that_ends_well_later_says_nothing() {
+                let (result, said) = try_launchers([sh("sleep 1")], Duration::from_millis(100));
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(said, [""; 0]);
+            }
+
+            #[test]
+            fn no_launcher_left_is_an_error() {
+                let (result, said) = try_launchers([not_installed()], WATCHED);
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(said, [""; 0]);
+                // A launcher that ran and failed says more than one that is missing.
+                let (result, said) = try_launchers([sh("exit 3"), not_installed()], WATCHED);
+                let error = result.unwrap_err();
+                assert_eq!(error.raw_os_error(), None, "{error:?}");
+                assert_eq!(said, ["sh could not open the link: exit status: 3"]);
+                assert!(try_launchers([], WATCHED).0.is_err());
+            }
 
             fn changes(appdir: &str, vars: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
                 host_environment(appdir, vars.iter().map(|(k, v)| (k.to_string(), v.to_string())))
@@ -302,18 +473,84 @@ mod desktop {
             assert_eq!(for_log(&share), "https://ymer.example.com");
         }
 
-        /// The error text is what the `open` crate builds when a launcher fails.
+        /// How every line about a link to SIGNED starts.
+        const COULD_NOT: &str = "Could not open a link to http://ymer.lan:8080 in the browser:";
+
+        /// What the `open` crate reports when a launcher ran and failed: the command
+        /// as Rust prints it, link included, and the status as Rust prints one.
+        #[cfg(unix)]
+        fn launcher_failed(launcher: &std::process::Command, wait_status: i32) -> std::io::Error {
+            use std::os::unix::process::ExitStatusExt;
+            let status = std::process::ExitStatus::from_raw(wait_status);
+            std::io::Error::other(format!("Launcher {launcher:?} failed with {status:?}"))
+        }
+        /// Exit code 3, as the system reports it: xdg-open found no browser.
+        #[cfg(unix)]
+        const EXIT_3: i32 = 3 << 8;
+
+        /// The launcher and its status are said again, in words that hold no link.
+        #[cfg(unix)]
         #[test]
         fn a_logged_failure_does_not_repeat_the_link() {
+            for link in [
+                SIGNED,
+                // Printed as part of a command a backslash is doubled, so the text
+                // no longer holds the link as it is and a search for it finds nothing.
+                "http://ymer.lan:8080/public/share-token-123?next=a\\b&X-Amz-Signature=5ec2e7",
+            ] {
+                let url = Url::parse(link).unwrap();
+                // The launchers of this system: on Linux xdg-open, `gio open` and more.
+                let launchers = open::commands(url.as_str());
+                assert!(!launchers.is_empty());
+                for launcher in launchers {
+                    let name = launcher.get_program().to_string_lossy();
+                    let error = launcher_failed(&launcher, EXIT_3);
+                    assert!(error.to_string().contains("X-Amz-Signature"));
+                    let said = |why: &str| format!("{COULD_NOT} {name} {why}");
+                    assert_eq!(failure_for_log(&url, &error), said("failed (exit status: 3)"));
+                    assert!(!name.contains("ymer.lan"), "{name}");
+                    // Ended by a signal.
+                    let error = launcher_failed(&launcher, 9);
+                    assert_eq!(failure_for_log(&url, &error), said("failed (signal: 9 (SIGKILL))"));
+                }
+            }
+        }
+
+        /// Only a launcher of the `open` crate is named and only a status that is
+        /// a number is repeated, whatever else the text holds and wherever in it.
+        #[cfg(unix)]
+        #[test]
+        fn a_logged_failure_repeats_nothing_it_does_not_recognize() {
             let url = Url::parse(SIGNED).unwrap();
-            let mut launcher = std::process::Command::new("xdg-open");
-            launcher.arg(url.as_str());
-            let error = std::io::Error::other(format!("Launcher {launcher:?} failed with ExitStatus(unix_wait_status(768))"));
-            assert!(error.to_string().contains("X-Amz-Signature"));
-            let line = failure_for_log(&url, &error);
-            assert!(line.starts_with("Could not open a link to http://ymer.lan:8080 in the browser: Launcher "), "{line}");
-            assert!(line.ends_with("\"(the link)\" failed with ExitStatus(unix_wait_status(768))"), "{line}");
-            assert!(!line.contains("report.pdf") && !line.contains("X-Amz"), "{line}");
+            let line = |text: String| failure_for_log(&url, &std::io::Error::other(text));
+            let said = |why: &str| format!("{COULD_NOT} {why}");
+            // A program that is not one of the launchers.
+            let mut other = std::process::Command::new("share-token-123");
+            other.arg(SIGNED);
+            assert_eq!(line(launcher_failed(&other, EXIT_3).to_string()), said("the launcher failed (exit status: 3)"));
+            // The words that come before the status, inside the command. A link
+            // cannot hold a space, but nothing here should rest on that.
+            let mut odd = std::process::Command::new("share-token-123");
+            odd.arg("http://ymer.lan:8080/public/share-token-123 failed with X-Amz-Signature=5ec2e7");
+            let text = format!("Launcher {odd:?} failed with X-Amz-Signature=5ec2e7");
+            assert_eq!(line(text), said("the launcher failed"));
+            assert_eq!(line(launcher_failed(&odd, EXIT_3).to_string()), said("the launcher failed (exit status: 3)"));
+            // A text of another shape.
+            assert_eq!(line(format!("could not start a browser for {SIGNED}")), said("the launcher failed"));
+            let status = format!("ExitStatus(unix_wait_status({SIGNED}))");
+            assert_eq!(line(format!("{SIGNED} failed with {status}")), said("the launcher failed"));
+        }
+
+        /// "No launcher installed" is worth reading and has no link in it.
+        #[test]
+        fn a_logged_failure_keeps_the_systems_own_words() {
+            let url = Url::parse(SIGNED).unwrap();
+            let missing = std::io::Error::from_raw_os_error(2);
+            let line = failure_for_log(&url, &missing);
+            // The system's words for "file not found" differ between Unix and Windows.
+            assert_eq!(line, format!("{COULD_NOT} {missing}"));
+            #[cfg(unix)]
+            assert_eq!(line, format!("{COULD_NOT} No such file or directory (os error 2)"));
         }
     }
 }

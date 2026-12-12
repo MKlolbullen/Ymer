@@ -126,6 +126,14 @@ services:
       YMER_COLLAB_BACKEND_URL: http://api:5000
       YMER_COLLAB_SECRET: ${YMER_COLLAB_SECRET:?run ymerctl init}
       YMER_VERSION: ${YMER_VERSION:-@VERSION@}
+      # Optional waits in milliseconds from ymer.env (docs/production.md, "Live
+      # editing"). This service reads an empty value as its default. Keep the last one
+      # under 10 seconds: Docker ends a container that long after asking it to stop.
+      YMER_COLLAB_REAUTH_MS: ${YMER_COLLAB_REAUTH_MS:-}
+      YMER_COLLAB_REAUTH_TIMEOUT_MS: ${YMER_COLLAB_REAUTH_TIMEOUT_MS:-}
+      YMER_COLLAB_SAVE_RETRY_MS: ${YMER_COLLAB_SAVE_RETRY_MS:-}
+      YMER_COLLAB_SAVE_RETRY_MAX_MS: ${YMER_COLLAB_SAVE_RETRY_MAX_MS:-}
+      YMER_COLLAB_SHUTDOWN_GRACE_MS: ${YMER_COLLAB_SHUTDOWN_GRACE_MS:-}
     depends_on:
       api:
         condition: service_healthy

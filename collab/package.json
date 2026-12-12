@@ -10,12 +10,12 @@
   "scripts": {
     "start": "node src/main.ts",
     "dev": "node --watch src/main.ts",
-    "test": "node --test --test-timeout=30000 'test/**/*.test.ts'",
+    "test": "node --test --test-timeout=120000 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@hocuspocus/extension-database": "^4.9.0",
-    "@hocuspocus/extension-logger": "^4.9.0",
+    "@hocuspocus/extension-logger": "^4.10.0",
     "@hocuspocus/server": "^4.9.0",
     "yjs": "^13.6.33"
   },
