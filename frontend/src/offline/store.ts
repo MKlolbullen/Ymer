@@ -11,8 +11,7 @@
  *   the copy is a real starting point (an empty copy of a page never seen online must
  *   not be edited, or a mind map would grow a second root on merge).
  * - `pending`: pages with local edits the server has not confirmed yet. They are pushed
- *   in the background on start-up and when the browser comes back online, and signing
- *   out warns about them.
+ *   in the background (offline/sync.ts says when), and signing out warns about them.
  *
  * Signing out deletes all of it, along with the service worker's API cache.
  */
