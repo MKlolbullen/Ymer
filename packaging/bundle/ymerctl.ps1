@@ -25,7 +25,6 @@ $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ComposeFile = Join-Path $Here "compose.yaml"
 $EnvFile = if ($env:YMER_ENV_FILE) { $env:YMER_ENV_FILE } else { Join-Path $Here "ymer.env" }
 $env:YMER_ENV_FILE = $EnvFile
-$Compose = @("compose", "--project-directory", $Here, "-f", $ComposeFile, "--env-file", $EnvFile)
 
 function Show-Usage {
   @"
@@ -65,7 +64,7 @@ function Fail([string] $Message) {
 # run with "Continue" and are judged by their exit code only.
 function Invoke-Compose {
   $ErrorActionPreference = "Continue"
-  & docker @Compose @args
+  & docker compose --project-directory $Here -f $ComposeFile --env-file $EnvFile @args
   if ($LASTEXITCODE -ne 0) { Fail "docker compose $($args -join ' ') failed." }
 }
 
@@ -136,31 +135,12 @@ function Get-Url {
   return "http://localhost:8080"
 }
 
-# The workers this installation runs. A worker whose feature is switched off leaves at
-# once ("Builds are off"), and Docker would restart it in a loop for nothing.
-function Get-Workers {
-  if ((Get-Setting "YMER_AI_EMBEDDING_PROVIDER") -cne "off") { "ai-worker" }
-  if ((Get-Setting "YMER_FACTORY_SANDBOX") -cne "off") { "factory-worker" }
-}
-
-# Take away a worker that was started before its feature was switched off. Quietly, and
-# whatever the result: most of the time there is nothing to take away.
-function Remove-Worker([string] $Name) {
-  $ErrorActionPreference = "Continue"  # see Invoke-Compose
-  & docker @Compose rm -sf $Name *> $null
-  $global:LASTEXITCODE = 0
-}
-
 function Start-Ymer {
   Test-Docker
   Initialize-Settings
   Write-Host "Starting Ymer (the first start downloads about 1 GB of images)..."
   Invoke-Compose up -d --wait --wait-timeout 600 web
-  $workers = @(Get-Workers)
-  foreach ($worker in "ai-worker", "factory-worker") {
-    if ($worker -notin $workers) { Remove-Worker $worker }
-  }
-  if ($workers) { Invoke-Compose up -d @workers }
+  Invoke-Compose up -d ai-worker factory-worker
   Write-Host "Ymer is running at $(Get-Url)" -ForegroundColor Green
 }
 

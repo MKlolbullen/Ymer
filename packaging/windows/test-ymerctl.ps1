@@ -5,8 +5,7 @@
 #   pwsh -File packaging/windows/test-ymerctl.ps1 -Script bundle/ymerctl.ps1 -Shell powershell
 #
 # The stub prints a warning to stderr for "docker info", as Docker Desktop often does, and
-# writes progress to stderr for "docker compose", as Compose always does. "compose rm" has
-# an exit code of its own: it is the eighth word, after the options ymerctl always passes.
+# writes progress to stderr for "docker compose", as Compose always does.
 param(
   [Parameter(Mandatory = $true)] [string] $Script,
   [string] $Shell = "pwsh"
@@ -47,7 +46,6 @@ echo Server Version: stub
 exit 0
 :compose
 >&2 echo  Container ymer-web-1  Started
-if "%~8"=="rm" exit %DOCKER_STUB_RM_EXIT%
 exit %DOCKER_STUB_COMPOSE_EXIT%
 '@
   $StubFile = Join-Path $StubDir "docker.cmd"
@@ -71,7 +69,6 @@ case "$1" in
     echo "Server Version: stub" ;;
   compose)
     echo " Container ymer-web-1  Started" >&2
-    if [ "$8" = rm ]; then exit "$DOCKER_STUB_RM_EXIT"; fi
     exit "$DOCKER_STUB_COMPOSE_EXIT" ;;
 esac
 '@
@@ -134,11 +131,9 @@ function Invoke-ShellCommand([string] $Command) {
   Start-Shell @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encoded)
 }
 
-function Invoke-Ymerctl([string[]] $Arguments, [int] $InfoExit = 0, [int] $ComposeExit = 0, [int] $RemoveExit = 0,
-    [switch] $Captured) {
+function Invoke-Ymerctl([string[]] $Arguments, [int] $InfoExit = 0, [int] $ComposeExit = 0, [switch] $Captured) {
   $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
   $env:DOCKER_STUB_COMPOSE_EXIT = "$ComposeExit"
-  $env:DOCKER_STUB_RM_EXIT = "$RemoveExit"
   if ($Captured) {
     # Someone keeping the output (2>&1, Tee-Object): then even Compose's own stderr comes
     # back as error records.
@@ -154,9 +149,8 @@ function Read-DockerLog {
 
 function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]] $Calls,
     [string] $Output = "", [string] $Absent = "", [int] $InfoExit = 0, [int] $ComposeExit = 0,
-    [int] $RemoveExit = 0, [switch] $Captured) {
-  $r = Invoke-Ymerctl $Arguments -InfoExit $InfoExit -ComposeExit $ComposeExit -RemoveExit $RemoveExit `
-    -Captured:$Captured
+    [switch] $Captured) {
+  $r = Invoke-Ymerctl $Arguments -InfoExit $InfoExit -ComposeExit $ComposeExit -Captured:$Captured
   $problems = @()
   if ($r.Code -ne $Code) { $problems += "exit code $($r.Code), expected $Code" }
   # Compare the whole call list, so a missing or extra docker call fails the case. The
@@ -178,7 +172,7 @@ function Test-Case([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
     Write-Host "FAIL $Name" -ForegroundColor Red
   } else {
     Write-Host "ok   $Name"
-    if ($Code -eq 0 -and -not ($InfoExit -or $ComposeExit -or $RemoveExit)) { $Passed.Add($Arguments -join " ") }
+    if ($Code -eq 0 -and -not $InfoExit -and -not $ComposeExit) { $Passed.Add($Arguments -join " ") }
   }
   $script:Checked++
 }
@@ -193,7 +187,6 @@ function Test-Wait([string] $Name, [string[]] $Arguments, [int] $Code, [string[]
     [int] $InfoExit = 0, [switch] $Waits) {
   $env:DOCKER_STUB_INFO_EXIT = "$InfoExit"
   $env:DOCKER_STUB_COMPOSE_EXIT = "0"
-  $env:DOCKER_STUB_RM_EXIT = "0"
   if (Test-Path $Log) { Remove-Item $Log }
   $start = New-Object System.Diagnostics.ProcessStartInfo
   $start.FileName = $ShellPath
@@ -316,27 +309,6 @@ try {
   Test-Wait "menu stop, nobody to press Enter" @("menu", "stop") 0 @("info", "$Compose stop")
   Test-Wait "menu stop, Docker not running, waits for Enter" @("menu", "stop") 1 @("info") -InfoExit 1 -Waits
   Test-Wait "launch, Docker not running, waits for Enter" @("launch") 1 @("info") -InfoExit 1 -Waits
-  # A worker whose feature is switched off in the settings is not started, and one left
-  # from before is removed. Failing to remove it does not fail the start, nor leave an
-  # exit code behind for someone who typed the command in a session.
-  $settings = [System.IO.File]::ReadAllText($EnvFile)
-  $noFactory = $settings.Replace("YMER_FACTORY_SANDBOX=fake", "YMER_FACTORY_SANDBOX=off")
-  $noEmbeddings = $settings.Replace("YMER_AI_EMBEDDING_PROVIDER=fake", "YMER_AI_EMBEDDING_PROVIDER=off")
-  $web = @("info", "$Compose up -d --wait --wait-timeout 600 web")
-  try {
-    [System.IO.File]::WriteAllText($EnvFile, $noFactory)
-    Test-Case "start, Factory off" @("start") 0 ($web + "$Compose rm -sf factory-worker" + "$Compose up -d ai-worker") `
-      -Output "Ymer is running"
-    [System.IO.File]::WriteAllText($EnvFile, $noEmbeddings)
-    Test-Case "restart, embeddings off" @("restart") 0 `
-      (@("info", "$Compose stop") + $web + "$Compose rm -sf ai-worker" + "$Compose up -d factory-worker")
-    [System.IO.File]::WriteAllText($EnvFile, $noEmbeddings.Replace("YMER_FACTORY_SANDBOX=fake", "YMER_FACTORY_SANDBOX=off"))
-    Test-Case "start, both off, the workers cannot be removed" @("start") 0 `
-      ($web + "$Compose rm -sf ai-worker" + "$Compose rm -sf factory-worker") -RemoveExit 1 -Captured `
-      -Output "Ymer is running"
-  } finally {
-    [System.IO.File]::WriteAllText($EnvFile, $settings)
-  }
   foreach ($command in "backup", "backups", "restore", "check", "https") {
     Test-Case "$command (Linux only)" @($command) 2 @() -Output "only in the Linux ymerctl"
   }
@@ -372,5 +344,5 @@ if ($Failures.Count) {
   Write-Host "$($Failures.Count) of $Checked cases failed" -ForegroundColor Red
   exit 1
 }
-if ($Checked -lt 42) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
+if ($Checked -lt 39) { Write-Host "only $Checked cases ran" -ForegroundColor Red; exit 1 }
 Write-Host "All $Checked cases passed"
