@@ -9,6 +9,7 @@ import pytest
 from ymer.ai import AiError, ChatRequest, build_services
 from ymer.ai.catalog import chat_for_entry, parse_catalog
 from ymer.ai.local import LocalEmbedder, LocalProvider, normalize_url
+from ymer.ai.providers import AiTransient
 from ymer.config import Settings
 from ymer.factory.agent import can_build
 
@@ -42,6 +43,8 @@ def endpoint():
                 self.send_response(302)
                 self.send_header("Location", "/v1/models")
                 self.end_headers()
+            elif data.get("model") in ("restarting", "unknown"):
+                self.send_error(503 if data["model"] == "restarting" else 404)
             elif self.path == "/v1/chat/completions":
                 if "tools" in data:
                     message = {
@@ -139,6 +142,19 @@ def test_local_redirect_fails_without_fallback(endpoint):
     with pytest.raises(AiError, match="HTTP 302"):
         chat.complete(ChatRequest(task="test", system="test", messages=[]))
     assert len(requests) == 1
+
+
+def test_a_local_server_that_is_down_or_restarting_is_worth_another_try(endpoint):
+    # A build retries only on AiTransient; a wrong model or request is not that.
+    url, _ = endpoint
+    with pytest.raises(AiTransient, match="HTTP 503"):
+        LocalProvider(model="restarting", base_url=url, api_key=None, timeout=1).chat({}, 10)
+    with pytest.raises(AiError, match="HTTP 404") as wrong:
+        LocalProvider(model="unknown", base_url=url, api_key=None, timeout=1).chat({}, 10)
+    assert not isinstance(wrong.value, AiTransient)
+    down = LocalProvider(model="qwen", base_url="http://127.0.0.1:9", api_key=None, timeout=1)
+    with pytest.raises(AiTransient, match="unreachable"):
+        down.chat({}, 10)
 
 
 @pytest.mark.parametrize(

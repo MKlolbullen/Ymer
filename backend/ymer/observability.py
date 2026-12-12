@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -292,10 +293,31 @@ def _heartbeat_metrics():
 
 
 def heartbeat(worker: str) -> None:
-    """Record that a background worker is alive (called once per poll loop)."""
+    """Record that a background worker is alive."""
     from ymer.extensions import get_redis
 
     try:
         get_redis().set(HEARTBEAT_KEY.format(worker), f"{time.time():.0f}", ex=24 * 3600)
     except Exception:  # noqa: BLE001 - never stop a worker over monitoring
         logging.getLogger("ymer.worker").warning("heartbeat for %s failed", worker)
+
+
+# How often a worker reports in. The stalled-worker alert waits five minutes.
+HEARTBEAT_SECONDS = 30.0
+
+
+def keep_heartbeat(app, worker: str, stop: threading.Event) -> None:
+    """Report ``worker`` alive every HEARTBEAT_SECONDS, from a thread of its own, until
+    ``stop`` is set. The worker's poll loop cannot do this itself: one build or one slow
+    embedding batch keeps it busy for longer than the alert waits. So the heartbeat says
+    that the process runs and reaches Redis; a job that hangs is caught by its own lease
+    or timeout."""
+
+    def beat() -> None:
+        with app.app_context():
+            while True:
+                heartbeat(worker)
+                if stop.wait(HEARTBEAT_SECONDS):
+                    return
+
+    threading.Thread(target=beat, name=f"{worker}-heartbeat", daemon=True).start()

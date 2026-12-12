@@ -14,7 +14,13 @@ from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from ymer.ai.providers import AiError, OpenAICompatibleProvider, capped
+from ymer.ai.providers import (
+    RETRY_STATUS,
+    AiError,
+    AiTransient,
+    OpenAICompatibleProvider,
+    capped,
+)
 
 MAX_RESPONSE = 16 * 1024 * 1024
 
@@ -73,9 +79,14 @@ def request_json(
             raise AiError("Local model returned an invalid response.")
         return data
     except urllib.error.HTTPError as exc:
-        raise AiError(f"Local model endpoint returned HTTP {exc.code}.") from exc
+        # A busy or restarting server, like one that is down, is worth another try: a
+        # build that ends on AiTransient waits and is retried.
+        error = AiTransient if exc.code in RETRY_STATUS else AiError
+        raise error(f"Local model endpoint returned HTTP {exc.code}.") from exc
     except (OSError, TimeoutError, urllib.error.URLError) as exc:
-        raise AiError("Local model endpoint is unreachable. Check the inference server.") from exc
+        raise AiTransient(
+            "Local model endpoint is unreachable. Check the inference server."
+        ) from exc
     except (ValueError, UnicodeError) as exc:
         raise AiError("Local model endpoint returned invalid JSON.") from exc
 
