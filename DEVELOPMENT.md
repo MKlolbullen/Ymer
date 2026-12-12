@@ -1589,7 +1589,7 @@ How it fits together:
   saved in the app's private data folder, and answered from there with `X-Ymer-Offline: 1` when the server can't
   be reached. Signing in or out, and changing the server, drop them. Everything else answers 503 while offline,
   which the web app already treats as "server down".
-- Images and attachments load through the relay too. The server signs file links for its public address
+- Images load through the relay too. The server signs file links for its public address
   (`YMER_PUBLIC_URL`), and the web view may not load plain http from there itself, so in the app build
   `appFileUrl` (`frontend/src/lib/app.ts`) turns a link to `/ymer-files/` on the chosen server into the same path
   and query on the relay, which asks the server for it under the server's own `Host`, as the signature requires.
@@ -1597,6 +1597,16 @@ How it fits together:
   another address (its IP address, say), file links point at an origin the relay does not forward to and are left
   alone: over https they load directly, over plain http Android refuses them and iOS loads them only from a local
   name.
+- Opening an attachment or a database file cell does not work in the phone apps yet. The link itself is fine (it
+  gets the same relay path as an image), but both ask for a new tab (`target="_blank"` in
+  `frontend/src/editor/FileViews.tsx`, `window.open` in `frontend/src/database/cells.tsx`) and a phone web view
+  has none: Tauri's new-window handler is for the desktop only. This is read from the source of wry 0.58 and
+  from Android's documentation; nobody has tapped one on a device. On iOS the request is dropped and nothing
+  happens. On Android the link loads in the app's own view: an image takes the place of the app until Back, and
+  anything the web view cannot show (a PDF, and every file the server sends as a download) does nothing, because
+  the web view has no download handler. To fix it, the app has to show the file inside the page or hand it to
+  the system (the share sheet, or the browser with the server's own signed link), and that has to be tried on
+  both phones.
 - Other apps on the phone can reach the port too, so every request must carry the `ymer_app` cookie, which the web
   view gets from the first page the app opens (`/__ymer/start?t=<random token per launch>`).
 - `/__ymer/` is the server picker. It checks `GET /api/health` before saving the address. Changing the server
