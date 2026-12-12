@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 
+import { invalidateWorkspaceDatabases } from "@/database/live";
 import { api, apiOrigin } from "@/lib/api";
 
 export type McpToken = {
@@ -230,6 +231,8 @@ export function McpRequests({ workspaceId }: { workspaceId: string }) {
   const query = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => api<{ requests: McpRequest[] }>(`${path}?status=pending`, { signal }),
+    // New requests arrive from AI tools, not from this page: look again now and then.
+    refetchInterval: 15_000,
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
@@ -243,6 +246,8 @@ export function McpRequests({ workspaceId }: { workspaceId: string }) {
         const conflicts = (out.request.result?.conflicts as string[] | undefined) ?? [];
         setError(`Not applied: ${conflicts.join(", ")} changed since the AI tool asked.`);
       }
+      // An applied task update changed a Tasks row that other views may have cached.
+      if (out.request.status === "applied") invalidateWorkspaceDatabases(qc, workspaceId);
       await qc.invalidateQueries({ queryKey: key });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not save your answer.");

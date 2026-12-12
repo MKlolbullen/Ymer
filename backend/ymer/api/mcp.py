@@ -39,6 +39,7 @@ requests_bp = Blueprint(
 )
 
 MAX_BODY = 1_000_000
+MAX_LISTED = 200  # requests in one listing
 
 
 def _json(data: dict, status: int = 200, **headers: str) -> Response:
@@ -267,14 +268,24 @@ def list_requests(workspace_id: uuid.UUID):
     query = select(McpRequest).where(McpRequest.workspace_id == workspace_id)
     if status:
         query = query.where(McpRequest.status == status)
-    rows = db_session.scalars(query.order_by(McpRequest.created_at.desc()).limit(200)).all()
-    out = []
-    for row in rows:
-        try:
-            page = _visible(scope, row)
-        except (NotFound, Forbidden):
-            continue
-        out.append(_request_out(row, page))
+    query = query.order_by(McpRequest.created_at.desc(), McpRequest.id)
+    # Requests on projects this person cannot see are skipped before counting, so
+    # they never crowd out the ones the person can review.
+    out: list[dict] = []
+    offset = 0
+    while len(out) < MAX_LISTED:
+        rows = db_session.scalars(query.offset(offset).limit(MAX_LISTED)).all()
+        if not rows:
+            break
+        offset += len(rows)
+        for row in rows:
+            try:
+                page = _visible(scope, row)
+            except (NotFound, Forbidden):
+                continue
+            out.append(_request_out(row, page))
+            if len(out) == MAX_LISTED:
+                break
     return jsonify(requests=out)
 
 
@@ -318,6 +329,10 @@ def decide_request(workspace_id: uuid.UUID, request_id: uuid.UUID):
         if _active_run(db_session, project) is not None:
             raise Conflict("A build is running. Apply this once it has finished.")
         if row.kind == "task_update":
+            # Changing a task is a row edit: it takes the editor role on the Tasks
+            # database itself, as editing the row in the UI does.
+            if project.tasks_page_id is not None:
+                scope.get_page(project.tasks_page_id, Role.EDITOR)
             try:
                 row.result = apply_task_update(db_session, project, row)
                 row.status = "applied"

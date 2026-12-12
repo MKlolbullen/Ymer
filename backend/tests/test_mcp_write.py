@@ -328,3 +328,79 @@ def test_access_is_checked_on_every_call(app, client, team):
     refused = _call(client, writer, "run_check", project_id=fid, idempotency_key="access-02")
     assert "not change it" in _error_text(refused)
     assert _ok(_call(client, writer, "list_projects"))["projects"]
+
+
+def test_odd_arguments_are_refused_cleanly(app, client, team):
+    _build(app, client, team)
+    writer = _writer(client, team)
+    fid = str(_fid(team))
+    bad = (
+        ("apply_patch_to_attempt", {"project_id": fid, "files": {"a.txt": 17}}),
+        ("request_approval", {"project_id": fid, "action": "release", "reason": "\ud800"}),
+    )
+    for tool, args in bad:
+        resp = _rpc(
+            client,
+            writer,
+            "tools/call",
+            {"name": tool, "arguments": {**args, "idempotency_key": "odd-args-1"}},
+        )
+        assert resp.status_code == 200 and resp.get_json()["error"]["code"] == -32602, tool
+    for path in (".", "./"):
+        answer = _call(
+            client,
+            writer,
+            "apply_patch_to_attempt",
+            project_id=fid,
+            files={path: "x"},
+            idempotency_key="odd-args-2",
+        )
+        assert "safe relative path" in _error_text(answer)
+
+
+def test_failed_checks_an_ai_tool_asked_for_only_report(app, client, team):
+    from tests.test_factory_ci import FailingSmoke
+    from ymer.models import FactoryChange
+
+    _build(app, client, team)
+    changes = db_session.query(FactoryChange).filter_by(factory_id=_fid(team)).count()
+    app.extensions["ymer_factory_sandbox"] = FailingSmoke()
+    writer = _writer(client, team)
+    _ok(_call(client, writer, "run_check", project_id=str(_fid(team)), idempotency_key="check-f1"))
+    assert work_once(app) is True
+    db_session.expire_all()
+    ci = db_session.query(FactoryCiRun).filter_by(factory_id=_fid(team), number=2).one()
+    assert ci.status == "failed"
+    # No fix task, no automatic rebuild: a person decides.
+    assert db_session.query(FactoryChange).filter_by(factory_id=_fid(team)).count() == changes
+    assert work_once(app) is False
+
+
+def test_a_task_update_is_refused_when_its_target_is_gone(app, client, team):
+    from ymer.models import DatabaseProperty
+
+    _build(app, client, team)
+    writer = _writer(client, team)
+    task = _tasks(team)[0]
+    asked = _ok(
+        _call(
+            client,
+            writer,
+            "propose_task_update",
+            project_id=str(_fid(team)),
+            task_id=task["row_id"],
+            detail="New words",
+            idempotency_key="gone-0001",
+        )
+    )
+    project = db_session.get(FactoryProject, _fid(team))
+    prop = (
+        db_session.query(DatabaseProperty)
+        .filter_by(database_id=project.tasks_page_id, name="Detail")
+        .one()
+    )
+    db_session.delete(prop)
+    db_session.commit()
+    resp = _decide(client, team, asked["request_id"])
+    assert resp.status_code == 409 and "Detail" in resp.get_json()["message"]
+    assert db_session.get(McpRequest, uuid.UUID(asked["request_id"])).status == "pending"

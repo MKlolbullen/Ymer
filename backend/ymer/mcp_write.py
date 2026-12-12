@@ -186,6 +186,17 @@ def request_json(row: McpRequest, *, replayed: bool = False) -> dict:
     return out
 
 
+def _mcp_json(row: McpRequest, *, replayed: bool = False) -> dict:
+    """A request as an MCP client sees it: people's text (task titles in the summary, the
+    reviewer's note) passes the same secret filter as every other gateway answer."""
+    from ymer.mcp import _clean
+
+    out = request_json(row, replayed=replayed)
+    out["summary"] = _clean(out["summary"])
+    out["review_note"] = _clean(out["review_note"]) if out["review_note"] else None
+    return out
+
+
 # --- tasks ------------------------------------------------------------------------------
 
 
@@ -211,7 +222,7 @@ def propose_task_update(caller: Any, args: dict) -> dict:
     _page, project = _writable(caller, args["project_id"])
     replay = _replay(caller, "propose_task_update", args)
     if replay is not None:
-        return request_json(replay, replayed=True)
+        return _mcp_json(replay, replayed=True)
     task = _find_task(caller, project, str(args["task_id"]))
     status = args.get("status")
     detail = args.get("detail")
@@ -227,7 +238,7 @@ def propose_task_update(caller: Any, args: dict) -> dict:
         changes.append(f"status {task['status']} -> {status}")
     if detail is not None:
         changes.append("new detail")
-    row, _new = _record(
+    row, new = _record(
         caller,
         project,
         "propose_task_update",
@@ -244,17 +255,41 @@ def propose_task_update(caller: Any, args: dict) -> dict:
             "reason": args.get("reason") or "",
         },
     )
-    return request_json(row)
+    return _mcp_json(row, replayed=not new)
 
 
 def apply_task_update(session: Any, project: FactoryProject, row: McpRequest) -> dict:
     """Apply a task update; raises ValueError when the task moved on since it was asked."""
+    from ymer.ai.indexing import mark_dirty
+    from ymer.databases import search_text_for
     from ymer.factory.build import read_tasks, set_task_status
     from ymer.factory.ci import _set_task_detail
+    from ymer.models import DatabaseRow
 
     p = row.payload
     if project.tasks_page_id is None:
         raise ValueError("The project has no task list any more.")
+    # Hold the row while checking and changing it, so a person's edit in between is
+    # never written over.
+    target = session.scalar(
+        select(DatabaseRow)
+        .where(
+            DatabaseRow.id == uuid.UUID(p["task_id"]),
+            DatabaseRow.database_id == project.tasks_page_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if target is None:
+        raise ValueError("The task is gone.")
+    props = _task_props(session, project.tasks_page_id)
+    if p.get("status") is not None:
+        status_prop = props.get("Status")
+        options = status_prop.config.get("options", []) if status_prop else []
+        if not any(o["name"] == p["status"] for o in options):
+            raise ValueError(f"The task list no longer has the status {p['status']!r}.")
+    if p.get("detail") is not None and "Detail" not in props:
+        raise ValueError("The task list no longer has a Detail column.")
     task = next(
         (t for t in read_tasks(session, project.tasks_page_id) if t["row_id"] == p["task_id"]),
         None,
@@ -267,6 +302,9 @@ def apply_task_update(session: Any, project: FactoryProject, row: McpRequest) ->
         set_task_status(session, project.tasks_page_id, p["task_id"], p["status"])
     if p.get("detail") is not None:
         _set_task_detail(session, project.tasks_page_id, p["task_id"], p["detail"])
+    target.search_text = search_text_for(list(props.values()), target.values)
+    mark_dirty(session, [project.tasks_page_id])
+    session.flush()
     return {"task_id": p["task_id"]}
 
 
@@ -307,7 +345,7 @@ def apply_patch_to_attempt(caller: Any, args: dict) -> dict:
     _page, project = _writable(caller, args["project_id"])
     replay = _replay(caller, "apply_patch_to_attempt", args)
     if replay is not None:
-        return request_json(replay, replayed=True)
+        return _mcp_json(replay, replayed=True)
     if project.stage not in ITERABLE:
         raise _failed("Approve the architecture and build the app before changing its files.")
     patch = _check_patch(args["files"])
@@ -316,7 +354,7 @@ def apply_patch_to_attempt(caller: Any, args: dict) -> dict:
     changed = sorted(p for p, c in patch.items() if before[p] != c)
     if not changed:
         raise _failed("The patch changes nothing: every file already reads like that.")
-    row, _new = _record(
+    row, new = _record(
         caller,
         project,
         "apply_patch_to_attempt",
@@ -332,7 +370,7 @@ def apply_patch_to_attempt(caller: Any, args: dict) -> dict:
         },
         result={"paths": changed},
     )
-    return request_json(row)
+    return _mcp_json(row, replayed=not new)
 
 
 def apply_patch(session: Any, project: FactoryProject, row: McpRequest) -> dict:
@@ -391,8 +429,18 @@ def run_check(caller: Any, args: dict) -> dict:
     _page, project = _writable(caller, args["project_id"])
     replay = _replay(caller, "run_check", args)
     if replay is not None:
-        return request_json(replay, replayed=True)
+        return _mcp_json(replay, replayed=True)
     session = caller.scope.session
+    # One decision at a time per project: a second call (another token, the same key)
+    # waits here, then finds the first one's request instead of queueing more checks.
+    session.execute(
+        select(FactoryProject.page_id)
+        .where(FactoryProject.page_id == project.page_id)
+        .with_for_update()
+    )
+    replay = _replay(caller, "run_check", args)
+    if replay is not None:
+        return _mcp_json(replay, replayed=True)
     if project.stage not in ITERABLE:
         raise _failed("Approve the architecture and build the app before checking it.")
     if _active_run(session, project) is not None:
@@ -408,7 +456,7 @@ def run_check(caller: Any, args: dict) -> dict:
         ci = queue_ci(session, project, trigger=CiTrigger.MCP, user_id=caller.user.id)
         result = {"checks": ci.number, "already_running": False}
         caller.after_commit.append(("checks", ci.id))
-    row, _new = _record(
+    row, new = _record(
         caller,
         project,
         "run_check",
@@ -419,7 +467,7 @@ def run_check(caller: Any, args: dict) -> dict:
         status="done",
         result=result,
     )
-    return request_json(row)
+    return _mcp_json(row, replayed=not new)
 
 
 # --- approvals --------------------------------------------------------------------------
@@ -429,7 +477,7 @@ def request_approval(caller: Any, args: dict) -> dict:
     _page, project = _writable(caller, args["project_id"])
     replay = _replay(caller, "request_approval", args)
     if replay is not None:
-        return request_json(replay, replayed=True)
+        return _mcp_json(replay, replayed=True)
     action = args["action"]
     number = args.get("release_number")
     if action == "deploy" and number is None:
@@ -437,7 +485,7 @@ def request_approval(caller: Any, args: dict) -> dict:
     if action == "release" and number is not None:
         raise _failed("release_number is only for deploy approvals.")
     what = f"deploy release v{number}" if action == "deploy" else "release the working files"
-    row, _new = _record(
+    row, new = _record(
         caller,
         project,
         "request_approval",
@@ -446,7 +494,7 @@ def request_approval(caller: Any, args: dict) -> dict:
         summary=f"Approve: {what}",
         payload={"action": action, "release_number": number, "reason": args["reason"]},
     )
-    return request_json(row)
+    return _mcp_json(row, replayed=not new)
 
 
 def get_request(caller: Any, args: dict) -> dict:
@@ -464,7 +512,7 @@ def get_request(caller: Any, args: dict) -> dict:
     ):
         raise _failed("Request not found.")
     _project(caller, row.factory_id)  # still readable through this token
-    return request_json(row)
+    return _mcp_json(row)
 
 
 # --- schemas ----------------------------------------------------------------------------
@@ -604,6 +652,10 @@ def _type_ok(value: Any, kind: str) -> bool:
 def check_args(schema: dict, args: dict) -> str | None:
     """The first way ``args`` breaks ``schema`` (the JSON Schema subset the tools use),
     or None. Unknown and missing properties are checked by the caller."""
+    try:
+        json.dumps(args, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError):
+        return "arguments must be valid UTF-8 text"
     for key, value in args.items():
         spec = schema["properties"].get(key, {})
         kinds = spec.get("type")
@@ -625,4 +677,10 @@ def check_args(schema: dict, args: dict) -> str | None:
             return f"{key} must be at least {spec['minimum']}"
         if isinstance(value, dict) and len(value) > spec.get("maxProperties", 1_000_000):
             return f"{key} has too many entries (at most {spec['maxProperties']})"
+        inner = spec.get("additionalProperties")
+        if isinstance(value, dict) and isinstance(inner, dict) and "type" in inner:
+            kinds = inner["type"] if isinstance(inner["type"], list) else [inner["type"]]
+            for name, item in value.items():
+                if not any(_type_ok(item, k) for k in kinds):
+                    return f"{key}[{name!r}] must be {' or '.join(kinds)}"
     return None
