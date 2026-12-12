@@ -787,6 +787,38 @@ def test_ssh_does_not_say_nothing_runs_when_docker_did_not_say(app, client, team
     assert "reconcile the deployment" in only.error
 
 
+class LostAfterRemoval(IdentityUnreadable):
+    """Like IdentityUnreadable, where the first undo removes the new release and then
+    loses the connection, and on the new connection Docker refuses to list it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.removed = False
+
+    def answer(self, command):
+        if self.removed and command.startswith("docker ps"):
+            return 1, "Cannot connect to the Docker daemon"
+        result = super().answer(command)
+        if self.blind and command.startswith("docker rm -f") and not self.removed:
+            self.removed = True
+            raise deploy.DeployError("The SSH connection failed: connection reset")
+        return result
+
+
+def test_ssh_does_not_say_it_removed_nothing_after_an_undo_that_lost_its_connection(
+    app, client, team
+):
+    server = LostAfterRemoval()
+    container, (first, second) = _live_then_armed(app, client, team, server)
+    assert second.status == "failed" and second.stop_reason == deploy.RECONCILE_REQUIRED
+    # The first try removed the new release before the connection was lost.
+    assert server.containers == {f"{container}-previous": False}
+    assert "removed nothing" not in second.error
+    assert "may already have removed the new release" in second.error
+    assert f"kept, stopped, as {container}-previous" in second.error
+    assert "reconcile the deployment" in second.error
+
+
 def test_ssh_says_when_the_previous_release_could_not_start_again(app, client, team):
     server = BrokenServer(raises="docker run", fails="docker start")
     container, (_first, second) = _live_then_armed(app, client, team, server)

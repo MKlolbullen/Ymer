@@ -379,7 +379,10 @@ class SshTarget:
                 f"or {container}; deploy again, or start it with docker start."
             )
         try:
-            return self._restore_on(fresh, container, previous, had, generation)
+            # Unless Docker's answer stopped it, the first try may have changed the server.
+            return self._restore_on(
+                fresh, container, previous, had, generation, changed=unknown is None
+            )
         except IdentityUnknown as exc:
             return str(exc)
         except DeployError as exc:
@@ -392,7 +395,13 @@ class SshTarget:
             fresh.close()
 
     def _restore_on(
-        self, remote: Remote, container: str, previous: str, had: bool, generation: str
+        self,
+        remote: Remote,
+        container: str,
+        previous: str,
+        had: bool,
+        generation: str,
+        changed: bool = False,
     ) -> str:
         q = shlex.quote
 
@@ -423,7 +432,7 @@ class SshTarget:
             # Docker did not say what holds the name, so nothing is removed by name. What
             # this deploy started carries its label under any name: only that goes, and
             # whatever still holds the name after it is someone else's.
-            code, out = self._remove_labelled(remote, container, previous, had, generation)
+            code, out = self._remove_labelled(remote, container, previous, had, generation, changed)
             if code == 0:
                 held, said = remote.run(f"docker container inspect {q(container)}", timeout=30)
                 if held == 0:
@@ -465,11 +474,18 @@ class SshTarget:
 
     @staticmethod
     def _remove_labelled(
-        remote: Remote, container: str, previous: str, had: bool, generation: str
+        remote: Remote,
+        container: str,
+        previous: str,
+        had: bool,
+        generation: str,
+        changed: bool = False,
     ) -> tuple[int, str]:
         """Remove the containers labelled ``generation``, whatever their names, and return
         Docker's answer. Raises IdentityUnknown, with what to tell the person, when Docker
-        does not say which those are either: then nothing on the server was changed."""
+        does not say which those are either: then this changes nothing on the server, and
+        neither did anything before it unless ``changed`` (an earlier try that lost its
+        connection part-way)."""
         label = shlex.quote(f"label=ymer.generation={generation}")
         code, out = remote.run(f"docker ps --all --quiet --no-trunc --filter {label}", timeout=30)
         ids = out.split()
@@ -482,8 +498,14 @@ class SshTarget:
             )
             raise IdentityUnknown(
                 f"Docker on the server did not say which container is there as {container}, "
-                "so Ymer removed nothing and did not start the release before it again: "
-                "the new release may still run under that name"
+                + (
+                    "so Ymer did not start the release before it again: before the connection "
+                    "was lost, it may already have removed the new release, or that may still "
+                    "run under that name"
+                    if changed
+                    else "so Ymer removed nothing and did not start the release before it "
+                    "again: the new release may still run under that name"
+                )
                 + (f", and the release before it is kept, stopped, as {previous}" if had else "")
                 + ". Look at the server, then reconcile the deployment."
             )
