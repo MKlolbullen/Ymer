@@ -331,6 +331,81 @@ describe("deploy panel", () => {
     }
   });
 
+  describe("stop tracking the app when the stored target is no longer its server", () => {
+    // The uncertain deployment is an SSH one, but the target is gone or not SSH (only a
+    // hand repair of the database gets here). Reconciling is refused in that state, so
+    // giving the server up is the owner's only way out, and the panel offers it.
+    const uncertain = deployment({
+      kind: "ssh",
+      status: "failed",
+      url: "http://203.0.113.7:8080",
+      stop_reason: "reconcile required",
+    });
+    const hosted = {
+      kind: "hosted" as const,
+      auto_on_accept: false,
+      problem: "Remote state is uncertain. Reconcile the SSH deployment first.",
+      url: "https://shop-abc123.example.app",
+      name: "shop-abc123",
+    };
+    const giveUp = () => screen.queryByRole("button", { name: "Stop tracking the app there" });
+
+    function asOwner(shown: DeployState, role = "owner") {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+      qc.setQueryData(["factory-deploy", "ws", "page"], shown);
+      render(
+        <QueryClientProvider client={qc}>
+          <DeployPanel
+            page={{ ...page, my_role: role } as Page}
+            factory={factory}
+            release={release}
+          />
+        </QueryClientProvider>,
+      );
+    }
+
+    it.each([
+      ["gone", null],
+      ["no longer SSH", hosted],
+    ])("is offered to the owner when the target is %s", async (_, target) => {
+      const shown = state({ target, reconciliation_required: true, history: [uncertain] });
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      try {
+        api.mockResolvedValue(state({ target, history: [] }));
+        asOwner(shown);
+        const button = giveUp();
+        expect(button).not.toBeNull();
+        fireEvent.click(button!);
+        await waitFor(() =>
+          expect(api).toHaveBeenCalledWith(
+            "/workspaces/ws/factories/page/deploy?confirm_reconcile=true&abandon_remote=true",
+            { method: "DELETE" },
+          ),
+        );
+        expect(confirm.mock.calls.at(-1)?.[0]).toContain("Stop tracking the app");
+      } finally {
+        confirm.mockRestore();
+      }
+    });
+
+    it("is not offered to an editor, or while a deploy is running", () => {
+      asOwner(state({ target: null, reconciliation_required: true, history: [uncertain] }), "editor");
+      expect(giveUp()).toBeNull();
+      cleanup();
+      asOwner(
+        state({
+          target: null,
+          reconciliation_required: true,
+          history: [uncertain],
+          deploying: deployment({ id: "d2", kind: "ssh", status: "deploying", url: null }),
+        }),
+      );
+      expect(giveUp()).toBeNull();
+    });
+  });
+
   describe("stop tracking the app, around a running deploy", () => {
     const target = {
       kind: "ssh" as const,

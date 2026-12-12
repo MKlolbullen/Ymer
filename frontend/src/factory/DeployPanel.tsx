@@ -472,6 +472,12 @@ export function DeployPanel({
   const live = state.live;
   const going = state.deploying;
   const uncertain = state.reconciliation_required;
+  // An uncertain cutover is always an SSH one. When the stored target is gone or no
+  // longer SSH, reconciling is refused, so there is no take-down to wait for: giving
+  // the server up is the only way out, and it is offered straight away.
+  const stranded = uncertain && t?.kind !== "ssh" && !refused && !running;
+  const offerGiveUp =
+    page.my_role === "owner" && (t?.kind === "ssh" ? unanswered : stranded);
   // A release that cannot be deployed (a tool, a mobile app) still shows an app that is
   // live from an earlier release, with its take-down.
   if (!release.deployable && !live && !going && !uncertain) return null;
@@ -620,15 +626,17 @@ export function DeployPanel({
         </p>
       )}
       {/* A server that no longer exists can never be asked to stop the app, which
-          would leave the factory locked for good. Offered only once asking has failed,
-          not when it was refused because a deploy is running, and not while one is:
+          would leave the factory locked for good. Offered once asking has failed (or at
+          once when the stored target is no longer that server, see `stranded`), not
+          when it was refused because a deploy is running, and not while one is:
           giving the server up is refused for as long too. */}
-      {unanswered && t?.kind === "ssh" && page.my_role === "owner" && (
+      {offerGiveUp && (
         <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
           Is the server gone for good?{" "}
           <button
             onClick={() => {
-              if (!window.confirm(`Stop tracking the app on ${t.host}? Ymer will not contact the server: if it still exists, the app's containers and data volume stay on it until you remove them there. Confirm that the old deployment worker and its Docker commands have stopped.`)) return;
+              const where = t?.kind === "ssh" ? `on ${t.host}` : "on its server";
+              if (!window.confirm(`Stop tracking the app ${where}? Ymer will not contact the server: if it still exists, the app's containers and data volume stay on it until you remove them there. Confirm that the old deployment worker and its Docker commands have stopped.`)) return;
               actions.abandon.mutate(undefined, {
                 onSuccess: () => actions.takeDown.reset(),
               });
